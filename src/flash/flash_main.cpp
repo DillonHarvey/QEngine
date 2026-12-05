@@ -25,6 +25,11 @@
 
 #include "../gpu_guard.h"
 #include "flash.h"
+#ifdef QE_Q35
+#include "dflash_q35_probe.h"
+#include "dflash_q35_verify.h"
+#include <fstream>
+#endif
 #include "flash_pp.h"
 #include "card_probe.h"
 #include "flash_steer.h"
@@ -90,6 +95,10 @@ int main(int argc, char** argv) {
     std::string ids_file, cold_file = "default";
     std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
+#ifdef QE_Q35
+    std::string df_probe_path, df_taps_path;
+    int df_tap_offset = 1;
+#endif
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto nxt = [&]() { return std::string(argv[++i]); };
@@ -116,6 +125,16 @@ int main(int argc, char** argv) {
         else if (a == "--k") kdraft = std::stoi(nxt());
         else if (a == "--ids-file") ids_file = nxt();
         else if (a == "--cold") cold_file = nxt();
+        else if (a == "--dflash2-probe" || a == "--dflash2-taps" || a == "--dflash2-tap-offset") {
+#ifdef QE_Q35
+            if (i + 1 >= argc) { fprintf(stderr, "%s requires a value\n", a.c_str()); return 2; }
+            if (a == "--dflash2-probe") df_probe_path = nxt();
+            else if (a == "--dflash2-taps") df_taps_path = nxt();
+            else df_tap_offset = std::stoi(nxt());
+#else
+            fprintf(stderr, "%s requires flash_run_q35\n", a.c_str()); return 2;
+#endif
+        }
     }
     std::vector<int> devs, prompt;
     if (devs_s.empty()) {  // default: every visible GPU (CUDA_VISIBLE_DEVICES), at most 3
@@ -181,6 +200,31 @@ int main(int argc, char** argv) {
     // FLASH_CP=2 ([q4cp-tp], D3): TP2 ranks as usual + on each card a one-card C worker with views of its TP rank's expert
     // half (the peer half staged per batch from the peer rank's VRAM); FLASH_CP_HOLD_GB kept free for it during the TP load
     const int cpmode = ncards == 2 && pps.par == flash_pp::Par::TP ? env_int("FLASH_CP", 0) : 0;
+#ifdef QE_Q35
+    if (!df_taps_path.empty() && df_probe_path.empty()) {
+        fprintf(stderr, "--dflash2-taps requires --dflash2-probe\n"); return 2;
+    }
+    if (!df_probe_path.empty()) {
+        // Deliberately bounded diagnostic: eager text-only TP1/TP2, no MTP,
+        // D3, steering, sampling, or server side state. No normal path is
+        // changed. Longer prompts / context and graph support follow parity.
+        if (ncards < 1 || ncards > 2 || (ncards == 2 && devs[0] == devs[1]) ||
+            pps.par != flash_pp::Par::TP || cpmode || kdraft != 0 ||
+            !ids_file.empty() || !logits_path.empty() || gen < 2 || gen > 512 ||
+            prompt.size() > 8192 || ctx <= 0 || ctx > 1048576 ||
+            prompt.size() + size_t(gen) > size_t(ctx) ||
+            (df_tap_offset != 0 && df_tap_offset != 1) ||
+            env_set("FLASH_TEMP") || env_set("QE_STEER") || env_set("QE_STEER_DIR") ||
+            env_set("FLASH_STEER_SYNTH") || env_set("FLASH_TF") ||
+            env_set("FLASH_DET") || env_set("FLASH_DUMP") || env_set("FLASH_RDUMP")) {
+            fprintf(stderr, "DFlash2 probe requires TP1/TP2, FLASH_CP=0, --k 0, one text prompt <=8192, --gen 2..512, valid context, tap offset 0/1, no other debug/sampling/steering modes\n");
+            return 2;
+        }
+        if (setenv("FLASH_GRAPH", "0", 1) != 0) {
+            fprintf(stderr, "DFlash2 probe could not disable graphs\n"); return 2;
+        }
+    }
+#endif
     const bool cpm = cpmode == 1;
     if (cpm) { ng = 1; wts = default_group_weights(1); }
     Worker* Wc = nullptr;
@@ -234,6 +278,20 @@ int main(int argc, char** argv) {
         closedir(d);
     }
     if (const std::string bad = ckpt_dims_mismatch(st); !bad.empty()) { fprintf(stderr, "flash: %s\n", bad.c_str()); return 1; }
+#ifdef QE_Q35
+    // Reserve actual drafter + diagnostic head memory before target workers
+    // size their expert/KV budgets, rather than allocating after the load.
+    std::unique_ptr<q35_dflash::TargetProbe> df_probe;
+    if (!df_probe_path.empty()) {
+        try {
+            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP);
+            printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + BF16 target head + scratch), tap offset %d\n",
+                   devs[0], df_probe->allocated_bytes()/1e9, df_tap_offset);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "DFlash2 probe load failed: %s\n", e.what()); return 1;
+        }
+    }
+#endif
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {
@@ -903,6 +961,156 @@ int main(int argc, char** argv) {
         pool_run();
         return out[m - 1];
     };
+#ifdef QE_Q35
+    if (df_probe) {
+        int rc = 1;
+        try {
+            const int np = int(prompt.size());
+            auto stop = [](int token) { return token == EOS || token == EOS+2; };
+            auto valid = [](int token) {
+                if (token < 0 || token >= VOCAB) throw std::runtime_error("target returned an invalid token ID");
+                return token;
+            };
+            auto check_guard = [&](int pos) {
+                for (int r=0;r<ng;++r)
+                    if (W[r]->nf_check("dflash2 probe",pos))
+                        throw std::runtime_error("non-finite target output in DFlash2 probe");
+            };
+            auto reset_target = [&]() {
+                for (auto* w: W) w->reset();
+                hist.clear();
+            };
+            std::ofstream dump;
+            if (!df_taps_path.empty()) {
+                dump.open(df_taps_path,std::ios::binary|std::ios::trunc);
+                if (!dump) throw std::runtime_error("cannot open DFlash2 prompt tap dump");
+            }
+            // Same eager prompt chunking and target verifier for baseline
+            // and speculation. Only the number of decode rows differs.
+            auto prefill = [&](bool capture) {
+                reset_target();
+                if (capture) df_probe->reset();
+                int next = -1;
+                for (int i=0;i<np;i+=MAXP) {
+                    const int m=std::min(MAXP,np-i);
+                    std::vector<int> ch(prompt.begin()+i,prompt.begin()+i+m);
+                    if (capture) W[0]->q35_df_tap_arm(df_probe->taps(),m,df_tap_offset);
+                    next=valid(step2(ch,i,false,true,-1));
+                    if (capture && !W[0]->q35_df_tap_finish())
+                        throw std::runtime_error("incomplete Q35 prompt tap capture");
+                    check_guard(i);
+                    if (capture) {
+                        if (dump.is_open()) {
+                            const auto taps=df_probe->read_taps(m);
+                            dump.write(reinterpret_cast<const char*>(taps.data()),
+                                       std::streamsize(taps.size()*sizeof(bf16)));
+                            if (!dump) throw std::runtime_error("failed writing prompt taps");
+                        }
+                        df_probe->append(i,m);
+                    }
+                }
+                return next;
+            };
+
+            int next = prefill(false);
+            std::vector<int> baseline{next};
+            const double baseline_start=secs();
+            while (int(baseline.size())<gen && !stop(next)) {
+                const int pos=int(hist.size());
+                next=valid(step2({next},pos,false,true,-1));
+                check_guard(pos);
+                baseline.push_back(next);
+            }
+            const double baseline_seconds=secs()-baseline_start;
+
+            next=prefill(true);
+            if (dump.is_open()) {
+                dump.close();
+                if (!dump) throw std::runtime_error("failed closing prompt tap dump");
+                // Keep tensor metadata and exact input IDs next to raw BF16.
+                std::ofstream meta(df_taps_path+".json");
+                if (!meta) throw std::runtime_error("cannot write prompt tap metadata");
+                meta << "{\n  \"dtype\": \"BF16_LE\",\n  \"shape\": [" << np
+                     << ", 5, " << H << "],\n  \"tap_offset\": " << df_tap_offset
+                     << ",\n  \"layers_zero_based\": [";
+                for (int j=0;j<q35_dflash::kDflTaps;++j)
+                    meta << (j?", ":"") << q35_dflash::kDflTapLayers[j]+df_tap_offset;
+                meta << "],\n  \"token_ids\": [";
+                for (int i=0;i<np;++i) meta << (i?", ":"") << prompt[i];
+                meta << "]\n}\n";
+                meta.close();
+                if (!meta) throw std::runtime_error("failed writing tap metadata");
+            }
+            std::vector<int> generated{next};
+            int commit=-1, steps=0, proposed=0, accepted=0;
+            double draft_s=0., verify_s=0., context_s=0.;
+            const double start=secs();
+            while (int(generated.size())<gen && !stop(next)) {
+                const int pos=int(hist.size());
+                const int remain=gen-int(generated.size());
+                const int k=std::min(q35_dflash::kDflDrafts,remain-1);
+                const double a=secs();
+                auto candidates=df_probe->propose(next,pos,k);
+                draft_s+=secs()-a;
+                std::vector<int> inputs{next};
+                inputs.insert(inputs.end(),candidates.begin(),candidates.end());
+
+                W[0]->q35_df_tap_arm(df_probe->taps(),int(inputs.size()),df_tap_offset);
+                const double b=secs();
+                step2(inputs,pos,false,false,commit);
+                if (!W[0]->q35_df_tap_finish())
+                    throw std::runtime_error("incomplete Q35 verify tap capture");
+                check_guard(pos);
+                std::vector<int> predictions(outs.begin(),outs.begin()+inputs.size());
+                for (int token: predictions) valid(token);
+                auto verified=q35_dflash::greedy_commit(inputs,predictions,remain,EOS,EOS+2);
+                verify_s+=secs()-b;
+
+                // Crucial invariant: only the prefix actually consumed by
+                // the target enters host history and the draft's KV ring.
+                // The new pending token has been emitted, not consumed yet.
+                commit=verified.committed_rows;
+                const double c=secs();
+                df_probe->append(pos,commit);
+                hist.insert(hist.end(),inputs.begin(),inputs.begin()+commit);
+                generated.insert(generated.end(),verified.emitted.begin(),verified.emitted.end());
+                next=generated.back();
+                context_s+=secs()-c;
+                ++steps;
+                proposed+=int(candidates.size());
+                accepted+=verified.accepted_drafts;
+            }
+            const double elapsed=secs()-start;
+            size_t first=0;
+            while (first<baseline.size() && first<generated.size() && baseline[first]==generated[first]) ++first;
+            const bool same=baseline==generated;
+            printf("Q35 DFlash2 probe baseline: %zu tokens; %.3fs decode\n",baseline.size(),baseline_seconds);
+            printf("Q35 DFlash2 probe: %zu tokens; steps=%d proposals=%d accepted=%d tokens/step=%.3f\n",
+                   generated.size(),steps,proposed,accepted,steps?double(generated.size()-1)/steps:0.);
+            printf("Q35 DFlash2 probe timing: draft=%.3fs verify=%.3fs context=%.3fs total=%.3fs (eager diagnostic only)\n",
+                   draft_s,verify_s,context_s,elapsed);
+            printf("Q35 DFlash2 greedy parity: %s; matching prefix=%zu/%zu baseline tokens\n",
+                   same?"PASS":"FAIL",first,baseline.size());
+            if (!same)
+                fprintf(stderr,"first mismatch at output %zu: baseline=%d speculative=%d (or -1 for end)\n",
+                        first,first<baseline.size()?baseline[first]:-1,first<generated.size()?generated[first]:-1);
+            printf("baseline:");
+            for (int token:baseline) printf(" %d",token);
+            printf("\ngenerated:");
+            for (int token:generated) printf(" %d",token);
+            printf("\n");
+            rc=same?0:1;
+        } catch (const std::exception& e) {
+            // Clear any armed capture before destroying the caller-owned
+            // buffers; never try to continue a partially advanced sequence.
+            W[0]->q35_df_tap_finish();
+            fprintf(stderr,"Q35 DFlash2 probe failed: %s\n",e.what());
+        }
+        quit.store(true);
+        for (auto& t:pool) t.join();
+        return rc;
+    }
+#endif
     if (env_str("FLASH_TF")) {
         // teacher-forced next-token log-probabilities: FLASH_TF = file with one sequence per line (comma-separated ids,
         // optionally "N:" in front = rows to evaluate, default FLASH_TF_N or 64): the first n - N tokens are prefilled

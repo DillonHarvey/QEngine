@@ -35,6 +35,14 @@
 - Actually compiled and ran `g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_verify_unit.cpp -o /tmp/q35_dflash_verify_unit && /tmp/q35_dflash_verify_unit` in chat runtime: 302 cases passed. Exact uploaded blob hashes verified against tested local files. CUDA capture is not compiled or hardware-tested.
 - Next: wire this to a deliberately isolated greedy CLI probe with real target embedding and head, host-side acceptance, baseline comparison and optional activation export. No normal serving changes.
 
+## Milestone 3b — real-target greedy DFlash2 diagnostic (implemented; awaiting hardware)
+- Added TargetProbe (src/flash/dflash_q35_probe.h/.cu). Uses actual BF16 embedding and full BF16 lm_head from the Q35 checkpoint in vocabulary order, eight anchor/mask embeddings, existing standalone BF16 drafter, and target-verified proposals. Head packing is tiled to bound load scratch. Persistent allocations precede target workers' memory planning. The extra full head is diagnostic, not the optimized production path.
+- flash_run_q35 --dflash2-probe FILE runs an ordinary eager greedy baseline and a second DFlash2 greedy sequence using the same target/weights/prompt chunks. Supports one card or two distinct cards in plain TP, prompt <=8192, output 2..512; no D3, MTP, sampling, steering, other debug paths or CUDA graphs. The drafter lives on rank 0, while both target workers verify identical input rows.
+- Applies tested greedy_commit rule, defers target recurrent-state commit to next forward, appends only consumed target input features to draft KV ring, maintains exact host n-gram history, emits correction/bonus and stops at EOS or budget. Compares complete generated token sequence and reports first mismatch; nonzero exit on failure. Logs proposals, accepted tokens, timing by stage. No performance claim.
+- Optional --dflash2-taps FILE exports prompt BF16 [tokens,5,2048] plus JSON manifest (token IDs and zero-based tap layers), enabling numerical comparison with the reference. Default offset 1, explicit offset 0 for A/B. No user data is sent or committed.
+- Review gates: CUDA build and actual checkpoint preflight/standalone probe; verify actual Qwen4 prompt capture vs reference, run TP1/TP2 probe, inspect EOS/partial acceptance and compare outputs. The strict token parity gate can fail for shape-dependent target numerics even when the accept logic is sound; investigate rather than relaxing it silently. The full-vocab BF16 head/replicated draft precision is deliberately expensive.
+- No CUDA toolkit/GPU available here. CPU acceptance rule previously passed 302 cases, but neither CUDA adapter nor target-probe runtime compiled or executed. Normal server remains unchanged.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.
@@ -63,3 +71,14 @@ cmake --build build --target q35_dflash_forward_probe
 ./build/q35_dflash_forward_probe /path/to/Qwen4-35B-A3B-Dflash2/model.safetensors
 ```
 Run CPU checkpoint preflight first. Preserve exact stderr/stdout in PROGRESS.md. Synthetic forward success is necessary but does not establish reference accuracy.
+
+## Real-target probe commands (Linux / CUDA 13.1)
+```sh
+cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES=86 -DQE_BUILD_Q35_DFLASH_TESTS=ON
+cmake --build build --target q35_dflash_verify_unit q35_dflash_kernels_unit q35_dflash_forward_probe flash_run_q35
+ctest --test-dir build -R '^q35_dflash_(verify|kernels)_unit$' --output-on-failure
+python tools/check_q35_dflash.py /path/to/drafter
+./build/q35_dflash_forward_probe /path/to/drafter/model.safetensors
+FLASH_PAR=tp FLASH_CP=0 ./build/flash_run_q35 --model /path/to/qengine-q35 --dev 0,1 --ctx 8192 --ids @/path/to/prompt-ids.txt --gen 64 --k 0 --dflash2-probe /path/to/drafter/model.safetensors --dflash2-taps /tmp/q35-taps.bin
+```
+The IDs file contains comma-separated token IDs from the actual target tokenizer. Repeat with --dev 0 and --dflash2-tap-offset 0 where useful. Stop the existing inference process before launching a separate GPU probe. Do not enable in normal serving until reference and hardware gates pass.
