@@ -929,12 +929,27 @@ int main(int argc, char** argv) {
             ngram_row(ht, hh, (int)hh.size() - 1, ple.data() + (size_t)i * H);
         }
         if (push) hist = hh;
+#ifdef QE_Q35
+        // Debug-only: every target rank must return identical predictions
+        // before any proposal prefix is committed to the draft context.
+        std::vector<std::vector<int>> df_rank_out;
+        if (df_probe) df_rank_out.resize(ng);
+#endif
         job = [&, m, pos, want_logits, commit](int r) {
             std::vector<int> o(MAXM);
             W[r]->forward(toks.data(), pos, m, ple.data(), o.data(), (want_logits && r == 0) ? logits.data() : nullptr, commit);
             if (r == 0) outs = o;
+#ifdef QE_Q35
+            if (df_probe) df_rank_out[r].assign(o.begin(), o.begin() + m);
+#endif
         };
         pool_run();
+#ifdef QE_Q35
+        if (df_probe)
+            for (int r=1; r<ng; ++r)
+                if (df_rank_out[r] != df_rank_out[0])
+                    throw std::runtime_error("DFlash2 target rank disagreement at position " + std::to_string(pos));
+#endif
         return outs[m - 1];
     };
     auto mtp = [&](const std::vector<int>& toks, int pos, bool chain) {
