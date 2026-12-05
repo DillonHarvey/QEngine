@@ -76,9 +76,10 @@ int main() {
     bf16* taps = alloc<bf16>(4*df::kDflTaps*H);
     for (int i=0; i<2*H; ++i) feat[i]=b(float(i%61));
     for (int i=0; i<4*df::kDflTaps*H; ++i) taps[i]=b(-1);
-    df::dfl_tap_bf16(feat, 2, 3, taps, 1, nullptr);
     int* tokens=alloc<int>(B);
     int* seed=alloc<int>(1); *seed=42;
+    // Host access to managed memory must finish before the GPU starts work.
+    df::dfl_tap_bf16(feat, 2, 3, taps, 1, nullptr);
     df::dfl_set_block_tokens(tokens, seed, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int r=0; r<4; ++r) for (int j=0; j<df::kDflTaps; ++j)
