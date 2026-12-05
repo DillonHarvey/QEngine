@@ -811,6 +811,7 @@ struct FE {
         std::vector<int> cks;     // checkpoint positions still ahead (ascending)
         std::vector<int> marks;   // [ckpt-tail] the message-start ones among them (kind 8)
         int df_tail = 0; // target checkpoint before the complete draft window (kind 9)
+        int df_shared_tail = 0; // system/tool prefix minus the draft window (kind 10)
         std::vector<int> drafts;
         // image prompt: device-side ids (image rows -> kImgToken + their row of the image table), the (t, h, w) RoPE
         // positions of every row, its rows [img0, img0 + img_n) of the image table
@@ -2991,6 +2992,7 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos);
 static int ck_kind(const FE* e, const FE::Pf& pf, int pos) {
     if (pos == pf.n) return 7;
     if (pos == pf.hint) return 1;
+    if (pf.df_shared_tail > 0 && pos == pf.df_shared_tail) return 10;
     if (pf.df_tail > 0 && pos == pf.df_tail) return 9;
     if (std::find(pf.marks.begin(), pf.marks.end(), pos) != pf.marks.end()) return 8;
     return pos == pf.n - 1 ? 2 : e->ckpt_every > 0 && pos % e->ckpt_every == 0 ? 3 : 5;  // (#41: FLASH_CKPT=0)
@@ -5244,8 +5246,11 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         q.df_allowed = true;
         if (img_cnt) e->df_disable(q,"image input");
         if (e->steer_vec >= 0) e->df_disable(q,"activation steering");
-        if (e->df_cache && !img_cnt && e->steer_vec < 0)
+        if (e->df_cache && !img_cnt && e->steer_vec < 0) {
             pf.df_tail = q35_dflash::prompt_tail_begin(n,q35_dflash::kDflWin);
+            if (hint > 0 && hint < n)
+                pf.df_shared_tail = std::max(0, hint-q35_dflash::kDflWin);
+        }
         // Reset the draft ring only after a start successfully acquired its
         // sole slot. A BUSY return must not disturb the active request.
         if (q.df_allowed) {
@@ -5351,6 +5356,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         for (int i = n - 1 - e->tail_skip; tail_on && i > L + e->ckpt_min && (int)pf.marks.size() < e->ckpt_tail; i--)
             if (ids[i] == e->ckpt_mark && i != hint) { pf.marks.push_back(i); c.push_back(i); }
         if (pf.df_tail > L) c.push_back(pf.df_tail);
+        if (pf.df_shared_tail > L && pf.df_shared_tail >= e->ckpt_min) c.push_back(pf.df_shared_tail);
         std::sort(c.begin(), c.end());
         c.erase(std::unique(c.begin(), c.end()), c.end());
         pf.cks = c;
@@ -5390,12 +5396,15 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     // a conversation keeps one prompt-end state, its latest: the older one goes before the new one is written (with a
     // full archive the write would otherwise evict another conversation for a state that is dropped right after)
     if (kind == 7 && e->sl[pf.slot].conv) kve::drop_kind(*e->sl[pf.slot].conv, 7);
-    if (kind == 9 && e->sl[pf.slot].conv) kve::drop_kind(*e->sl[pf.slot].conv, 9);
+    if ((kind == 9 || kind == 10) && e->sl[pf.slot].conv) kve::drop_kind(*e->sl[pf.slot].conv, kind);
     // [ckpt-tail] review L1: likewise the oldest message start beyond ckpt_tail - 1 goes before the new one is written
     if (kind == 8 && e->sl[pf.slot].conv) kve::drop_oldest_kind(*e->sl[pf.slot].conv, 8, e->ckpt_tail - 1);
     auto st = e->save_state(pf.slot, false, kind);
     e->add_ck(e->sl[pf.slot].conv, st);  // (the prompt's slot: qe_prefill_multi)
-    if (kind == 1) e->pin_prefix(pf.slot, pos, st);  // the system end of an agent kind: pinned outside the LRU
+    // The shortened system/tool checkpoint can serve even a different short
+    // user turn. Avoid pinning a second overlapping copy when it exists.
+    if (kind == 10 || (kind == 1 && pf.df_shared_tail < e->ckpt_min))
+        e->pin_prefix(pf.slot, pos, st);
 }
 
 // debug, off by default: FLASH_PF_PASS_LOG=1 prints every prefill pass (rows, prompts, wall ms); FLASH_PROF_PF=a,b:

@@ -1291,6 +1291,21 @@ class Generator:
             import inkling
             self.marks.out.update(inkling.marks(self.tok))
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
+        self.persistent_tokens = None
+        cache_root = getattr(args, "q35_cache_root", None)
+        if cache_root:
+            import shared_token_cache as stc
+            import sqlite3
+            import tokenizers
+            from pathlib import Path
+            try:
+                ns = stc.namespace(tok_json, tokenizers.__version__, Path(args.template).read_bytes(),
+                                   self.seg_mark, Path(__file__).with_name("content_markers.py").read_bytes())
+                self.persistent_tokens = stc.SharedTokenCache(
+                    cache_root, ns, max(self.tok.get_vocab().values()) + 1)
+                print(f"[cache] persistent segment and toolset index: {self.persistent_tokens.path}", flush=True)
+            except (OSError, sqlite3.Error, ValueError) as ex:
+                print(f"[cache] persistent token index unavailable: {ex}; normal tokenization remains active", flush=True)
         self.seg_cache = collections.OrderedDict()
         self.seg_tokens = 0
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
@@ -1922,6 +1937,9 @@ class Generator:
         content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
         ids = Ids()
         mk = getattr(self, "marks", None)
+        persistent = getattr(self, "persistent_tokens", None)
+        if persistent is not None:
+            from shared_token_cache import eligible
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
             for i, part in enumerate(text.split(sm)):
@@ -1938,7 +1956,13 @@ class Generator:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
                 if t is None:
-                    t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                    disk_ok = persistent is not None and eligible(seg)
+                    if disk_ok:
+                        t = persistent.get_segment(seg)
+                    if t is None:
+                        t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                        if disk_ok:
+                            persistent.put_segment(seg, t)
                     self.seg_cache[seg] = t
                     self.seg_tokens += len(t)
                     while self.seg_tokens > 2_000_000 and self.seg_cache:
@@ -4228,12 +4252,45 @@ def build_app(gen: Generator, args):
                 "modalities": {"vision": gen.vision is not None},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off
 
+    @app.post("/v1/qengine/toolsets")
+    async def register_toolset(req: Request):
+        from shared_token_cache import CacheError
+        cache = getattr(gen, "persistent_tokens", None)
+        if cache is None:
+            return JSONResponse({"error": {"message": "persistent toolsets are disabled",
+                                           "type": "invalid_request_error"}}, status_code=503)
+        try:
+            body = await req.json()
+            tools = body.get("tools") if isinstance(body, dict) else None
+            cache._validate_tools(tools)
+            if getattr(args, "sort_tools", 1):
+                tools = canonical_tools(tools)
+            ref = cache.register_tools(tools)
+            return {"id": ref, "object": "qengine.toolset", "tool_count": len(tools)}
+        except (CacheError, ValueError, TypeError) as ex:
+            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error"}},
+                                status_code=400)
+
+    @app.get("/v1/qengine/cache")
+    async def shared_cache_stats():
+        cache = getattr(gen, "persistent_tokens", None)
+        return {"enabled": cache is not None,
+                "managed_disk_gib": getattr(args, "q35_cache_total_gb", None),
+                "token_index": cache.stats() if cache is not None else None}
+
     # ---------------- OpenAI chat completions ----------------
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         t_in = time.time()  # [ink-srv-gap] QE_REQ_PROF=1: one line of server-side stamps per streamed request
         body = await req.json()
         t_json = time.time()
+        if isinstance(body, dict) and "qengine_toolset" in body:
+            from shared_token_cache import CacheError, resolve_toolset
+            try:
+                body = resolve_toolset(body, getattr(gen, "persistent_tokens", None))
+            except CacheError as ex:
+                return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
+                                               "param": "qengine_toolset"}}, status_code=400)
         bad = request_shape_error(body)
         if bad:
             return JSONResponse({"error": {"message": bad[1], "type": "invalid_request_error", "param": bad[0]}},
