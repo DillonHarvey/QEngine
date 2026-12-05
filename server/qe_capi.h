@@ -111,6 +111,7 @@ void qe_mem_pressure(void* e);  // only the host-memory part of qe_mem_guard (th
 void qe_persist(void* e);
 int qe_num_archives(void* e);
 int qe_num_disk_archives(void* e);
+int qe_disk_dedup_info(void* e, long long* out); // optional: {managed, reserved, logical, objects, manifests, saved} bytes/counts; 1 active
 int qe_disk_flush(void* e, double seconds);  // optional (Flash-Next): wait for the queued disk cache files; 1 = all written
 
 // ======================================================= TIER 6 "monitor" (all or none; dashboard)

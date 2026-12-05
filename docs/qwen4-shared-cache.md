@@ -98,6 +98,30 @@ When the shared and private portions differ, the server renders and encodes a sh
 
 The hint is advisory; it does not mean tokens have been cached, pinned, or restored. Native memory budgets, checkpoint selection, compatible build/model/steering, exact contextual prefix match and the DFlash2 2,048-token draft-window replay bound still apply. The source registry and persistent rendered-segment cache remain within their prior disk budget. GET /v1/qengine/cache reports prompt_layout counters (probe hits/misses, failures, adjusted hints, shared/system prefix token totals and RAM probe size). OpenAI prompt_tokens_details.qengine_layout includes system_prefix_tokens, shared_prefix_tokens, checkpoint_hint_tokens and status; cached_tokens remains the actual native reuse count. Changing early shared content, a preceding tool schema, tokenizer/template or reasoning options can still invalidate the native prefix. No automatic semantic reordering of existing history or automatic client profile migration is performed.
 
+## KV prefix deduplication (experimental, native disk tier)
+
+Enable on a rebuilt Flash/Qwen4 library using `FLASH_DISK_DEDUP=1` in addition to the persistent disk cache. For DFlash2:
+
+```bash
+FLASH_DISK_DEDUP=1 QE_DRAFTER=dflash2 QE_DF_CACHE=1 QE_DFLASH=/path/to/drafter QE_DEVICES=0,1 server/run.sh 8080 --model /path/to/target --disk-cache /path/to/cache --disk-cache-gb 64
+```
+
+The v3 `.qfk` manifest preserves v2 token IDs, fingerprint, steering key, per-rank segment/state positions, layout sizes and checksums, but contains no inline KV payload. Immutable `.qkb` objects in `kv/.qfk-blobs-v1` hold complete rank-local archive blobs. The native background writer identifies each object by the existing 64-bit KV checksum and byte length, then compares every byte before sharing an existing object. A collision or damaged object refuses the write. Each manifest maintains separate contextual metadata; storage sharing does not imply contextual model-state interchangeability. Newly captured pinned prefixes are attached to their own source conversation when no archive rows exist yet, preserving the same immutable segment shape for forks. Existing native prefix/steering/model checks and draft-window replay restriction remain unchanged.
+
+The single writer reserves only missing objects plus the manifest. The LRU catalog counts unique file lengths, old v2 files and in-progress reservations under the existing disk budget. Shared objects stay alive until the last manifest and pending writer reference releases them; reader leases prevent eviction or replacement during an active restore. Objects are synced before manifest publication. Restart recovery rebuilds reference counts and removes abandoned partials/orphan objects. Missing or corrupt data is refused and the prompt prefills normally. Compatible v2 files remain readable and count in the budget; they are not rewritten automatically. Model/build/layout invalidation still applies.
+
+Opt-in for a fresh directory. Once a dedup object directory exists the new binary continues using the CAS catalog, even if the flag is omitted. To revert use a fresh dedicated cache directory (stop the server first); do not downgrade an older binary into the same directory. Keep the cache private. Directory flock allows one native writer process. Use a local Linux filesystem with atomic rename, directory fsync and reliable locking. The 63.5 GiB native allocation remains inside the default 64 GiB managed disk limit; filesystem metadata/block rounding, unknown files and unrelated logs are not a filesystem quota.
+
+`/api/stats` archive info includes `disk_dedup.managed_bytes`, `reserved_bytes`, `logical_bytes`, `unique_objects`, `manifests`, `saved_bytes` where the optional native ABI is present. In CAS mode `disk_bytes` reports committed managed file lengths across all fingerprints. Check logs for active mode. Deduplication is exact whole-blob equality, not arbitrary sub-blob or cross-segmentation deduplication; it does not reduce active VRAM usage or guarantee latency improvements. Hashing and byte comparison (which reads existing large objects from disk) run on the background writer.
+
+CPU test (no CUDA required):
+
+```bash
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_dedup_unit.cpp -o /tmp/kv_dedup_unit && /tmp/kv_dedup_unit
+```
+
+Before production, rebuild native library and compare v2/v3 cold/warm/restart restores on TP1 and TP2, exact greedy outputs, real common-prefix disk savings, cancellation/eviction, model/steering changes and full-disk behavior. Confirm unchanged behavior with dedup off. CUDA integration has not been validated on the workstation.
+
 ## Validation gates
 
 ```bash

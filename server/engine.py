@@ -76,6 +76,7 @@ SIGS = {
     "qe_num_archives": (c_int, [c_void_p]),
     "qe_num_disk_archives": (c_int, [c_void_p]),
     "qe_disk_flush": (c_int, [c_void_p, ctypes.c_double]),
+    "qe_disk_dedup_info": (c_int, [c_void_p, P_i64]),
     "qe_last_copied": (c_int, [c_void_p]),
     "qe_last_from_archive": (c_int, [c_void_p]),
     "qe_slot_info": (None, [c_void_p, c_int, P_i64]),
@@ -718,9 +719,16 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 r = cb[6 * k:6 * k + 6]
                 cl.append({"id": r[0], "tokens": r[1], "where": "slot %d" % r[2] if r[2] >= 0 else "archive",
                               "idle_s": round(r[3] / 1000.0, 1) if r[3] >= 0 else None, "generating": bool(r[5])})
+        archives = {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
+                    "pinned_bytes": a[4], "pinned_used": a[5]}
+        if convs and "qe_disk_dedup_info" in self.fns:
+            d = (ctypes.c_longlong * 6)()
+            if L.qe_disk_dedup_info(h, d):
+                archives["disk_dedup"] = {"managed_bytes": d[0], "reserved_bytes": d[1],
+                                         "logical_bytes": d[2], "unique_objects": d[3],
+                                         "manifests": d[4], "saved_bytes": d[5]}
         return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
-                "archives": {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
-                             "pinned_bytes": a[4], "pinned_used": a[5]},
+                "archives": archives,
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},
                 "paused": c[5]}
 

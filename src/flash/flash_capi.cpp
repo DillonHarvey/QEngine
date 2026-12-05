@@ -62,6 +62,7 @@
 #include "kv_evict.h"
 #include "host_slabs.h"
 #include "kv_disk.h"
+#include "kv_dedup.h"
 #include "../host_mem.h"
 #include "../host_budget.h"
 [[noreturn]] void qe_wd_host_timeout(const char* what);  // kernels/watchdog.cu: report + exit 75
@@ -2137,6 +2138,14 @@ struct FE {
         p.bytes = need;
         p.used = ++tick;
         pins.push_back(std::move(p));
+        // Attach the newly captured prefix to its source too. These rows
+        // came from this very slot, not another request's numerical state.
+        // Subsequent sync writes only the suffix, sharing the segment shape.
+        if (dk_dedup && c->kv_n == 0 && c->segs.empty()) {
+            c->segs.push_back(kv);
+            c->kv_n = pos;
+            c->toks.assign(q.hist.begin(), q.hist.begin() + pos);
+        }
         pin_used += need;
         n_pin++;
         fprintf(stderr, "[qflash] archive: pinned system prefix %d tokens of slot %d (%.2f GB: KV %.2f + state %.2f; "
@@ -2163,11 +2172,14 @@ struct FE {
         bool whole = false;
         std::vector<std::pair<size_t, std::shared_ptr<HBlob>>> items;  // the blob's index in m, its memory
         int fd = -1;
+        kvd::DedupStore* dedup = nullptr;
+        std::unique_ptr<kvd::DedupStore::Lease> lease;
         std::thread th;
         std::atomic<bool> done{false};
         bool ok = false, damaged = false;
         double t0 = 0;
     };
+    std::unique_ptr<kvd::DedupStore> dk_dedup;  // outlives writer and restore leases
     std::unique_ptr<kvd::Writer> dk;
     std::unique_ptr<DkLoad> dk_load;
     std::string dk_dir, dk_fp;
@@ -2185,16 +2197,34 @@ struct FE {
         for (auto& x : dk_idx)
             if (x.own) { n++; b += (long long)x.bytes; }
         dk_n = n;
-        dk_b = b;
+        if (dk_dedup) {
+            const auto st = dk_dedup->stats();
+            dk_b = (long long)(st.used - st.reserved);
+        } else dk_b = b;
     }
     void dk_drop(const std::string& path) {
         for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
             if (it->path == path) {
+                // Do not delete a newer manifest at this path or a live lease.
+                if (dk_dedup && !dk_dedup->drop(path, &it->m)) return;
                 dk_used -= std::min(dk_used, it->bytes);
                 dk_idx.erase(it);
                 break;
             }
-        unlink(path.c_str());
+        if (!dk_dedup) unlink(path.c_str());
+    }
+    void dk_prune() {
+        if (!dk_dedup) return;
+        for (auto it = dk_idx.begin(); it != dk_idx.end();)
+            if (!dk_dedup->matches(it->path, it->m)) it = dk_idx.erase(it);
+            else ++it;
+        // Background CAS admission can evict old manifests.
+        for (auto& c : convs)
+            if (!c.dk_path.empty() && std::none_of(dk_idx.begin(), dk_idx.end(),
+                    [&](const DkEnt& x) { return x.path == c.dk_path; })) {
+                c.dk_path.clear();
+                c.dk_sig = 0;
+            }
     }
     // room for `need` more bytes in the budget and on the disk (the LRU file goes first, also another configuration's), false
     // without deleting anything when even that would not make room
@@ -2273,7 +2303,8 @@ struct FE {
             }
         if (!states) return;
         const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 + j.m.blobs.size() * (uint64_t)(20 + 16 * ng) + dk_fp.size() + j.m.steer.size() + 64;
-        if (!dk_room(need)) {
+        // The CAS writer reserves only missing objects, off this thread.
+        if (!dk_dedup && !dk_room(need)) {
             if (t - dk_room_log > 60000) {
                 dk_room_log = t;
                 fprintf(stderr, "[qflash] disk cache: no room for conversation %d (%d tokens, %.2f GB; budget %.0f GB, %.2f GB used): it stays in memory only\n",
@@ -2295,9 +2326,12 @@ struct FE {
         }
         c.dk_sig = sig;
         c.dk_ms = t;
-        dk_used += need;
-        dk_inflight += need;
-        dk->push(std::move(j), need, !eager);
+        if (dk_dedup) dk->push(std::move(j), 0, !eager);
+        else {
+            dk_used += need;
+            dk_inflight += need;
+            dk->push(std::move(j), need, !eager);
+        }
     }
     // finished writes into the index, a finished read into the archive
     void dk_reap() {
@@ -2310,14 +2344,19 @@ struct FE {
             for (auto& x : convs)
                 if (x.id == d.key) c = &x;
             if (d.ok) {
+                // A later queued write may already have evicted/replaced this.
+                if (dk_dedup && !dk_dedup->matches(d.path, d.m)) {
+                    if (c) c->dk_sig = 0;
+                    continue;
+                }
                 dk_drop_entry(d.path);
                 DkEnt en;
                 en.path = d.path;
-                en.bytes = d.m.data_off + d.m.total;
+                en.bytes = d.m.data_off + (d.m.external ? 0 : d.m.total);
                 en.last_s = wall_s();
                 en.own = true;
                 en.m = std::move(d.m);
-                dk_used += en.bytes;
+                if (!dk_dedup) dk_used += en.bytes;
                 dk_idx.push_back(std::move(en));
                 // the file it replaces, also when another write came between
                 if (!d.old_path.empty() && d.old_path != d.path) dk_drop(d.old_path);
@@ -2327,7 +2366,12 @@ struct FE {
                 }
                 dk_backoff = 60000;
                 dk_retry_at = 0;
-                fprintf(stderr, "[qflash] disk cache: saved %zu tokens, %.2f GB in %.1f s (%s)\n", dk_idx.back().m.toks.size(),
+                if (dk_dedup) {
+                    const auto st = dk_dedup->stats();
+                    fprintf(stderr, "[qflash] disk cache: saved %zu tokens, CAS %.2f GB logical / %.2f GB unique committed (%.2f GB saved), %.1f s (%s)\n",
+                            dk_idx.back().m.toks.size(), st.logical / 1e9, (st.used - st.reserved) / 1e9,
+                            st.saved / 1e9, d.ms / 1000.0, d.path.c_str());
+                } else fprintf(stderr, "[qflash] disk cache: saved %zu tokens, %.2f GB in %.1f s (%s)\n", dk_idx.back().m.toks.size(),
                         dk_idx.back().bytes / 1e9, d.ms / 1000.0, d.path.c_str());
             } else if (!d.cancelled) {
                 if (c) c->dk_sig = 0;
@@ -2337,6 +2381,7 @@ struct FE {
                 dk_backoff = std::min(dk_backoff * 2, 600000.0);
             }
         }
+        dk_prune();
         dk_count();
     }
     // (the index entry only: the file on disk was just replaced)
@@ -2404,7 +2449,14 @@ struct FE {
             return false;
         };
         if (tot > eff_budget()) return refuse("larger than the archive allows");
-        if ((l->fd = open(l->path.c_str(), O_RDONLY | O_CLOEXEC)) < 0) return refuse(strerror(errno));
+        l->dedup = dk_dedup.get();
+        if (l->dedup) {
+            l->lease = l->dedup->pin(l->path, m);
+            if (!l->lease) return refuse("manifest evicted, replaced, or being written");
+        }
+        if (m.external) {
+            if (!l->dedup) return refuse("deduplicated manifest has no object store");
+        } else if ((l->fd = open(l->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) < 0) return refuse(strerror(errno));
         for (size_t i : use) {
             const kvd::BlobMeta& b = m.blobs[i];
             std::vector<size_t> sz(b.size.begin(), b.size.end());
@@ -2419,7 +2471,7 @@ struct FE {
                 h = x;
             }
             if (!h) {
-                close(l->fd);
+                if (l->fd >= 0) close(l->fd);
                 return refuse("no room in the archive");
             }
             l->items.emplace_back(i, std::move(h));
@@ -2431,21 +2483,27 @@ struct FE {
                 bool ok = true, damaged = false;
                 for (auto& it : p->items) {
                     for (size_t r = 0; ok && r < it.second->p.size(); r++) {
-                        const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
-                        if (!kvd::read_all(p->fd, it.second->p[r], sz, off)) ok = false;
-                        else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
+                        if (p->m.external) {
+                            if (!p->dedup->read_external(p->m, it.first, (int)r, it.second->p[r])) {
+                                ok = false; damaged = true;
+                            }
+                        } else {
+                            const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
+                            if (!kvd::read_all(p->fd, it.second->p[r], sz, off)) ok = false;
+                            else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
+                        }
                     }
                 }
 #ifdef POSIX_FADV_DONTNEED
-                posix_fadvise(p->fd, 0, 0, POSIX_FADV_DONTNEED);
+                if (p->fd >= 0) posix_fadvise(p->fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-                close(p->fd);
+                if (p->fd >= 0) close(p->fd);
                 p->ok = ok;
                 p->damaged = damaged;
                 p->done = true;
             });
         } catch (const std::exception& ex) {
-            close(l->fd);
+            if (l->fd >= 0) close(l->fd);
             return refuse(ex.what());
         }
         dk_load = std::move(l);
@@ -2462,6 +2520,7 @@ struct FE {
         if (!l->ok) {
             fprintf(stderr, "[qflash] disk cache: %s refused (%s): the prompt prefills\n", l->path.c_str(),
                     l->damaged ? "checksum mismatch, file removed" : "read error");
+            l->lease.reset();
             if (l->damaged) dk_drop(l->path);
             else if (en) en->fail_ms = now_ms();
             dk_count();
@@ -2489,7 +2548,8 @@ struct FE {
         }
         const int id = d.id;
         convs.push_back(std::move(d));
-        utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used
+        if (l->dedup) l->dedup->touch(l->path, l->m);
+        else utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used
         if (en) en->last_s = wall_s();
         fprintf(stderr, "[qflash] disk cache: conversation %d read back, %d of %zu tokens, %.2f GB in %.2f s (%s)\n", id, l->whole ? (int)k.size() : l->L,
                 k.size(), bytes / 1e9, ms / 1000.0, l->path.c_str());
@@ -2603,6 +2663,18 @@ struct FE {
         if (dk_eager) fprintf(stderr, "[qflash] disk cache: eager (--disk-eager): every conversation is written after each reply once archived\n");
         dk_load_ms = env_double("FLASH_DISK_LOAD_S", dk_load_ms / 1000.0) * 1000.0;
         dk_fp = dk_fingerprint(model);
+        // Opt-in for new stores. Keep accounting existing CAS data even if
+        // the flag is omitted; a fresh directory is needed to revert.
+        struct stat cas_stat;
+        if (env_int("FLASH_DISK_DEDUP", 0) != 0 ||
+            lstat(kvd::DedupStore::object_directory(dk_dir).c_str(), &cas_stat) == 0) {
+            try {
+                auto store = std::make_unique<kvd::DedupStore>(dk_dir, dk_budget, dk_reserve);
+                if (!store->recover()) return off("KV dedup recovery/admission failed (not falling back to flat files in this directory)");
+                dk_dedup = std::move(store);
+            } catch (const std::exception& ex) { return off(ex.what()); }
+            fprintf(stderr, "[qflash] experimental KV disk dedup enabled: %s\n", dk_dir.c_str());
+        }
         int other = 0, bad = 0, unfit = 0;
         if (DIR* d = opendir(dk_dir.c_str())) {
             while (dirent* de = readdir(d)) {
@@ -2613,11 +2685,12 @@ struct FE {
                 DkEnt en;
                 en.path = path;
                 const char* why = "";
-                const kvd::Read v = kvd::read_header(path, dk_fp, en.m, &why);
+                const kvd::Read v = kvd::read_header(path, dk_fp, en.m, &why, bool(dk_dedup));
                 if (v == kvd::RD_NOT_OURS) continue;
                 if (v == kvd::RD_BAD) {
                     fprintf(stderr, "[qflash] disk cache: refused and removed %s: %s\n", path.c_str(), why);
-                    unlink(path.c_str());
+                    if (dk_dedup) dk_dedup->drop(path);
+                    else unlink(path.c_str());
                     bad++;
                     continue;
                 }
@@ -2628,18 +2701,30 @@ struct FE {
                 en.own = v == kvd::RD_OK && (int)en.m.toks.size() <= ctx && dk_fits(en.m);
                 if (v == kvd::RD_OTHER) other++;
                 else if (!en.own) unfit++;
-                if (!en.own) en.m = kvd::Meta{};
-                dk_used += en.bytes;
+                if (dk_dedup) {
+                    // Catalog accounts for every fingerprint; index only
+                    // entries this engine may actually restore.
+                    if (!en.own || !dk_dedup->matches(path, en.m)) continue;
+                } else {
+                    if (!en.own) en.m = kvd::Meta{};
+                    dk_used += en.bytes;
+                }
                 dk_idx.push_back(std::move(en));
             }
             closedir(d);
         }
-        dk_room(0);
+        if (!dk_dedup) dk_room(0);
         dk_count();
         std::signal(SIGXFSZ, SIG_IGN);  // (a file size limit is a failed write, not the end of the server)
         try {
-            dk = std::make_unique<kvd::Writer>();
+            if (dk_dedup) dk = std::make_unique<kvd::Writer>(
+                [store = dk_dedup.get()](kvd::Job& j, const std::atomic<bool>* cancel, int& err) {
+                    return store->write(j, cancel, err);
+                });
+            else dk = std::make_unique<kvd::Writer>();
         } catch (const std::exception& ex) {
+            dk_dedup.reset();
+            dk_idx.clear(); dk_used = 0; dk_count();
             return off(ex.what());
         }
         fprintf(stderr, "[qflash] disk cache %s: %d conversations, %.2f GB (budget %.0f GB); refused: %d of another build, model or layout (kept, removed when room is needed), "
@@ -7500,6 +7585,15 @@ int qe_num_archives(void* p) {
     return c;
 }
 int qe_num_disk_archives(void* p) { return ((FE*)p)->dk_n.load(); }
+// Optional ABI, separate from qe_archive_info's fixed six doubles.
+int qe_disk_dedup_info(void* p, long long* out) {
+    FE* e = (FE*)p;
+    if (!e->dk_dedup || !out) return 0;
+    const auto st = e->dk_dedup->stats();
+    out[0] = st.used; out[1] = st.reserved; out[2] = st.logical;
+    out[3] = st.objects; out[4] = st.manifests; out[5] = st.saved;
+    return 1;
+}
 
 // ---- monitor tier
 void qe_slot_info(void* p, int i, long long* out) {
