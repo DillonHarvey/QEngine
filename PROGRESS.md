@@ -44,6 +44,11 @@
 - Review gates: CUDA build and actual checkpoint preflight/standalone probe; verify actual Qwen4 prompt capture vs reference, run TP1/TP2 probe, inspect EOS/partial acceptance and compare outputs. The strict token parity gate can fail for shape-dependent target numerics even when the accept logic is sound; investigate rather than relaxing it silently. The full-vocab BF16 head/replicated draft precision is deliberately expensive.
 - No CUDA toolkit/GPU available here. CPU acceptance rule previously passed 302 cases, but neither CUDA adapter nor target-probe runtime compiled or executed. Normal server remains unchanged.
 
+## Milestone 4a — distributed draft-head candidate merge (CPU tested)
+- Added a CUDA-independent vocabulary partition validator and top-k merge of rank-local candidate buffers. Correctly remaps local row IDs, handles sentinel scores, rejects duplicate/invalid candidates, and sorts ties by global ID.
+- Actual chat CPU run: g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_candidates_unit.cpp -o /tmp/q35_dflash_candidates_unit && /tmp/q35_dflash_candidates_unit. 211 cases passed, including 200 randomized TP1/TP2 merges against full-vocabulary CPU oracle and invalid-input cases. Exact tested blob hashes verified on upload.
+- This oracle is groundwork for reusing existing Q35 output head shards, avoiding a duplicate full BF16 head. It does not yet change GPU execution. Production GPU-native candidate gather remains a later optimization.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.
