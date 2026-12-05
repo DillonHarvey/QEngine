@@ -7,8 +7,7 @@ build/
 # model weights, references and local data (not distributed in git)
 models/
 !docs/models/
-/model/Qwen4-35B-A3B-Dflash2/
-/model/Qwen4-35B-A3B-INT4-DenseINT8-QEngine/
+/model/
 refs/
 bench/data/
 bench/compare/stage/
