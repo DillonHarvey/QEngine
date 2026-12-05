@@ -21,6 +21,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +32,7 @@
 namespace kvd {
 
 constexpr char kMagic[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '2'};
+constexpr char kManifestMagic[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '3'};
 constexpr uint32_t kMaxHeader = 1u << 28;
 constexpr size_t kChunk = (size_t)64 << 20;
 
@@ -78,7 +81,9 @@ struct Meta {
     std::vector<int> toks;
     int kv_n = 0, ng = 0;
     std::vector<BlobMeta> blobs;
-    uint64_t data_off = 0, total = 0;  // file offset of the first blob, bytes of all blobs
+    uint64_t data_off = 0, total = 0;  // header bytes, logical bytes of all blobs
+    bool external = false;  // v3 manifest; payload lives in the deduplicated object store
+    uint64_t header_hash = 0;
 };
 inline uint64_t data_bytes(const Meta& m) {
     uint64_t t = 0;
@@ -112,10 +117,12 @@ inline std::vector<char> encode_header(Meta& m) {
     }
     const char* t = (const char*)m.toks.data();
     body.insert(body.end(), t, t + m.toks.size() * 4);
-    std::vector<char> out(kMagic, kMagic + 8);
+    const char* magic = m.external ? kManifestMagic : kMagic;
+    std::vector<char> out(magic, magic + 8);
     put(out, (uint32_t)body.size());
     out.insert(out.end(), body.begin(), body.end());
-    put(out, hash_bytes(body.data(), body.size()));
+    m.header_hash = hash_bytes(body.data(), body.size());
+    put(out, m.header_hash);
     m.data_off = out.size();
     m.total = data_bytes(m);
     return out;
@@ -156,9 +163,10 @@ enum Read {
     RD_BAD,       // truncated or damaged
 };
 // the header of a file; the file's length is checked too. A file of another fingerprint: only that verdict
-inline Read read_header(const std::string& path, const std::string& fp, Meta& m, const char** why = nullptr) {
+inline Read read_header(const std::string& path, const std::string& fp, Meta& m, const char** why = nullptr,
+                        bool allow_external = false, bool any_fp = false) {
     auto bad = [&](const char* w) { if (why) *why = w; return RD_BAD; };
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return bad("cannot open");
     struct Close { int fd; ~Close() { close(fd); } } cl{fd};
     struct stat st;
@@ -167,7 +175,8 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
     uint32_t len = 0;
     if ((size_t)st.st_size < 8) return RD_NOT_OURS;
     if (!read_all(fd, mg, 8, 0)) return bad("cannot read");
-    if (memcmp(mg, kMagic, 8) != 0) return RD_NOT_OURS;
+    m.external = memcmp(mg, kManifestMagic, 8) == 0;
+    if (m.external ? !allow_external : memcmp(mg, kMagic, 8) != 0) return RD_NOT_OURS;
     if ((size_t)st.st_size < 12 || !read_all(fd, &len, 4, 8)) return bad("truncated header");
     if (len > kMaxHeader || (uint64_t)st.st_size < 12ull + len + 8) return bad("truncated header");
     std::vector<char> body(len);
@@ -186,7 +195,7 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
     if (!get(&fl, 4) || fl > len - off) return bad("header fields");
     m.fp.assign(body.data() + off, fl);
     off += fl;
-    if (m.fp != fp) return RD_OTHER;
+    if (!any_fp && m.fp != fp) return RD_OTHER;
     uint32_t sl = 0;
     if (!get(&sl, 4) || sl > len - off) return bad("header fields");
     m.steer.assign(body.data() + off, sl);
@@ -195,6 +204,7 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
     if (n <= 0 || kv < 0 || kv > n || ng <= 0 || ng > 64 || nb > 1u << 16) return bad("header fields");
     m.kv_n = kv;
     m.ng = ng;
+    if ((uint64_t)nb * (20 + 16ull * ng) + (uint64_t)n * 4 != len - off) return bad("blob count");
     m.blobs.resize(nb);
     for (auto& b : m.blobs) {
         int32_t f[5];
@@ -207,11 +217,17 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
         if (b.kind < KV_SEG || b.kind > CK_STATE || b.a < 0) return bad("header fields");
         if (b.kind == KV_SEG ? b.b <= b.a || b.a >= n : b.a > n) return bad("header fields");
     }
+    if ((uint64_t)n * 4 != len - off) return bad("token count");
     m.toks.resize(n);
     if (!get(m.toks.data(), (size_t)n * 4) || off != len) return bad("header fields");
     m.data_off = 12ull + len + 8;
-    m.total = data_bytes(m);
-    if ((uint64_t)st.st_size != m.data_off + m.total) return bad("truncated data");
+    m.header_hash = h;
+    m.total = 0;
+    for (const auto& b : m.blobs) for (uint64_t sz : b.size) {
+        if (sz > std::numeric_limits<uint64_t>::max() - m.data_off - m.total) return bad("payload overflow");
+        m.total += sz;
+    }
+    if ((uint64_t)st.st_size != m.data_off + (m.external ? 0 : m.total)) return bad("truncated data");
     return RD_OK;
 }
 
@@ -225,6 +241,7 @@ inline uint64_t blob_off(const Meta& m, size_t i, int r) {
 }
 // one card's bytes of a blob into memory, checked
 inline bool read_blob(int fd, const Meta& m, size_t i, int r, void* dst) {
+    if (m.external) return false;  // never interpret a manifest as a flat payload
     const uint64_t n = m.blobs[i].size[r];
     return read_all(fd, dst, n, blob_off(m, i, r)) && hash_bytes(dst, n) == m.blobs[i].hash[r];
 }
@@ -249,6 +266,7 @@ struct Done {
 // The whole write: hashes, <path>.part, sync, rename. A cancel between chunks stops it. false: nothing stays behind
 inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     Meta& m = j.m;
+    m.external = false;
     for (size_t i = 0; i < m.blobs.size(); i++) {
         m.blobs[i].hash.resize(m.ng);
         for (int r = 0; r < m.ng; r++) {
@@ -277,7 +295,8 @@ inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
 // One background thread; the caller's thread pushes jobs and collects results, the writer touches nothing else.
 class Writer {
 public:
-    Writer() : th_([this] { loop(); }) {}
+    using Write = std::function<bool(Job&, const std::atomic<bool>*, int&)>;
+    explicit Writer(Write write = write_file) : write_(std::move(write)), th_([this] { loop(); }) {}
     ~Writer() { stop(); }
     // A job of the same conversation still queued is replaced, one being written is cancelled (it stops within a chunk).
     // cancel_running = false ([disk-eager], a write after every reply): the one being written finishes (at most one in flight
@@ -361,7 +380,9 @@ private:
             l.unlock();
             const auto t0 = std::chrono::steady_clock::now();
             int err = 0;
-            const bool ok = write_file(it.j, &cancel_, err);
+            bool ok = false;
+            try { ok = write_(it.j, &cancel_, err); }
+            catch (...) { err = EIO; }  // cache failures cannot terminate inference
             it.j.hold.clear();  // (the blobs of an evicted conversation go back to the archive's memory here)
             it.j.ptr.clear();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -381,6 +402,7 @@ private:
     std::string cur_path_;
     bool busy_ = false, stop_ = false;
     std::atomic<bool> cancel_{false};
+    Write write_;
     std::thread th_;
 };
 
