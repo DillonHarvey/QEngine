@@ -78,6 +78,8 @@ SIGS = {
     "qe_disk_flush": (c_int, [c_void_p, ctypes.c_double]),
     "qe_disk_dedup_info": (c_int, [c_void_p, P_i64]),
     "qe_disk_policy_info": (c_int, [c_void_p, P_i64]),
+    "qe_cache_prewarm_tick": (None, [c_void_p]),
+    "qe_cache_prewarm_info": (c_int, [c_void_p, P_i64]),
     "qe_last_copied": (c_int, [c_void_p]),
     "qe_last_from_archive": (c_int, [c_void_p]),
     "qe_slot_info": (None, [c_void_p, c_int, P_i64]),
@@ -630,6 +632,11 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def num_disk_archives(self):
         return self.lib.qe_num_disk_archives(self.h) if "qe_num_disk_archives" in self.fns else 0
 
+    def cache_prewarm_tick(self):
+        """Scheduler idle only. Optional native disk read; no model inference."""
+        if "qe_cache_prewarm_tick" in self.fns:
+            self.lib.qe_cache_prewarm_tick(self.h)
+
     def persist(self):
         """Archive every live slot (memory + disk cache). 27B: waits for the disk writes; Flash-Next: disk_flush waits."""
         if "qe_persist" in self.fns:
@@ -735,6 +742,12 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                             "name": "smart" if policy[0] else "lru", "evictions": policy[1],
                             "reclaimed_bytes": policy[2], "admission_refusals": policy[3],
                             "reuse_touches": policy[4], "hot_manifests": policy[5]}
+        if convs and "qe_cache_prewarm_info" in self.fns:
+            w = (ctypes.c_longlong * 9)()
+            if L.qe_cache_prewarm_info(h, w):
+                archives["prewarm"] = {"limit_bytes": w[0], "scheduled_bytes": w[1],
+                    "attempts": w[2], "completed": w[3], "loaded_bytes": w[4],
+                    "cancelled": w[5], "failed": w[6], "reuse_hits": w[7], "reused_tokens": w[8]}
         return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
                 "archives": archives,
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},

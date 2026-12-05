@@ -63,6 +63,7 @@
 #include "host_slabs.h"
 #include "kv_disk.h"
 #include "kv_dedup.h"
+#include "kv_prewarm.h"
 #include "../host_mem.h"
 #include "../host_budget.h"
 [[noreturn]] void qe_wd_host_timeout(const char* what);  // kernels/watchdog.cu: report + exit 75
@@ -358,6 +359,7 @@ struct Conv {
     uint64_t dk_sig = 0;
     double dk_ms = -1e18;
     bool dk_no = false;
+    bool dk_prewarmed = false; // speculative host-only restore; never write it back merely because it was warmed
 };
 
 // A pinned prefix (FLASH_PREFIX_GB): the KV rows [0, n) and the committed state at n of a system end (the server's
@@ -2163,13 +2165,16 @@ struct FE {
         uint64_t bytes = 0;
         double last_s = 0;     // wall clock, the file's modification time: LRU across restarts
         double fail_ms = -1e18;  // a read failed: not tried again for a while
+        bool warm_tried = false;
     };
     struct DkLoad {
         std::string path;
         kvd::Meta m;
         int L = 0;
         long long steer = -1;  // the key of the request it was read for: its steering, in this run's numbering (the same id)
-        bool whole = false;
+        bool whole = false, prewarm = false;
+        uint64_t planned_bytes = 0;
+        std::atomic<bool> cancel{false};
         std::vector<std::pair<size_t, std::shared_ptr<HBlob>>> items;  // the blob's index in m, its memory
         int fd = -1;
         kvd::DedupStore* dedup = nullptr;
@@ -2178,6 +2183,8 @@ struct FE {
         std::atomic<bool> done{false};
         bool ok = false, damaged = false;
         double t0 = 0;
+        // Destruction occurs before thread launch or after join.
+        ~DkLoad() { if (fd >= 0) close(fd); }
     };
     std::unique_ptr<kvd::DedupStore> dk_dedup;  // outlives writer and restore leases
     std::unique_ptr<kvd::Writer> dk;
@@ -2190,6 +2197,10 @@ struct FE {
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
     std::atomic<long long> dk_b{0};
+    uint64_t dk_warm_limit = 0; // cumulative startup/idle read allowance, inside the archive budget
+    double dk_warm_next_ms = 0;
+    std::atomic<long long> dk_warm_attempts{0}, dk_warm_scheduled{0}, dk_warm_done{0}, dk_warm_loaded{0},
+        dk_warm_cancelled{0}, dk_warm_failed{0}, dk_warm_hits{0}, dk_warm_reused{0};
     static double wall_s() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
     void dk_count() {
         int n = 0;
@@ -2444,13 +2455,29 @@ struct FE {
     }
     // Read a file (all of it when the conversation continues, else the rows below L and the state at L) in the background.
     // Its blobs take archive room now, in the one eviction order; what they push out may be on disk too. false: not possible
-    bool dk_begin(const DkPlan& pl) {
+    template <class B>
+    std::shared_ptr<B> dk_alloc_blob(const std::vector<size_t>& sizes, bool prewarm) {
+        if (!prewarm) return new_blob<B>(sizes, nullptr);
+        // Optional reads must not evict real conversations or invoke a memory
+        // guard that reclaims them just to make space for speculative data.
+        if (qe_memp::holding() || qe_hostmem::deficit()) return {};
+        uint64_t need = 0;
+        for (size_t n : sizes)
+            if (!kvwarm::add_rounded(need, n, dk_warm_limit)) return {};
+        if (!make_room((size_t)need, nullptr, ROOM_NONE)) return {};
+        auto b = std::make_shared<B>();
+        b->layout = layout;
+        if (!b->alloc(&hpool, sizes)) return {};
+        return b;
+    }
+    bool dk_begin(const DkPlan& pl, bool prewarm = false) {
         auto l = std::make_unique<DkLoad>();
         l->path = pl.e->path;
         l->m = pl.e->m;
         l->L = pl.L;
         l->whole = pl.whole;
-        l->steer = steer_key();
+        l->prewarm = prewarm;
+        l->steer = prewarm ? -1 : steer_key();
         const kvd::Meta& m = l->m;
         std::vector<size_t> use;
         uint64_t tot = 0;
@@ -2461,7 +2488,9 @@ struct FE {
             use.push_back(i);
             for (uint64_t x : b.size) tot += (x + 4095) / 4096 * 4096;
         }
+        l->planned_bytes = tot;
         auto refuse = [&](const char* why) {
+            if (prewarm) return false;
             pl.e->fail_ms = now_ms();
             fprintf(stderr, "[qflash] disk cache: %s not read back (%s, %.2f GB); the prompt prefills\n", l->path.c_str(), why, tot / 1e9);
             return false;
@@ -2480,18 +2509,15 @@ struct FE {
             std::vector<size_t> sz(b.size.begin(), b.size.end());
             std::shared_ptr<HBlob> h;
             if (b.kind == kvd::KV_SEG) {
-                auto g = new_blob<Seg>(sz, nullptr);
+                auto g = dk_alloc_blob<Seg>(sz, prewarm);
                 if (g) { g->t0 = b.a; g->t1 = b.b; }
                 h = g;
             } else {
-                auto x = new_blob<State>(sz, nullptr);
+                auto x = dk_alloc_blob<State>(sz, prewarm);
                 if (x) { x->pos = b.a; x->prev_m = b.b; x->pend = b.pend; x->kind = b.st_kind; }
                 h = x;
             }
-            if (!h) {
-                if (l->fd >= 0) close(l->fd);
-                return refuse("no room in the archive");
-            }
+            if (!h) return refuse("no room in the archive");
             l->items.emplace_back(i, std::move(h));
         }
         l->t0 = now_ms();
@@ -2499,31 +2525,33 @@ struct FE {
         try {
             p->th = std::thread([p] {
                 bool ok = true, damaged = false;
+                const std::atomic<bool>* cancel = p->prewarm ? &p->cancel : nullptr;
                 try {
-                for (auto& it : p->items) {
-                    for (size_t r = 0; ok && r < it.second->p.size(); r++) {
-                        if (p->m.external) {
-                            if (!p->dedup->read_external(p->m, it.first, (int)r, it.second->p[r])) {
-                                ok = false; damaged = true;
+                    for (auto& it : p->items) {
+                        if (!ok || (cancel && cancel->load())) { ok = false; break; }
+                        for (size_t r = 0; ok && r < it.second->p.size(); r++) {
+                            if (p->m.external) {
+                                if (!p->dedup->read_external(p->m, it.first, (int)r, it.second->p[r], cancel)) {
+                                    ok = false; damaged = !cancel || !cancel->load();
+                                }
+                            } else {
+                                const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
+                                if (!kvd::read_all(p->fd, it.second->p[r], sz, off, cancel)) ok = false;
+                                else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
                             }
-                        } else {
-                            const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
-                            if (!kvd::read_all(p->fd, it.second->p[r], sz, off)) ok = false;
-                            else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
                         }
                     }
-                }
                 } catch (...) { ok = false; } // a cache read allocation/I/O failure is a miss
+                if (cancel && cancel->load()) { ok = false; damaged = false; }
 #ifdef POSIX_FADV_DONTNEED
                 if (p->fd >= 0) posix_fadvise(p->fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-                if (p->fd >= 0) close(p->fd);
+                if (p->fd >= 0) { close(p->fd); p->fd = -1; }
                 p->ok = ok;
                 p->damaged = damaged;
                 p->done = true;
             });
         } catch (const std::exception& ex) {
-            if (l->fd >= 0) close(l->fd);
             return refuse(ex.what());
         }
         dk_load = std::move(l);
@@ -2537,6 +2565,18 @@ struct FE {
         DkEnt* en = nullptr;
         for (auto& x : dk_idx)
             if (x.path == l->path) en = &x;
+        if (l->prewarm) {
+            if (l->cancel.load() || qe_memp::holding() || qe_hostmem::deficit()) {
+                ++dk_warm_cancelled;
+                return;
+            }
+            if (!l->ok) {
+                ++dk_warm_failed;
+                // A failed optional read is not a demand miss or grounds to
+                // delete an archive. A later real restore verifies it again.
+                return;
+            }
+        }
         if (!l->ok) {
             fprintf(stderr, "[qflash] disk cache: %s refused (%s): the prompt prefills\n", l->path.c_str(),
                     l->damaged ? "checksum mismatch, file removed" : "read error");
@@ -2549,7 +2589,7 @@ struct FE {
         Conv d;
         d.id = next_id++;
         d.steer = l->steer;
-        d.used = ++tick;
+        d.used = l->prewarm ? 0 : ++tick; // speculative copies are oldest until real use
         const std::vector<int>& k = l->m.toks;
         d.toks.assign(k.begin(), l->whole ? k.end() : k.begin() + l->L);
         d.kv_n = l->whole ? l->m.kv_n : std::min(l->m.kv_n, l->L);
@@ -2562,12 +2602,21 @@ struct FE {
             else d.ck.push_back(std::static_pointer_cast<State>(it.second));
         }
         d.dk_no = !l->whole;
+        d.dk_prewarmed = l->prewarm;
+        if (l->prewarm) d.dk_path = l->path; // observe real use; dk_no prevents writing this partial copy
         if (l->whole) {
             d.dk_path = l->path;
             d.dk_sig = dk_sig(d);
         }
         const int id = d.id;
         convs.push_back(std::move(d));
+        if (l->prewarm) {
+            ++dk_warm_done;
+            dk_warm_loaded += l->planned_bytes;
+            fprintf(stderr, "[qflash] cache prewarm: %d shared-prefix tokens ready in host archive (%.2f GB, %.2f s)\n",
+                    l->L, bytes / 1e9, ms / 1000.0);
+            return; // no retention heat or mtime update for speculative loads
+        }
         if (l->dedup) l->dedup->touch(l->path, l->m);
         else utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used
         if (en) en->last_s = wall_s();
@@ -2578,8 +2627,60 @@ struct FE {
     // first. 0: go on (best() sees whatever is there now). 1: being read while other sequences run: the server tries again, they
     // keep generating. With nothing else running this waits here. Never longer than FLASH_DISK_LOAD_S, then the prompt prefills
     // and the read still ends in the archive.
+    void dk_cancel_prewarm() {
+        if (dk_load && dk_load->prewarm && !dk_load->done.load()) dk_load->cancel = true;
+    }
+    // Scheduler thread, only at an idle tick. Never wait for a read, evict a
+    // conversation, create a GPU slot, or generate tokens to warm the cache.
+    void dk_prewarm_tick() {
+        if (!dk || !dk_warm_limit) return;
+        dk_reap();
+        if (dk_load || dk->queued() || dk_warm_attempts.load() >= 8 || dk_warm_done.load() >= 4 ||
+            (uint64_t)dk_warm_scheduled.load() >= dk_warm_limit || qe_memp::holding() ||
+            qe_hostmem::deficit() || !pfs.empty() || steer_key() != -1) return;
+        for (const auto& q : sl) if (q.active || q.paused) return;
+        const double t = now_ms();
+        if (t < dk_warm_next_ms) return;
+        dk_warm_next_ms = t + 5000;
+        const size_t cap = eff_budget(), used = aused();
+        if (cap <= used) return;
+        const uint64_t remaining = dk_warm_limit - (uint64_t)dk_warm_scheduled.load();
+        const uint64_t available = std::min<uint64_t>(remaining, cap-used);
+        // Restrict the expensive checkpoint scan to 32 most recent manifests.
+        std::vector<DkEnt*> top;
+        for (auto& en : dk_idx) {
+            if (!en.own || en.warm_tried || !en.m.steer.empty() || t-en.fail_ms < 600000) continue;
+            auto it = std::lower_bound(top.begin(), top.end(), &en,
+                [](const DkEnt* a, const DkEnt* b) { return a->last_s > b->last_s; });
+            if (top.size() == 32 && it == top.end()) continue;
+            top.insert(it, &en);
+            if (top.size() > 32) top.pop_back();
+        }
+        for (auto* en : top) {
+            const auto candidate = kvwarm::choose(en->m, ckpt_min, remaining);
+            if (!candidate.pos) { en->warm_tried = true; continue; }
+            const auto choice = kvwarm::choose(en->m, ckpt_min, available);
+            if (!choice.pos) continue; // temporary host headroom limit
+            if (std::any_of(en->m.toks.begin(), en->m.toks.begin()+choice.pos,
+                            [](int id) { return id < 0 || id >= VOCAB; })) {
+                en->warm_tried = true; continue; // no multimodal or invalid IDs
+            }
+            if (best(en->m.toks.data(), choice.pos+1, false).L >= choice.pos) {
+                en->warm_tried = true; continue; // same prefix already ready
+            }
+            en->warm_tried = true;
+            ++dk_warm_attempts;
+            bool started = false;
+            try { started = dk_begin(DkPlan{en, choice.pos, false}, true); }
+            catch (...) { started = false; }
+            if (started) dk_warm_scheduled += choice.bytes;
+            else ++dk_warm_failed;
+            return;
+        }
+    }
     int dk_prepare(const int* ids, int n) {
         dk_reap();
+        if (dk_load && dk_load->prewarm) return 0; // demand never waits for an unfinished speculative read
         const DkPlan pl = dk_plan(ids, n);
         if (!pl.e || pl.L < best(ids, n, false).L + ckpt_min) return 0;
         if (dk_load) {
@@ -2598,6 +2699,7 @@ struct FE {
     // the idle save and shutdown (nothing generates): every conversation with a whole copy. Idle ones that still lack a copy get
     // one now, evicting in the one order: what they push out has its file already (or a write in the queue)
     void dk_persist() {
+        dk_cancel_prewarm();
         dk_reap();
         for (auto& c : convs)
             if (c.slot < 0 || (sl[c.slot].synced && !sl[c.slot].active && !sl[c.slot].fault)) dk_enqueue(c, true);
@@ -2748,6 +2850,11 @@ struct FE {
             dk_dedup.reset();
             dk_idx.clear(); dk_used = 0; dk_count();
             return off(ex.what());
+        }
+        if (env_int("QE_CACHE_PREWARM", 0) == 1) {
+            const uint64_t asked = (uint64_t)std::clamp(env_int("QE_PREWARM_KV_MIB", 2048), 0, 8192) << 20;
+            dk_warm_limit = std::min<uint64_t>(asked, budget/8);
+            fprintf(stderr, "[qflash] cache prewarm: idle host-only read budget %.0f MiB (no eviction)\n", dk_warm_limit / 1048576.0);
         }
         fprintf(stderr, "[qflash] disk cache %s: %d conversations, %.2f GB (budget %.0f GB); refused: %d of another build, model or layout (kept, removed when room is needed), "
                         "%d that do not fit this configuration, %d damaged (removed)\n",
@@ -4970,6 +5077,7 @@ void qe_destroy(void* p) {
     if (e->bin) e->bdrop();  // [qfn-bdec4-ahead] (a batched step launched ahead: waited for, kept nothing)
     e->hpool.stop();  // [q35-exit-race] the archive pool's pinning thread ends before anything is torn down
     if (e->dk_load) {  // (its blobs and fd belong to the read thread until it ends)
+        e->dk_cancel_prewarm();
         e->dk_load->th.join();
         e->dk_load.reset();
     }
@@ -5123,6 +5231,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         return QE_START_BAD_INPUT;
     }
     const double ts0 = FE::now_ms();  // phases of a slow start (log line below)
+    e->dk_cancel_prewarm(); // valid demand has priority over speculative disk I/O
     int cache_n = n;
 #ifdef QE_Q35
     if (e->df) {
@@ -5146,6 +5255,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     // Keep just its old manifest path, not a dangling Conv pointer.
     const std::string reuse_path = e->dk_dedup && e->dk_dedup->smart_enabled() && s.c
         ? s.c->dk_path : std::string{};
+    const bool warmed_source = s.c && s.c->dk_prewarmed;
     const double ts_best = FE::now_ms();
     const char* src = "new";  // where the start resumed (slow-start log)
     bool l_ck = false;         // the resume point L is a checkpoint the conversation keeps ([qfn-ck-near])
@@ -5339,6 +5449,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         ms_pin = FE::now_ms() - tq;
     }
     if (!reuse_path.empty()) e->dk_note_reuse(reuse_path, ids, L, sk);
+    if (warmed_source && L > 0) { ++e->dk_warm_hits; e->dk_warm_reused += L; }
     e->last_reused = L;
     pf.reused = L;
     pf.copied = e->last_copied;
@@ -7619,6 +7730,22 @@ int qe_disk_dedup_info(void* p, long long* out) {
     const auto st = e->dk_dedup->stats();
     out[0] = st.used; out[1] = st.reserved; out[2] = st.logical;
     out[3] = st.objects; out[4] = st.manifests; out[5] = st.saved;
+    return 1;
+}
+void qe_cache_prewarm_tick(void* p) {
+    FE* e = (FE*)p;
+    // Optional idle work cannot fail the scheduler.
+    try { e->dk_prewarm_tick(); }
+    catch (...) { ++e->dk_warm_failed; }
+}
+int qe_cache_prewarm_info(void* p, long long* out) {
+    FE* e = (FE*)p;
+    if (!e->dk_warm_limit || !out) return 0;
+    out[0] = e->dk_warm_limit;
+    out[1] = e->dk_warm_scheduled.load(); out[2] = e->dk_warm_attempts.load();
+    out[3] = e->dk_warm_done.load(); out[4] = e->dk_warm_loaded.load();
+    out[5] = e->dk_warm_cancelled.load(); out[6] = e->dk_warm_failed.load();
+    out[7] = e->dk_warm_hits.load(); out[8] = e->dk_warm_reused.load();
     return 1;
 }
 int qe_disk_policy_info(void* p, long long* out) {

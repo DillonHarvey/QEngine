@@ -1500,6 +1500,15 @@ class Generator:
             # sampling mode: requests normally carry a temperature (Claude Code does), and the
             # server defaults sample too
             print(f"graph warm-up: {self.engine.warmup(greedy=self.sampling_defaults[True]['temperature'] <= 0):.1f}s", flush=True)
+        if self.persistent_tokens is not None and env_int("QE_CACHE_PREWARM", 0) == 1:
+            try:
+                mib = max(0, min(64, env_int("QE_PREWARM_TOKEN_MIB", 16)))
+                warmed = self.persistent_tokens.prewarm(max_bytes=mib << 20,
+                    max_ms=env_int("QE_PREWARM_TOKEN_MS", 250))
+                print(f"[cache] prewarm: {warmed['entries']} entries, "
+                      f"{warmed['resident_bytes'] / (1 << 20):.2f} MiB ready in RAM", flush=True)
+            except Exception as ex:
+                print(f"[cache] optional prewarm skipped: {ex!r}", flush=True)
         self.engine.set_concurrent(True)
         self.cv = threading.Condition()
         self.queue = []
@@ -2449,6 +2458,9 @@ class Generator:
                             tick = getattr(e, "idle_tick", None)  # [dsv4-rel8-giveback] (DSV4) only here: never while queued
                             if tick is not None and not self.queue and not self.ctrl:
                                 tick()
+                            warm = getattr(e, "cache_prewarm_tick", None)
+                            if warm is not None and not self.stopping and not self.queue and not self.ctrl and not self.retry_q:
+                                warm()
                         except Exception:
                             pass
                         finally:

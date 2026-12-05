@@ -113,6 +113,8 @@ int qe_num_archives(void* e);
 int qe_num_disk_archives(void* e);
 int qe_disk_dedup_info(void* e, long long* out); // optional: {managed, reserved, logical, objects, manifests, saved} bytes/counts; 1 active
 int qe_disk_policy_info(void* e, long long* out); // optional: {smart, evictions, reclaimed_bytes, refusals, touches, hot}; 1 CAS active
+void qe_cache_prewarm_tick(void* e); // optional: scheduler idle only, non-waiting host restore
+int qe_cache_prewarm_info(void* e, long long* out); // optional 9 counters: limit, scheduled, attempts, completed, loaded, cancelled, failed, hits, reused
 int qe_disk_flush(void* e, double seconds);  // optional (Flash-Next): wait for the queued disk cache files; 1 = all written
 
 // ======================================================= TIER 6 "monitor" (all or none; dashboard)

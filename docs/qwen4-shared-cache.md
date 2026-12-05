@@ -143,6 +143,32 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_poli
 
 Workstation gate: rebuild and run equivalent fixed-budget traces with smart on/off, across repeated tools/skills, mixed agents, one-off long documents, cold/warm/restart cache, old model files, and read/write pressure. Compare native actual cached tokens, time to first token, disk I/O, unique bytes, eviction/refusal rates, GPU output parity and CPU overhead. Do not infer a GPU speedup from synthetic CPU tests. Keep persistent DFlash2 state work deferred until the independent DFlash2 implementation is correct and validated.
 
+## Automatic cache prewarming (experimental)
+
+Set `QE_CACHE_PREWARM=1` with the existing persistent-cache configuration. It is separate from `QE_WARMUP` (CUDA graph warm-up), and never submits synthetic inference, manufactures KV states, or warms DFlash2 draft rings. On a new empty cache there is nothing to restore.
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `QE_CACHE_PREWARM` | 0 | Opt-in startup token + idle native KV prewarming |
+| `QE_PREWARM_TOKEN_MIB` | 16 | Bounded in-process payload index, capped at 64 MiB |
+| `QE_PREWARM_TOKEN_MS` | 250 | Soft startup time allowance, capped at 1000 ms |
+| `QE_PREWARM_KV_MIB` | 2048 | Cumulative speculative native read allowance, capped at 8192 MiB and one eighth of the archive RAM budget |
+
+Zero for either size disables that tier. Python prewarming runs before the server starts accepting requests: rank up to 2048 recent compatible token-index metadata rows with the existing retention heuristic (persisted heat if smart mode is on), and load at most 256 records within the configured byte limit. Raw content/toolsets are model-independent; tokenized segments and generated records must use the current namespace. Warm payloads are checked for integrity and normal lookup still performs content/token/context validation. Same-connection eviction, replacement and tombstones invalidate individual warmed records; SQLite data-version changes from another connection conservatively invalidate the warm index. No persistent usage heat is recorded by loading. Startup time is a soft inter-row limit, not an I/O timeout. The bounded payload index is additional CPU RAM, not extra disk storage; Python object overhead and existing RAM token caches are separate.
+
+Native prewarming runs on idle scheduler ticks, after existing archive/persistence work, using the normal verified disk restore reader with optional non-evicting allocation. It considers recent compatible unsteered text-prefix archives with complete committed system/shared checkpoints (kinds 1/10), verifies KV row coverage, and skips a prefix already ready in memory. At most eight attempted loads, four completed loads, one in flight, and the cumulative byte allowance per process; no reread loop. Host pressure, busy slots, queued disk writes and insufficient free archive room prevent speculative allocation. Reads are cancellable between 8 MiB chunks; a valid real request signals cancellation and never waits for an unfinished speculative read. Already-completed reads can enter the normal host archive and are available to the normal exact prefix matcher. They have lowest recency until actual use, and a prewarm failure does not remove the file or change demand failure backoff. No speculative disk writes, GPU allocations or inference occur. Actual request restoration, compatibility checks and the DFlash2 2048-token replay bound are unchanged. OS I/O calls, hashing and allocation are not hard-realtime; cancellation does not promise zero resource contention.
+
+`GET /v1/qengine/cache` -> token_index.prewarm reports loaded entries/bytes, warm payload lookups, invalidations and rejected records. `/api/stats` -> archives.prewarm reports native cumulative scheduled bytes, attempts, completed restores, loaded bytes, cancellations/failures, actual direct warmed-source reuse events and reused tokens. These counters distinguish startup warming from real usage; a warm lookup is not a measured GPU cache hit. Preserve the existing 64 GiB disk budget.
+
+CPU tests:
+
+```bash
+python -m unittest discover -s tests -p test_cache_prewarm.py -v
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_prewarm_unit.cpp -o /tmp/kv_prewarm_unit && /tmp/kv_prewarm_unit
+```
+
+Workstation gate: seed the cache with real shared instructions/tools, persist and restart an unchanged build/model. Compare prewarm on/off with identical requests after idle startup and immediately during an in-flight warm read. Verify native cached token counts, cancellation, no pressure-induced speculative eviction, exact target output parity, real TTFT, disk I/O and RAM. Repeat with changed model/tokenizer/template, short prompts, steering and images. Native scheduler integration requires a CUDA build and has not been validated on GPU. Defer DFlash2 state persistence until the independent implementation is correct.
+
 ## Validation gates
 
 ```bash

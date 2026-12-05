@@ -31,6 +31,10 @@ services:
       QE_DF_CACHE: "${QE_DF_CACHE:-0}" # experimental target-prefix cache
       FLASH_DISK_DEDUP: "${FLASH_DISK_DEDUP:-0}" # experimental content-addressed native disk archives
       QE_SMART_CACHE: "${QE_SMART_CACHE:-0}" # reuse/cost-aware retention for persistent token and native CAS stores
+      QE_CACHE_PREWARM: "${QE_CACHE_PREWARM:-0}" # optional token startup + idle native shared-prefix restore
+      QE_PREWARM_TOKEN_MIB: "${QE_PREWARM_TOKEN_MIB:-16}"
+      QE_PREWARM_TOKEN_MS: "${QE_PREWARM_TOKEN_MS:-250}"
+      QE_PREWARM_KV_MIB: "${QE_PREWARM_KV_MIB:-2048}"
       QE_STEERING: "${QE_STEERING:-0}"   # steering: 0 off, 1 = included refusal_projection (Flash-Next), or a vector name
     ports:
       # all interfaces (the server has no API keys): QE_HOST_PORT=127.0.0.1:8080 publishes it on this machine only
