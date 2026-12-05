@@ -2741,18 +2741,23 @@ struct FE {
             return 0;
         }
         bool cost_aware = adaptive && adaptive_model.disk_ready();
-        auto mem = best(ids,n,false,cost_aware);
-        auto incumbent = memory_candidate(mem);
-        if (cost_aware && !std::isfinite(adaptive_model.saved_ms(incumbent))) {
-            cost_aware = false; // e.g. a resident checkpoint would need an unmeasured sync
-            mem = best(ids,n,false);
-            incumbent = memory_candidate(mem);
+        DkPlan pl;
+        if (cost_aware) {
+            const auto incumbent = memory_candidate(best(ids,n,false,true));
+            if (std::isfinite(adaptive_model.saved_ms(incumbent))) {
+                bool considered = false;
+                pl = dk_plan(ids,n,&incumbent,&considered);
+                if (!pl.e) {
+                    if (considered) ++adaptive_disk_skips;
+                    return 0;
+                }
+            } else cost_aware = false; // resident checkpoint may need unmeasured sync
         }
-        bool considered = false;
-        const DkPlan pl = dk_plan(ids,n,cost_aware ? &incumbent : nullptr,&considered);
-        if (!pl.e || pl.L - mem.L < ckpt_min) {
-            if (cost_aware && considered) ++adaptive_disk_skips;
-            return 0;
+        if (!cost_aware) {
+            // Preserve original cheap miss path: don't scan the memory
+            // archive here at all if there is no eligible disk candidate.
+            pl = dk_plan(ids,n);
+            if (!pl.e || pl.L < best(ids,n,false).L + ckpt_min) return 0;
         }
         const double wait_start = dk_load ? dk_load->t0 : now_ms();
         if (dk_load) {
@@ -3005,12 +3010,12 @@ struct FE {
             const int lim = std::min<int>(t.size(), n);
             while (M < lim && t[M] == ids[M]) M++;
             maxm = std::max(maxm, M);
-            if (res && !busy && !sl[c.slot].dirty && M == (int)t.size() && M < n)
+            if (res && !busy && !sl[c.slot].dirty && M == (int)t.size() && M < n && (use_cost || better(M,3)))
                 consider(Src{&c, M, nullptr, true},3);
-            if (!res && kve::end_usable(c, M) && M < n)
+            if (!res && kve::end_usable(c, M) && M < n && (use_cost || better(M,1)))
                 consider(Src{&c, M, c.end, false},1);
             for (auto& s : c.ck)
-                if (kve::ck_usable(c, *s, M, res) && s->pos < n)
+                if (kve::ck_usable(c, *s, M, res) && s->pos < n && (use_cost || better(s->pos,res ? 2 : 0)))
                     consider(Src{&c, s->pos, s, false},res ? 2 : 0);
         }
         // Preserve the legacy tie preference for a conversation over a pin.
