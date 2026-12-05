@@ -101,6 +101,7 @@ class SharedTokenCache:
         self.payload_limit = min(payload_limit, db_limit)
         self.lock = threading.RLock()
         self.smart = bool(smart)
+        self.warm_index = None
         self._heat_pending = collections.OrderedDict()
         self._probation = collections.OrderedDict()
         self._last_heat_flush = time.monotonic()
@@ -239,7 +240,16 @@ class SharedTokenCache:
             self._probation[key] = (heat, now, min(attempts, 33), retry_at)
             self._probation.move_to_end(key)
 
+    def prewarm(self, max_bytes=16*MIB, max_entries=256, max_ms=250):
+        from cache_prewarm import prewarm
+        with self.lock:
+            self.warm_index = prewarm(self, max_bytes, max_entries, max_ms)
+            return self.warm_index.stats()
+
     def _note_evictions(self, victims):
+        if self.warm_index is not None:
+            for ns, key, _ in victims:
+                self.warm_index.discard(ns, key)
         self.counters["policy_evictions"] += len(victims)
         self.counters["policy_evicted_bytes"] += sum(x[2] for x in victims)
 
@@ -284,14 +294,18 @@ class SharedTokenCache:
     def _read(self, ns, key, touch=True):
         with self.lock:
             try:
-                row = self.db.execute("SELECT payload,digest,accessed FROM entries WHERE ns=? AND key=?",
-                                      (ns, key)).fetchone()
+                row = self.warm_index.get(self, ns, key) if self.warm_index is not None else None
+                if row is None:
+                    row = self.db.execute("SELECT payload,digest,accessed FROM entries WHERE ns=? AND key=?",
+                                          (ns, key)).fetchone()
                 if row is None:
                     return None
                 payload, digest, accessed = row
                 if not isinstance(payload, bytes) or not isinstance(digest, str) or not hmac.compare_digest(sha(payload), digest):
                     with self.db:
                         self.db.execute("DELETE FROM entries WHERE ns=? AND key=?", (ns, key))
+                    if self.warm_index is not None:
+                        self.warm_index.discard(ns, key)
                     return None
                 # Smart mode records successful uses in a bounded batch.
                 # Legacy mode retains the original throttled timestamp policy.
@@ -305,6 +319,8 @@ class SharedTokenCache:
                         with self.db:
                             self.db.execute("UPDATE entries SET accessed=? WHERE ns=? AND key=?",
                                             (now, ns, key))
+                        if self.warm_index is not None:
+                            self.warm_index.touch(ns, key, now)
                     except sqlite3.Error:
                         pass
                 return payload
@@ -338,6 +354,8 @@ class SharedTokenCache:
                             return False
                         self.counters["generated_conflicts"] += 1
                         payload, digest, cost = b"", sha(b""), 256
+                    if self.warm_index is not None:
+                        self.warm_index.discard(ns, key)
                     self.db.execute("DELETE FROM entries WHERE ns=? AND key=?", (ns, key))
                     victims = self._room(cost, ns, admission_heat)
                     if victims is None:
@@ -483,7 +501,8 @@ class SharedTokenCache:
                             database_bytes=self.path.stat().st_size,
                             logical_budget_bytes=self.payload_limit,
                             policy="smart" if self.smart else "lru", classes=classes,
-                            pending_heat_keys=len(self._heat_pending), probation_entries=len(self._probation))
+                            pending_heat_keys=len(self._heat_pending), probation_entries=len(self._probation),
+                            prewarm=self.warm_index.stats() if self.warm_index is not None else None)
             except (OSError, sqlite3.Error):
                 return dict(self.counters, unavailable=True)
 

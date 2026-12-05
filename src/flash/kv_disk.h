@@ -128,17 +128,19 @@ inline std::vector<char> encode_header(Meta& m) {
     return out;
 }
 
-inline bool read_all(int fd, void* dst, size_t n, uint64_t off) {
+inline bool read_all(int fd, void* dst, size_t n, uint64_t off, const std::atomic<bool>* cancel = nullptr) {
     char* d = (char*)dst;
+    const size_t chunk = cancel ? (size_t)8 << 20 : kChunk;
     while (n) {
-        const ssize_t r = pread(fd, d, std::min(n, kChunk), (off_t)off);
+        if (cancel && cancel->load()) return false;
+        const ssize_t r = pread(fd, d, std::min(n, chunk), (off_t)off);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         d += r;
         off += (uint64_t)r;
         n -= (size_t)r;
     }
-    return true;
+    return !cancel || !cancel->load();
 }
 inline bool write_all(int fd, const void* src, size_t n, const std::atomic<bool>* cancel = nullptr) {
     const char* s = (const char*)src;

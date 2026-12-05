@@ -347,7 +347,9 @@ public:
         uint64_t physical = used_ - reserved_;
         return {used_, reserved_, logical, objects_.size(), entries_.size(), logical > physical ? logical-physical : 0};
     }
-    bool read_external(const Meta& m, size_t i, int r, void* dst) const {
+    bool read_external(const Meta& m, size_t i, int r, void* dst,
+                       const std::atomic<bool>* cancel = nullptr) const {
+        if (cancel && cancel->load()) return false;
         const auto& b = m.blobs[i];
         const uint64_t n = b.size[r];
         if (!n) return hash_bytes(dst, 0) == b.hash[r];
@@ -355,7 +357,8 @@ public:
         if (fd < 0) return false;
         struct stat st;
         bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == n &&
-                  read_all(fd, dst, n, 0) && hash_bytes(dst, n) == b.hash[r];
+                  read_all(fd, dst, n, 0, cancel) && hash_bytes(dst, n) == b.hash[r] &&
+                  (!cancel || !cancel->load());
 #ifdef POSIX_FADV_DONTNEED
         posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
