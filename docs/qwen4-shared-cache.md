@@ -74,12 +74,37 @@ All registered content shares the existing 96 MiB logical SQLite entry budget, 1
 
 GET /v1/qengine/cache reports registry entry count and bytes, registration/deduplication, probes, reference expansions, unique loads and request-local memo hits. These counters measure content transfer/reuse, not native cached_tokens or GPU throughput. Content IDs are not authorization; use only within one trusted local server or an authenticated boundary. References can reveal stored content via inference, just as inline text can. No multi-tenant isolation is implemented.
 
+## Cache-aware prompt construction (opt-in)
+
+The Qwen4 experimental server now accepts a qengine_prompt object. Explicitly place common global instructions, project rules, and shared skills in shared, and agent-specific instructions in agent. Each list is ordered by the client and accepts inline strings or qengine_content reference objects. Blocks are joined by two newlines into one ordinary system message. Existing conversation messages remain in their exact order. Put changing task information, timestamps, file results, and turn-specific context in the normal messages (not in a changing shared prefix). Do not resend a second leading system/developer message or an Anthropic system field with the layout.
+
+```json
+{"model":"qengine","qengine_prompt":{"shared":[{"type":"qengine_content","id":"REPLACE_WITH_GLOBAL_RULES_ID"},{"type":"qengine_content","id":"REPLACE_WITH_SHARED_SKILL_ID"}],"agent":["Specialize in reviewing code."]},"messages":[{"role":"user","content":"Review the latest changes."}],"temperature":0}
+```
+
+Optional shared_tool_names explicitly partitions the supplied tools into common tools first, then agent-specific tools. It does not install, enable, remove, or fabricate any tool. Names must be unique and present in the request's available tools. The usual canonical sort is retained within both groups (with --sort-tools 0, the input order within each group is retained). With the field omitted, the whole toolset is treated as common. The OpenAI qengine_toolset reference is resolved before layout preparation. The actual model template still controls whether tools or instructions render first; shared tools cannot make a later system block reusable across a preceding changed tool schema.
+
+Build a reusable layout from files (order is intentional, not alphabetically resorted):
+
+```bash
+python tools/qengine_prompt.py --shared AGENTS.md --shared skills/shared/SKILL.md --agent agents/reviewer.md --shared-tool read_file
+```
+
+The helper uses qengine_content.register_file, rehashes the current bytes, probes the registry, uploads missing content, and prints a JSON qengine_prompt field to merge into the request. The client still supplies its real tools and history. Existing immutable snapshots can be evicted; re-register on a missing reference. Both OpenAI chat and Anthropic messages/count_tokens support the structured layout; normal requests and other model modes are unchanged. Layout requests are rejected if the experimental persistent cache/planner is unavailable.
+
+### Verified checkpoint placement
+
+When the shared and private portions differ, the server renders and encodes a shared-only probe using the actual template, reasoning options, protected markers and shared tool definitions. Its leading system tokens are cached in a bounded in-process LRU (64 entries, at most 2 million uint32 IDs / approximately 8 MB, in addition to metadata). It computes the exact token longest common prefix against the full real prompt and uses that position as the native checkpoint hint only if at least 512 tokens match. A missing boundary, failed probe or shorter common prefix retains the ordinary first-user hint. The probe's tokens are never inserted into the request or submitted for inference. No arbitrary token slicing or template rewrite is required. Multimodal generation retains the ordinary hint; token-count requests assemble the same layout without the checkpoint probe.
+
+The hint is advisory; it does not mean tokens have been cached, pinned, or restored. Native memory budgets, checkpoint selection, compatible build/model/steering, exact contextual prefix match and the DFlash2 2,048-token draft-window replay bound still apply. The source registry and persistent rendered-segment cache remain within their prior disk budget. GET /v1/qengine/cache reports prompt_layout counters (probe hits/misses, failures, adjusted hints, shared/system prefix token totals and RAM probe size). OpenAI prompt_tokens_details.qengine_layout includes system_prefix_tokens, shared_prefix_tokens, checkpoint_hint_tokens and status; cached_tokens remains the actual native reuse count. Changing early shared content, a preceding tool schema, tokenizer/template or reasoning options can still invalidate the native prefix. No automatic semantic reordering of existing history or automatic client profile migration is performed.
+
 ## Validation gates
 
 ```bash
 python -m unittest discover -s tests -p test_shared_token_cache.py -v
 python -m unittest discover -s tests -p test_generated_turn_cache.py -v
 python -m unittest discover -s tests -p test_content_cache.py -v
+python -m unittest discover -s tests -p test_prompt_layout.py -v
 python -m unittest discover -s tests -p test_q35_dflash_serving.py -v
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -I src tests/q35_dflash_window_unit.cpp -o /tmp/q35-window && /tmp/q35-window
 ```

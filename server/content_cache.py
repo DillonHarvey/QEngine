@@ -216,7 +216,8 @@ def content_error_response(ex, anthropic=False, for_request=False):
            "code": ex.code}
     if anthropic:
         return JSONResponse({"type": "error", "error": err}, status_code=status)
-    return JSONResponse({"error": dict(err, param=REF_TYPE)}, status_code=status)
+    param = "qengine_prompt" if ex.code.startswith("qengine_prompt_") else REF_TYPE
+    return JSONResponse({"error": dict(err, param=param)}, status_code=status)
 
 
 def install_content_routes(app, cache):

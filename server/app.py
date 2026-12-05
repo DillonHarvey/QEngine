@@ -1318,16 +1318,20 @@ class Generator:
         if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
+        self.im_end = self.tok.token_to_id("<|im_end|>")
         self.generated_replay = None
+        self.prompt_planner = None
         if self.persistent_tokens is not None and self.seg_mark == "<|im_start|>":
             from generated_turn_cache import GeneratedTurnReplay
             self.generated_replay = GeneratedTurnReplay(
                 self.persistent_tokens, self.tok, self.marks, self.im_start, self.im_end_nl,
                 set(prof.eos_ids) | {self.im_end}, max_tokens=GEN_TURNS_TOKENS)
+            if getattr(prof, "q35", False):
+                from prompt_layout import PrefixPlanner
+                self.prompt_planner = PrefixPlanner()
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
-        self.im_end = self.tok.token_to_id("<|im_end|>")
         self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
         wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
         self.ws_ids = {i for t, i in self.tok.get_vocab().items() if i < self.special_min and t and set(t) <= wsch}
@@ -1630,10 +1634,11 @@ class Generator:
             time.sleep(max(0.0, min(3.0 - (time.monotonic() - t_hang), left())))
             hard_exit(75)
 
-    def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True):
+    def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True, layout=None):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
         each kind of subagent keep returning to their own sequence slot. ids.hint = position of
-        the first user turn (end of the system part). track: a generation request (not a token
+        the first user turn (end of the system part), or the verified shared checkpoint
+        for an explicit cache-aware layout. track: a generation request (not a token
         count): the main-thread tracker sees it (meta: the request's metadata, its session id). guard_think: a guarded
         turn may be generated with reasoning on (kw["enable_thinking"] is then set True: the caller's parser follows
         it; False for structured output, constrained from the first token)."""
@@ -1670,6 +1675,9 @@ class Generator:
             messages = self.clean_history(messages, info, track)
             if getattr(self.args, "sort_tools", 1):
                 tools = canonical_tools(tools)
+            shared_tools = tools
+            if layout is not None:
+                tools, shared_tools = layout.order_tools(tools)
             mk = getattr(self, "marks", None)
             r_msgs, r_tools = (mk.protect_messages(messages), mk.protect(tools)) if mk is not None else (messages, tools)
             if self.profile.is_glm:
@@ -1742,6 +1750,19 @@ class Generator:
                     f.write(mk.restore(text) if mk is not None else text)
             # Image placeholders do not identify the actual preceding image rows here.
             ids = self.encode(text, replay_generated=not images) if getattr(self, "generated_replay", None) is not None else self.encode(text)
+            planner = getattr(self, "prompt_planner", None)
+            if layout is not None and track and not images and planner is not None:
+                probe_msgs = probe_tools = None
+                if layout.has_agent or len(shared_tools or []) != len(tools or []):
+                    probe_msgs = [{"role": "system", "content": layout.shared_text},
+                                  {"role": "user", "content": "QEngine prefix boundary probe."}]
+                    if mk is not None:
+                        probe_msgs = mk.protect_messages(probe_msgs)
+                    probe_tools = r_tools[:len(shared_tools or [])] if r_tools else r_tools
+                decision = planner.choose(ids, probe_msgs, probe_tools, kw, self.tmpl.render,
+                                          lambda s: self.encode(s, replay_generated=False))
+                ids.layout_hint = decision
+                ids.hint = decision["checkpoint_hint_tokens"]
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
                 ids.hint = 0 if (self.args.tier_reset or self.args.no_prefix_share) else \
                     self.tmpl.system_hint(r_msgs, r_tools, kw, ids, self.encode)
@@ -2066,8 +2087,8 @@ class Generator:
             self.gen_turn_tokens = n
 
     def system_end(self, ids):
-        """Position of the first user turn: a snapshot there lets new sessions / subagents with
-        the same system prompt and tools skip re-computing it."""
+        """A verified shared-prefix hint, otherwise the first user turn; a snapshot
+        there lets new sessions reuse identical contextual KV."""
         if isinstance(ids, Ids):
             return ids.hint
         pat = self.im_start_user
@@ -4247,10 +4268,12 @@ def anthropic_tools(tools):
 
 
 def build_app(gen: Generator, args):
-    from content_cache import ContentCache, ContentError, content_error_response, install_content_routes, resolve_content_request
+    from content_cache import ContentCache, ContentError, content_error_response, install_content_routes
+    from prompt_layout import prepare_prompt_request
     app = FastAPI()
     store = getattr(gen, "persistent_tokens", None)
     content_registry = ContentCache(store) if store is not None else None
+    prompt_planner = getattr(gen, "prompt_planner", None)
     install_content_routes(app, content_registry)
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
@@ -4313,6 +4336,8 @@ def build_app(gen: Generator, args):
                 "token_index_enabled": cache is not None,
                 "content_registry_enabled": content_registry is not None,
                 "content_registry": content_registry.stats() if content_registry is not None else None,
+                "prompt_layout_enabled": prompt_planner is not None,
+                "prompt_layout": prompt_planner.stats() if prompt_planner is not None else None,
                 "generated_turn_replay_enabled": getattr(gen, "generated_replay", None) is not None,
                 "native_cache_requested": bool(getattr(args, "q35_cache_root", None)),
                 "managed_disk_gib": getattr(args, "q35_cache_total_gb", None),
@@ -4332,7 +4357,7 @@ def build_app(gen: Generator, args):
                 return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
                                                "param": "qengine_toolset"}}, status_code=400)
         try:
-            body = resolve_content_request(body, content_registry)
+            body, layout = prepare_prompt_request(body, content_registry, enabled=prompt_planner is not None)
         except ContentError as ex:
             return content_error_response(ex, for_request=True)
         bad = request_shape_error(body)
@@ -4375,7 +4400,8 @@ def build_app(gen: Generator, args):
         t_pr0 = time.time()
         try:
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
+                                  **({"layout": layout} if layout is not None else {}))
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
                                 status_code=400)
@@ -4419,6 +4445,8 @@ def build_app(gen: Generator, args):
             u = {"prompt_tokens": st["prompt_tokens"], "completion_tokens": st["completion_tokens"],
                  "total_tokens": st["prompt_tokens"] + st["completion_tokens"],
                  "prompt_tokens_details": {"cached_tokens": st["cached_tokens"]}}
+            if getattr(ids, "layout_hint", None) is not None:
+                u["prompt_tokens_details"]["qengine_layout"] = ids.layout_hint
             if st.get("think"):
                 u["completion_tokens_details"] = {"reasoning_tokens": st["think"]["tokens"]}
             return u
@@ -4543,7 +4571,8 @@ def build_app(gen: Generator, args):
     async def count_tokens(req: Request):
         body = await req.json()
         try:
-            body = resolve_content_request(body, content_registry, anthropic=True)
+            body, layout = prepare_prompt_request(body, content_registry, anthropic=True,
+                                                  enabled=prompt_planner is not None)
         except ContentError as ex:
             return content_error_response(ex, anthropic=True, for_request=True)
         bad = request_shape_error(body, anthropic=True)
@@ -4554,7 +4583,8 @@ def build_app(gen: Generator, args):
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                 anthropic=True))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
-            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
+            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw,
+                                **({"layout": layout} if layout is not None else {}))
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
@@ -4564,7 +4594,8 @@ def build_app(gen: Generator, args):
     async def messages(req: Request):
         body = await req.json()
         try:
-            body = resolve_content_request(body, content_registry, anthropic=True)
+            body, layout = prepare_prompt_request(body, content_registry, anthropic=True,
+                                                  enabled=prompt_planner is not None)
         except ContentError as ex:
             return content_error_response(ex, anthropic=True, for_request=True)
         bad = request_shape_error(body, anthropic=True)
@@ -4606,7 +4637,8 @@ def build_app(gen: Generator, args):
             msgs = anthropic_to_messages(body)
             prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
             ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
+                                  **({"layout": layout} if layout is not None else {}))
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
