@@ -4,6 +4,7 @@
 // grant permission to reuse a KV state in another context. One writer under
 // the engine's directory flock; readers lease manifests while reading.
 #include "kv_disk.h"
+#include "kv_cache_policy.h"
 #include <dirent.h>
 #include <sys/statvfs.h>
 #include <map>
@@ -68,7 +69,10 @@ class DedupStore {
     struct Entry {
         uint64_t header = 0, logical = 0, identity = 0;
         bool external = false;
-        uint64_t used = 0;
+        uint64_t used = 0, heat_at = 0, persisted_at = 0;
+        double heat = 0.;
+        int reusable_tokens = 0;
+        bool compatible = true;
         size_t readers = 0;
         std::set<std::string> objects;
     };
@@ -76,6 +80,9 @@ class DedupStore {
     using Entries = std::map<std::string, Entry>;
     std::string root_, objects_dir_, writing_;
     uint64_t budget_, reserve_, used_ = 0, reserved_ = 0;
+    const bool smart_;
+    const std::string active_fp_;
+    uint64_t evictions_ = 0, reclaimed_ = 0, refusals_ = 0, touches_ = 0;
     mutable std::mutex mu_;
     std::mutex writer_mu_;
     Entries entries_;
@@ -125,6 +132,25 @@ class DedupStore {
         }
         return n;
     }
+    void describe(Entry& en, const Meta& m) const {
+        en.compatible = active_fp_.empty() || m.fp == active_fp_;
+        for (const auto& b : m.blobs)
+            if (b.kind != KV_SEG && b.a > 0 && b.a <= m.kv_n)
+                en.reusable_tokens = std::max(en.reusable_tokens, b.a);
+        en.persisted_at = en.heat_at = en.used;
+    }
+    uint64_t marginal_bytes(const Entry& en) const {
+        uint64_t n = en.header;
+        for (const auto& key : en.objects) {
+            const auto& object = objects_.at(key);
+            if (object.refs == 1) n += object.bytes;
+        }
+        return n;
+    }
+    double retention(const Entry& en, uint64_t now) const {
+        return kvpolicy::value(en.compatible, en.reusable_tokens, marginal_bytes(en),
+                               en.used, en.heat, en.heat_at, now);
+    }
     uint64_t free_disk() const {
         struct statvfs v;
         if (statvfs(root_.c_str(), &v) != 0) return 0;
@@ -139,9 +165,22 @@ class DedupStore {
         if (required && required > freeable(old)) return false;
         while (used_ > budget_-need || free_disk() < disk_need) {
             auto victim = entries_.end();
-            for (auto it = entries_.begin(); it != entries_.end(); ++it)
-                if (victim_allowed(*it, old) && (victim == entries_.end() || it->second.used < victim->second.used)) victim = it;
+            double lowest = 0.;
+            const auto now = wall_ns();
+            // Re-evaluate marginal reclaim after each deletion: a shared
+            // object is freeable only when its last reference goes away.
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (!victim_allowed(*it, old)) continue;
+                const double score = smart_ ? retention(it->second, now) : 0.;
+                if (victim == entries_.end() || score < lowest ||
+                    (score == lowest && it->second.used < victim->second.used)) {
+                    victim = it; lowest = score;
+                }
+            }
+            const auto before = used_;
             if (victim == entries_.end() || !erase_entry(victim, true)) return false;
+            ++evictions_;
+            reclaimed_ += before-used_;
         }
         return true;
     }
@@ -186,6 +225,7 @@ class DedupStore {
         struct stat st;
         if (lstat(path.c_str(), &st) != 0) return false;
         en.used = (uint64_t)st.st_mtim.tv_sec*1000000000ull + st.st_mtim.tv_nsec;
+        describe(en, m);
         std::map<std::string, uint64_t> sizes;
         if (m.external) for (const auto& b : m.blobs) for (int r = 0; r < m.ng; ++r) {
             if (!b.size[r]) continue;
@@ -206,6 +246,7 @@ class DedupStore {
 
 public:
     struct Stats { uint64_t used, reserved, logical, objects, manifests, saved; };
+    struct PolicyStats { bool smart; uint64_t evictions, reclaimed, refusals, touches, hot; };
     class Lease {
         friend class DedupStore;
         DedupStore* store_;
@@ -221,8 +262,10 @@ public:
         }
     };
     static std::string object_directory(const std::string& root) { return root + "/.qfk-blobs-v1"; }
-    DedupStore(std::string root, uint64_t budget, uint64_t reserve)
-        : root_(std::move(root)), objects_dir_(object_directory(root_)), budget_(budget), reserve_(reserve) {}
+    DedupStore(std::string root, uint64_t budget, uint64_t reserve, bool smart = false, std::string active_fp = "")
+        : root_(std::move(root)), objects_dir_(object_directory(root_)), budget_(budget), reserve_(reserve),
+          smart_(smart), active_fp_(std::move(active_fp)) {}
+    bool smart_enabled() const { return smart_; }
     // Called once, before requests or the writer thread, under directory flock.
     bool recover() {
         if (mkdir(objects_dir_.c_str(), 0700) != 0 && errno != EEXIST) return false;
@@ -275,9 +318,27 @@ public:
         std::lock_guard<std::mutex> l(mu_);
         auto it = entries_.find(path);
         if (it != entries_.end() && matches_entry(it->second, m)) {
-            it->second.used = wall_ns();
-            utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+            Entry& en = it->second;
+            const auto now = wall_ns();
+            en.used = now;
+            ++touches_;
+            if (smart_) {
+                en.heat = std::min(kvpolicy::max_heat, kvpolicy::decay(en.heat,en.heat_at,now)+1.);
+                en.heat_at = now;
+                // Persist recency without doing a filesystem write on every
+                // RAM prefix hit. Exact heat is intentionally run-local.
+                if (now < en.persisted_at || now-en.persisted_at >= 30000000000ULL)
+                    if (utimensat(AT_FDCWD, path.c_str(), nullptr, 0) == 0) en.persisted_at = now;
+            } else utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
         }
+    }
+    PolicyStats policy_stats() const {
+        std::lock_guard<std::mutex> l(mu_);
+        const auto now = wall_ns();
+        uint64_t hot = 0;
+        for (const auto& [path, en] : entries_)
+            if (kvpolicy::decay(en.heat,en.heat_at,now) >= 3.) ++hot;
+        return {smart_, evictions_, reclaimed_, refusals_, touches_, hot};
     }
     Stats stats() const {
         std::lock_guard<std::mutex> l(mu_);
@@ -324,6 +385,7 @@ public:
         Entry entry;
         entry.external = true; entry.header = header.size(); entry.logical = header.size()+m.total;
         entry.identity = m.header_hash; entry.used = wall_ns();
+        describe(entry, m);
         for (const auto& [key, in] : inputs) entry.objects.insert(key);
         Entries pending;
         pending.emplace(j.path, std::move(entry)); // allocate before publishing
@@ -348,7 +410,7 @@ public:
             catch (...) { err = EIO; }
             if (!admitted) {
                 for (const auto& [key, in] : inputs) if (!fresh.count(key)) release_ref(key);
-                writing_.clear(); if (!err) err = ENOSPC; return false;
+                writing_.clear(); ++refusals_; if (!err) err = ENOSPC; return false;
             }
             objects_.merge(pending_objects);
             used_ += need; reserved_ = need;
@@ -372,7 +434,14 @@ public:
                 // power-loss durability could not be confirmed.
                 if (!sync_dir(root_)) fprintf(stderr, "[qflash] KV dedup: manifest directory fsync failed: %s\n", strerror(errno));
                 auto old = entries_.find(j.path);
-                if (old != entries_.end()) erase_entry(old, false);
+                if (old != entries_.end()) {
+                    // Identical manifest rewrites do not reset learned heat.
+                    if (smart_ && matches_entry(old->second,m)) {
+                        auto& en = pending.begin()->second;
+                        en.heat = old->second.heat; en.heat_at = old->second.heat_at;
+                    }
+                    erase_entry(old, false);
+                }
                 entries_.insert(pending.extract(pending.begin()));
             } else {
                 used_ -= header.size();

@@ -123,7 +123,7 @@ class GeneratedTurnReplay:
         hit = self.ram.get(key)
         if hit is not None:
             self.ram.move_to_end(key)
-            self.store.note_generated_ram_hit(len(hit))
+            self.store.note_generated_ram_hit(len(hit), key)
             return list(hit)
         ids = self.store.get_generated(key)
         # Validate the payload against the lookup, not just its disk checksum.
@@ -134,7 +134,7 @@ class GeneratedTurnReplay:
         if ids_key(before, ids, self.tok, self.atoms) != key:
             self.store.note_generated_disk_lookup(invalid=True)
             return None
-        self.store.note_generated_disk_lookup(tokens=len(ids))
+        self.store.note_generated_disk_lookup(tokens=len(ids), key=key)
         self._retain(key, ids)
         return ids
 

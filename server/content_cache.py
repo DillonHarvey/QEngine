@@ -65,12 +65,14 @@ class ContentCache:
             for key, value in delta.items():
                 self.store.counters[key] += value
 
-    def _read(self, key):
+    def _read(self, key, touch=True):
         # The store checks its stored checksum; also verify the content address
         # itself so a checksum-valid row copied under another key cannot hit.
-        data = self.store._read(CONTENT_NS, key)
+        data = self.store._read(CONTENT_NS, key, touch=False)
         if data is None or len(data) > ENTRY_LIMIT or not hmac.compare_digest(sha(data), key):
             return None
+        if touch:
+            self.store.note_access(CONTENT_NS, key)
         return data
 
     def register(self, text, expected_id=None):
@@ -79,7 +81,7 @@ class ContentCache:
         ref = CONTENT_PREFIX + key
         if expected_id is not None and _key(expected_id) != key:
             raise ContentError("expected_id does not match the supplied text", "qengine_content_hash_mismatch")
-        duplicate = self._read(key) == data
+        duplicate = self._read(key, touch=False) == data
         if not duplicate and not self.store._write(CONTENT_NS, key, data):
             raise ContentError("content storage unavailable or entry exceeds its budget", "qengine_content_unavailable", 503)
         self._note(content_registers=1, content_deduplicated=int(duplicate))
@@ -87,7 +89,7 @@ class ContentCache:
 
     def _lookup(self, ref, probe=False):
         key = _key(ref)
-        data = self._read(key)
+        data = self._read(key, touch=not probe)
         text = None
         if data is not None:
             try:
