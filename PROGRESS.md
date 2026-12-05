@@ -20,8 +20,16 @@
 - Actual RadixArk weight bytes were not downloaded or checked; the schema is derived from its published config and the reference modules and matches the published total. Run the checker against the real download.
 - Next: implement the BF16 device loader/isolated forward with safe allocation ownership and then reference tap capture. No live integration yet.
 
+## Milestone 2b — standalone replicated BF16 model (implemented, awaiting CUDA tests)
+- Added src/flash/dflash_q35_model.h and .cu: RAII allocation, all 81 BF16 tensors checked and uploaded, existing W16 fragment-packed projections, committed-only feature projection and 2K KV ring, five-layer causal block forward, and greedy full-vocabulary selector given externally computed logits.
+- The module takes externally provided target embedding/features/head logits; it is deliberately NOT connected to Worker or the server. No live DFlash2 flag yet.
+- Separate device code in Q35 only; no changes to the 27B execution path. Model allocation failure throws and owned buffers are freed; exact runtime OOM and failure handling remain untested.
+- Added q35_dflash_forward_probe: runs the real BF16 checkpoint on synthetic embeddings and context, tests finite output, valid proposals, and reset/replay. This is not a reference-parity test.
+- Reference caveat: BF16 rounding in RMSNorm, RoPE, convolutions, candidate-selector numerics and tap indexing must be compared to the reference implementation; SGLang reference uses a greedy path through its candidate lattice for greedy requests. Only greedy proposal selection is implemented here.
+- No nvcc or GPU in chat environment; no CUDA compilation or forward probe performed. First hardware gate: build and run both probes; then compare actual intermediate features/hidden states to reference.
+
 ## Next milestones (in order)
-1. Run metadata preflight against actual downloaded checkpoint; implement BF16 loader, allocation cleanup and memory accounting.
+1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.
 3. Build isolated BF16 forward using target embedding/output head and all 81 tensors. Compare reference intermediate outputs, causal mask, selector semantics (greedy vs lattice), RoPE and full-vocab IDs. Do not assume 27B math identical.
 4. Add opt-in single-sequence greedy integration to flash Worker/spec_body and C API; maintain accepted-only draft ring and exact target KV/recurrent rollback. Test zero/partial/full acceptance, EOS, limits, cancellation, cache hits, slot reuse, MTP fallback. Restrict unsupported paths explicitly.
@@ -41,3 +49,10 @@ Run on the actual GPU and record stdout, CUDA version and device identity. If bu
 python -m unittest discover -s tests -p test_q35_dflash_checkpoint.py -v
 python tools/check_q35_dflash.py /path/to/Qwen4-35B-A3B-Dflash2
 ```
+
+## Standalone forward probe (Linux with CUDA, real checkpoint required)
+```sh
+cmake --build build --target q35_dflash_forward_probe
+./build/q35_dflash_forward_probe /path/to/Qwen4-35B-A3B-Dflash2/model.safetensors
+```
+Run CPU checkpoint preflight first. Preserve exact stderr/stdout in PROGRESS.md. Synthetic forward success is necessary but does not establish reference accuracy.
