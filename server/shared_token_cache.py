@@ -129,9 +129,13 @@ class SharedTokenCache:
             ).fetchall()
             if not rows:
                 return False
-            self.db.executemany("DELETE FROM entries WHERE ns=? AND key=?",
-                                [(ns, key) for ns, key, _ in rows])
-            used -= sum(row[2] for row in rows)
+            victims = []
+            for ns, key, cost in rows:
+                victims.append((ns, key))
+                used -= cost
+                if used + need <= self.payload_limit:
+                    break
+            self.db.executemany("DELETE FROM entries WHERE ns=? AND key=?", victims)
         return True
 
     def _read(self, ns, key):
@@ -147,8 +151,8 @@ class SharedTokenCache:
                         self.db.execute("DELETE FROM entries WHERE ns=? AND key=?", (ns, key))
                     return None
                 # A disk hit only (RAM hits stay in Generator.seg_cache).
-                now = time.time_ns() // 1_000_000_000
-                if now - accessed >= 60:
+                now = time.time_ns()
+                if now - accessed >= 60_000_000_000:
                     try:
                         with self.db:
                             self.db.execute("UPDATE entries SET accessed=? WHERE ns=? AND key=?",
@@ -180,7 +184,7 @@ class SharedTokenCache:
                     if not self._room(cost):
                         return False
                     self.db.execute("INSERT INTO entries VALUES (?,?,?,?,?,?)",
-                                    (ns, key, payload, digest, cost, int(time.time())))
+                                    (ns, key, payload, digest, cost, time.time_ns()))
                 return True
             except sqlite3.Error:
                 self.counters["write_failures"] += 1

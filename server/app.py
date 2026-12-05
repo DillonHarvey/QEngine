@@ -4275,6 +4275,8 @@ def build_app(gen: Generator, args):
     async def shared_cache_stats():
         cache = getattr(gen, "persistent_tokens", None)
         return {"enabled": cache is not None,
+                "token_index_enabled": cache is not None,
+                "native_cache_requested": bool(getattr(args, "q35_cache_root", None)),
                 "managed_disk_gib": getattr(args, "q35_cache_total_gb", None),
                 "token_index": cache.stats() if cache is not None else None}
 

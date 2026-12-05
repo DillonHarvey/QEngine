@@ -5403,7 +5403,7 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     e->add_ck(e->sl[pf.slot].conv, st);  // (the prompt's slot: qe_prefill_multi)
     // The shortened system/tool checkpoint can serve even a different short
     // user turn. Avoid pinning a second overlapping copy when it exists.
-    if (kind == 10 || (kind == 1 && pf.df_shared_tail < e->ckpt_min))
+    if (kind == 10 || (kind == 1 && (pf.df_shared_tail == 0 || pf.df_shared_tail < e->ckpt_min)))
         e->pin_prefix(pf.slot, pos, st);
 }
 
