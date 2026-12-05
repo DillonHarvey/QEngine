@@ -1,7 +1,8 @@
 """Bounded, local, persistent cache of exact rendered prompt segments and toolsets.
 
 No model state is stored here; the native KV archive handles that. Token IDs are
-only read from locally tokenized segments, never from an HTTP request. A miss,
+only read from locally tokenized segments or completed generations, never
+from an HTTP request. A miss,
 corrupt record, or unavailable SQLite database must not break ordinary chat.
 """
 import array
@@ -89,8 +90,12 @@ class SharedTokenCache:
         self.ns, self.vocab_limit = ns, vocab_limit
         self.payload_limit = min(payload_limit, db_limit)
         self.lock = threading.RLock()
+        self.generated_ns = "generated-turn-v1:" + ns
         self.counters = dict(segment_hits=0, segment_misses=0, segment_tokens_loaded=0,
-                             toolset_hits=0, toolset_misses=0, write_failures=0)
+                             toolset_hits=0, toolset_misses=0, write_failures=0,
+                             generated_hits=0, generated_misses=0, generated_tokens_loaded=0,
+                             generated_ram_hits=0, generated_ram_tokens=0,
+                             generated_saved=0, generated_conflicts=0, generated_write_skips=0)
         self.db = sqlite3.connect(str(self.path), timeout=0.1, check_same_thread=False)
         try:
             self.db.execute("PRAGMA journal_mode=DELETE")
@@ -163,7 +168,7 @@ class SharedTokenCache:
             except (sqlite3.Error, TypeError, ValueError):
                 return None
 
-    def _write(self, ns, key, payload):
+    def _write(self, ns, key, payload, reject_conflicts=False):
         if len(payload) > ENTRY_LIMIT:
             return False
         cost = len(payload) + 256
@@ -180,12 +185,21 @@ class SharedTokenCache:
                                           (ns, key)).fetchone()
                     if old and old[0] == digest and old[1] == payload:
                         return True
+                    if (reject_conflicts and old and isinstance(old[1], bytes) and
+                            isinstance(old[0], str) and hmac.compare_digest(sha(old[1]), old[0])):
+                        # Ambiguous generated tokenization. A persistent empty
+                        # tombstone makes subsequent lookups miss, and cannot
+                        # be overwritten by another variant until evicted.
+                        if not old[1]:
+                            return False
+                        self.counters["generated_conflicts"] += 1
+                        payload, digest, cost = b"", sha(b""), 256
                     self.db.execute("DELETE FROM entries WHERE ns=? AND key=?", (ns, key))
                     if not self._room(cost):
                         return False
                     self.db.execute("INSERT INTO entries VALUES (?,?,?,?,?,?)",
                                     (ns, key, payload, digest, cost, time.time_ns()))
-                return True
+                return bool(payload) if reject_conflicts else True
             except sqlite3.Error:
                 self.counters["write_failures"] += 1
                 return False
@@ -208,6 +222,38 @@ class SharedTokenCache:
             return self._write(self.ns, sha(segment.encode("utf-8")), pack_ids(ids))
         except (UnicodeError, OverflowError, ValueError, TypeError):
             return False
+
+    def data_version(self):
+        with self.lock:
+            try:
+                return self.db.execute("PRAGMA data_version").fetchone()[0]
+            except sqlite3.Error:
+                return None
+
+    def get_generated(self, key):
+        data = self._read(self.generated_ns, key)
+        ids = unpack_ids(data, self.vocab_limit) if data else None
+        with self.lock:
+            self.counters["generated_hits" if ids else "generated_misses"] += 1
+            if ids:
+                self.counters["generated_tokens_loaded"] += len(ids)
+        return ids
+
+    def put_generated(self, key, ids):
+        try:
+            payload = pack_ids(ids)
+            ok = bool(payload and unpack_ids(payload, self.vocab_limit) is not None and
+                      self._write(self.generated_ns, key, payload, reject_conflicts=True))
+        except (OverflowError, ValueError, TypeError):
+            ok = False
+        with self.lock:
+            self.counters["generated_saved" if ok else "generated_write_skips"] += 1
+        return ok
+
+    def note_generated_ram_hit(self, tokens):
+        with self.lock:
+            self.counters["generated_ram_hits"] += 1
+            self.counters["generated_ram_tokens"] += tokens
 
     @staticmethod
     def _validate_tools(tools):

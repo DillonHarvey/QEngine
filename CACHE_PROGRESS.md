@@ -17,3 +17,7 @@ Base: d6c768bbfdfbac60468273592a6fbd8951c9ea67 (feature/qwen4-dflash2). Branch: 
 ## Resume / next gate
 
 Read docs/qwen4-shared-cache.md. Review integration with latest DFlash2 base without overwriting it, rebuild, execute the CPU configuration suite and GPU validation gates. Record exact commands and results, including cached-token counts, actual disk file bytes, cold/warm/restart TTFT and parity, before enabling cache by default. In particular validate recurrent state after a checkpoint, checkpoint chunk-boundary math, fresh tail taps, DFlash2 target-only fallback, and disk restore after process restart. Do not merge until validation is complete. Full draft-window persistence and multiple concurrent DFlash slots are deliberately not implemented.
+
+## Generated-turn persistence milestone
+
+Implemented context-bound, control-marker-aware generated-turn storage and replay in the same bounded SQLite database, with a token/entry-bounded RAM LRU, disk conflict tombstones, and replay counters. Exact unchanged assistant history includes emitted reasoning and tool-call tokens; edited or omitted history falls back rather than being reconstructed. The generated replay path is enabled with the existing experimental QE_DF_CACHE=1. Legacy cache-off behavior is unchanged. No GPU or end-to-end HTTP result claimed. Run the new CPU suite and existing regressions, then validate actual Qwen4 tokenizer/template history with cold/warm/restarted native inference. See docs/qwen4-shared-cache.md.

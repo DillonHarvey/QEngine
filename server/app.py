@@ -1318,6 +1318,12 @@ class Generator:
         if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
+        self.generated_replay = None
+        if self.persistent_tokens is not None and self.seg_mark == "<|im_start|>":
+            from generated_turn_cache import GeneratedTurnReplay
+            self.generated_replay = GeneratedTurnReplay(
+                self.persistent_tokens, self.tok, self.marks, self.im_start, self.im_end_nl,
+                set(prof.eos_ids) | {self.im_end}, max_tokens=GEN_TURNS_TOKENS)
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
@@ -1734,7 +1740,8 @@ class Generator:
                 os.makedirs(d, exist_ok=True)
                 with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                     f.write(mk.restore(text) if mk is not None else text)
-            ids = self.encode(text)
+            # Image placeholders do not identify the actual preceding image rows here.
+            ids = self.encode(text, replay_generated=not images) if getattr(self, "generated_replay", None) is not None else self.encode(text)
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
                 ids.hint = 0 if (self.args.tier_reset or self.args.no_prefix_share) else \
                     self.tmpl.system_hint(r_msgs, r_tools, kw, ids, self.encode)
@@ -1930,7 +1937,7 @@ class Generator:
                           f"the prompt (HF #50, --drop-empty-turns 0 keeps them)", flush=True)
         return messages
 
-    def encode(self, text):
+    def encode(self, text, replay_generated=True):
         """Tokenize chat text segment by segment (each starts with <|im_start|>, an atomic special
         token, so the result equals tokenizing the whole text) with a cache: every turn of a long
         conversation only tokenizes its new messages (84K tokens: ~85 ms -> <1 ms). A segment with
@@ -1940,15 +1947,25 @@ class Generator:
         persistent = getattr(self, "persistent_tokens", None)
         if persistent is not None:
             from shared_token_cache import eligible
+        replay = getattr(self, "generated_replay", None)
         with self.seg_lock:
+            prefix = replay.begin() if replay is not None and replay_generated else None
             sm = getattr(self, "seg_mark", "<|im_start|>")
             for i, part in enumerate(text.split(sm)):
                 seg = part if i == 0 else sm + part
                 if not seg:
                     continue
+                assistant = seg.startswith("<|im_start|>assistant")
+                # Contextual generated IDs never enter the ordinary segment
+                # cache (which is keyed by text alone).
+                t = replay.get(prefix, seg) if prefix is not None and assistant else None
+                if t is not None:
+                    ids.extend(t)
+                    replay.advance(prefix, t)
+                    continue
                 t = self.seg_cache.get(seg)
                 prot = mk is not None and SENT in seg
-                if t is None and seg.startswith("<|im_start|>assistant"):
+                if t is None and assistant and replay is None:
                     t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
                     if t is not None:
                         t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
@@ -1974,6 +1991,8 @@ class Generator:
                 if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
                     ids.hint = len(ids)
                 ids.extend(t)
+                if prefix is not None:
+                    replay.advance(prefix, t)
         return ids
 
     def remember(self, affinity, prompt, out):
@@ -2027,6 +2046,11 @@ class Generator:
         must keep its ids as long as its KV can still be reused (the live pool and the RAM archive hold far fewer
         reply tokens than the bound), or the same history would tokenize differently once the turn was evicted
         (up to 1.3.4.3: 1024 turns, which agent sessions pass while the main thread's KV is still archived)."""
+        replay = getattr(self, "generated_replay", None)
+        if replay is not None:
+            with self.seg_lock:
+                replay.remember(prompt, out)
+            return
         if self.im_start not in prompt[-16:]:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
@@ -3519,7 +3543,14 @@ class Job:
                 keep_out = self.det.ids if not self.cut else self.det.ids[:self.keep]
                 if not promoted:  # (the next turn renders a </think> the tokens don't have: not a changed reply)
                     self.gen.remember(self.affinity, self.ids, keep_out)
-                self.gen.remember_turn(self.ids, keep_out)
+                replay = getattr(self.gen, "generated_replay", None)
+                if replay is None or (not self.cancelled() and not self.gen.stopping and
+                                      not getattr(self, "shut", False) and not promoted and
+                                      not self.p.get("ignore_eos") and (not self.cut or trimmed)):
+                    # Durable completed turns are committed before the caller
+                    # can start a follow-up. Cancelled or synthetic history is
+                    # never made persistent by the experimental replay path.
+                    self.gen.remember_turn(self.ids, keep_out)
             self.done.set()
             self.gen.engine.release(self.slot)
             if getattr(self, "client_gone", False):
@@ -4276,6 +4307,7 @@ def build_app(gen: Generator, args):
         cache = getattr(gen, "persistent_tokens", None)
         return {"enabled": cache is not None,
                 "token_index_enabled": cache is not None,
+                "generated_turn_replay_enabled": getattr(gen, "generated_replay", None) is not None,
                 "native_cache_requested": bool(getattr(args, "q35_cache_root", None)),
                 "managed_disk_gib": getattr(args, "q35_cache_total_gb", None),
                 "token_index": cache.stats() if cache is not None else None}

@@ -38,10 +38,19 @@ The server resolves the ID into ordinary tool definitions before normal renderin
 
 GET /v1/qengine/cache reports token-index availability, native cache configuration request and index counters. A configured native cache does not prove a successful restore. Chat response usage.prompt_tokens_details.cached_tokens reports actual native prefix reuse; the index segment_tokens_loaded counter measures tokenization reuse separately. Inspect native logs for disk restoration and actual bytes. A short prompt or mismatched prefix may have zero KV hits even when tool IDs are cached.
 
+## Persistent generated assistant tokens
+
+The experimental cache now records completed assistant turns (including original reasoning, ordinary text and tool-call token IDs) in the existing SQLite token index. The exact generated IDs are saved with the actual assistant header and template turn terminator; they are not a fresh tokenization of the reply text. Successful SQLite commits survive restart. The same shared 96 MiB logical index budget and 128 MiB database cap apply; no additional disk allocation is requested.
+
+Replay is automatic for a compatible text-only conversation that resends its complete history. The key includes the exact preceding token IDs, full rendered assistant text, and actual template control-token boundaries. If the client removes reasoning, edits whitespace, reorders tool arguments, changes the prompt prefix, or sends markers as literal text rather than protocol tokens, a mismatch falls back to ordinary tokenization. Identical text with different generated IDs for the same context is marked ambiguous until eviction. The cache never injects omitted reasoning or reconstructs missing conversation messages. The existing Anthropic ReasoningMemory for omitted thinking is still RAM-only. Images, cancelled requests, promoted tool calls with synthetic formatting, and untrimmed stops are excluded.
+
+The generated replay RAM LRU is bounded by QE_GEN_TURNS_TOKENS (default 8 million IDs) and 8192 entries. GET /v1/qengine/cache distinguishes generated RAM hits, disk hits and loaded tokens, saved turns, conflicts and write skips; these are token replay counts, not measured GPU KV reuse. Native KV cache restoration and output parity still require GPU validation. This does not add simultaneous DFlash2 generation or full draft-ring persistence.
+
 ## Validation gates
 
 ```bash
 python -m unittest discover -s tests -p test_shared_token_cache.py -v
+python -m unittest discover -s tests -p test_generated_turn_cache.py -v
 python -m unittest discover -s tests -p test_q35_dflash_serving.py -v
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -I src tests/q35_dflash_window_unit.cpp -o /tmp/q35-window && /tmp/q35-window
 ```
