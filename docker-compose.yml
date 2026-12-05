@@ -28,6 +28,7 @@ services:
       QE_DF_HEAD: "${QE_DF_HEAD:-}"
       QE_DF_PRECISION: "${QE_DF_PRECISION:-}"
       QE_DF_K: "${QE_DF_K:-}"
+      QE_DF_CACHE: "${QE_DF_CACHE:-0}" # experimental target-prefix cache
       QE_STEERING: "${QE_STEERING:-0}"   # steering: 0 off, 1 = included refusal_projection (Flash-Next), or a vector name
     ports:
       # all interfaces (the server has no API keys): QE_HOST_PORT=127.0.0.1:8080 publishes it on this machine only

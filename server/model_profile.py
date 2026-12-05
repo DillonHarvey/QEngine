@@ -540,7 +540,7 @@ def ignored_settings(family, given=None, env=None, caps=None, args=None):
         # Do not broaden the whitelist to Qwen3.8-Flash-Next.
         if getattr(getattr(args, "profile", None), "q35", False) and (
                 k == "QE_DRAFTER" or (getattr(args, "q35_dflash", False) and
-                k in ("QE_DFLASH", "QE_DF_PRECISION", "QE_DF_HEAD", "QE_DF_K"))):
+                k in ("QE_DFLASH", "QE_DF_PRECISION", "QE_DF_HEAD", "QE_DF_K", "QE_DF_CACHE"))):
             continue
         row, _ = _env_row(k)
         if row is None or (row.when is not None and not row.when(v, args)) or not _ignored(row, family, caps):

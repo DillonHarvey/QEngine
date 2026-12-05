@@ -11,6 +11,12 @@ inline int prompt_tail_begin(int prompt_rows,int window) {
         throw std::invalid_argument("invalid draft prompt/window length");
     return std::max(0,prompt_rows-window);
 }
+// best()/dk_plan() select a checkpoint strictly before their supplied
+// length. Zero means no target prefix can be restored without missing taps.
+inline int cache_lookup_rows(int prompt_rows,int window) {
+    const int tail=prompt_tail_begin(prompt_rows,window);
+    return tail ? tail+1 : 0;
+}
 struct PromptTailSlice {
     int offset=0; // local row in the captured target chunk
     int rows=0;

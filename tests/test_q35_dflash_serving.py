@@ -65,6 +65,40 @@ class ServingConfigTests(unittest.TestCase):
         self.assertFalse(self.args.disk_eager)
         self.assertEqual(self.args.bg_archive, 0)
 
+    def test_opt_in_cache_budget_and_restrictions(self):
+        self.env["QE_DF_CACHE"] = "1"
+        self.args.disk_cache = str(Path(self.tmp.name) / "cache")
+        lines = self.prepare()
+        self.assertEqual(self.args.disk_cache_gb, 63.5)
+        self.assertEqual(self.args.q35_cache_total_gb, 64)
+        self.assertEqual(Path(self.args.disk_cache), Path(self.args.q35_cache_root) / "kv")
+        self.assertEqual(self.args.bg_archive, 4)
+        self.assertEqual(self.args.persist_idle, 15)
+        self.assertEqual(self.env["FLASH_KV_ARCHIVE_GB"], "56.0")
+        self.assertEqual(self.env["FLASH_PREFIX_GB"], "8.0")
+        self.assertEqual(self.env["FLASH_PFB"], "0")
+        self.assertEqual(self.env["FLASH_MAX_SEQS"], "1")
+        self.assertTrue(any("EXPERIMENTAL shared cache" in line for line in lines))
+
+    def test_cache_override_and_invalid_budget(self):
+        self.env.update(QE_DF_CACHE="1", FLASH_KV_ARCHIVE_GB="12", FLASH_PREFIX_GB="2")
+        self.args.given = {"disk_cache_gb": 4, "persist_idle": 3}
+        self.args.disk_cache_gb = 4
+        self.args.persist_idle = 3
+        self.args.disk_eager = True
+        self.prepare()
+        self.assertEqual(self.args.disk_cache_gb, 3.5)
+        self.assertEqual(self.args.persist_idle, 3)
+        self.assertTrue(self.args.disk_eager)
+        for value in (0, float("nan"), float("inf")):
+            self.args.disk_cache_gb = value
+            with self.assertRaisesRegex(ValueError, "disk-cache-gb"):
+                self.prepare()
+        self.args.disk_cache_gb = 4
+        self.env["FLASH_KV_ARCHIVE_GB"] = "64"
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            self.prepare()
+
     def test_explicit_temperature_preserved(self):
         self.args.temperature = 0.7
         self.prepare()

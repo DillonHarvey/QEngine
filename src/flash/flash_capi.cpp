@@ -466,6 +466,7 @@ struct FE {
     std::unique_ptr<q35_dflash::TargetProbe> df;
     int df_k = 0;
     bool df_reuse_head = false;
+    bool df_cache = false; // experimental: target prefix only, never a stale draft state
     std::vector<std::vector<int>> df_maps;
     void df_disable(Slot& q, const char* why) {
         if (!df || !q.df_allowed) return;
@@ -809,6 +810,7 @@ struct FE {
         double idle_s = -1;         // its conversation's idle time before this start (the restore line)
         std::vector<int> cks;     // checkpoint positions still ahead (ascending)
         std::vector<int> marks;   // [ckpt-tail] the message-start ones among them (kind 8)
+        int df_tail = 0; // target checkpoint before the complete draft window (kind 9)
         std::vector<int> drafts;
         // image prompt: device-side ids (image rows -> kImgToken + their row of the image table), the (t, h, w) RoPE
         // positions of every row, its rows [img0, img0 + img_n) of the image table
@@ -2269,7 +2271,7 @@ struct FE {
                 states++;
             }
         if (!states) return;
-        const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 + j.m.blobs.size() * (uint64_t)(20 + 16 * ng) + dk_fp.size() + 64;
+        const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 + j.m.blobs.size() * (uint64_t)(20 + 16 * ng) + dk_fp.size() + j.m.steer.size() + 64;
         if (!dk_room(need)) {
             if (t - dk_room_log > 60000) {
                 dk_room_log = t;
@@ -2552,6 +2554,9 @@ struct FE {
         char y[48];
         snprintf(y, sizeof y, "|yarn %.17g", yarn_factor());
         fp << y;
+#ifdef QE_Q35
+        if (df_cache) fp << "|q35-df-cache-v1|single-prefill|tail-replay";
+#endif
         for (const char* v : {"FLASH_NGRAM", "FLASH_ROUTE", "FLASH_ROUTER8", "FLASH_MTP_FT"})
             if (const char* x = env_str(v)) fp << "|" << v << "=" << x;
         for (int r = 0; r < ng; r++) {
@@ -2986,6 +2991,7 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos);
 static int ck_kind(const FE* e, const FE::Pf& pf, int pos) {
     if (pos == pf.n) return 7;
     if (pos == pf.hint) return 1;
+    if (pf.df_tail > 0 && pos == pf.df_tail) return 9;
     if (std::find(pf.marks.begin(), pf.marks.end(), pos) != pf.marks.end()) return 8;
     return pos == pf.n - 1 ? 2 : e->ckpt_every > 0 && pos % e->ckpt_every == 0 ? 3 : 5;  // (#41: FLASH_CKPT=0)
 }
@@ -3612,15 +3618,20 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 #ifdef QE_Q35
     const std::string df_mode = env_str("QE_DRAFTER") ? env_str("QE_DRAFTER") : "auto";
     const bool df_requested = df_mode == "dflash2";
+    const bool df_cache = df_requested && env_int("QE_DF_CACHE", 0) == 1;
     if (df_requested) {
         // Python launcher configures these before loading the library. Direct
         // C API clients must opt into the same supported serving envelope.
         const char* p = env_str("FLASH_PAR");
         if (!env_str("QE_DFLASH") || !p || strcmp(p, "tp") ||
             env_int("FLASH_MAX_SEQS", 16) != 1 || env_int("FLASH_GRAPH", 1) != 0 ||
-            env_double("FLASH_KV_ARCHIVE_GB",48.) != 0. ||
-            env_double("FLASH_PREFIX_GB",8.) != 0. || env_str("FLASH_DISK_CACHE")) {
-            fprintf(stderr, "qflash: Qwen4 DFlash2 requires a local QE_DFLASH file, FLASH_PAR=tp, FLASH_MAX_SEQS=1, FLASH_GRAPH=0, FLASH_KV_ARCHIVE_GB=0, FLASH_PREFIX_GB=0, no disk cache\n");
+            (!df_cache && (env_double("FLASH_KV_ARCHIVE_GB",48.) != 0. ||
+             env_double("FLASH_PREFIX_GB",8.) != 0. || env_str("FLASH_DISK_CACHE"))) ||
+            (df_cache && (!(env_double("FLASH_KV_ARCHIVE_GB",0.) > 0.) ||
+             !(env_double("FLASH_PREFIX_GB",0.) >= 0.) ||
+             env_double("FLASH_KV_ARCHIVE_GB",0.) + env_double("FLASH_PREFIX_GB",0.) > 64. ||
+             !env_str("FLASH_DISK_CACHE") || env_int("FLASH_PFB",1) != 0))) {
+            fprintf(stderr, "qflash: Qwen4 DFlash2 requires local weights, TP, one slot, no graph; cache off unless QE_DF_CACHE=1 with a disk directory, positive archive, <=64 GB host archive+prefix, and FLASH_PFB=0\n");
             return nullptr;
         }
         if (env_int("FLASH_ATTN_CHUNK",0) != 1 || env_int("FLASH_DETERMINISTIC",0) != 1 ||
@@ -3866,6 +3877,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 #ifdef QE_Q35
     if (df_requested) {
         try {
+            e->df_cache = df_cache;
             e->df_k = env_int("QE_DF_K", q35_dflash::kDflDrafts);
             if (e->df_k < 1 || e->df_k > q35_dflash::kDflDrafts)
                 throw std::invalid_argument("QE_DF_K must be 1..7");
@@ -4831,7 +4843,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     qe_memp::Monitor::get().start();  // (runtime host-memory pressure: sampled from now on, host_pressure.h)
 #ifdef QE_Q35
     if (e->df) {
-        fprintf(stderr, "[qflash] drafter=Qwen4 DFlash2 (experimental greedy serving, TP%d, depth=%d; incompatible requests use target-only; prefix/archive reuse and graphs disabled)\n",e->ng,e->df_k);
+        fprintf(stderr, "[qflash] drafter=Qwen4 DFlash2 (experimental greedy serving, TP%d, depth=%d; incompatible requests use target-only; %s; graphs disabled)\n",e->ng,e->df_k,e->df_cache ? "bounded target-prefix replay" : "prefix/archive reuse disabled");
         if (e->par_json.size()>1)
             e->par_json=e->par_json.substr(0,e->par_json.size()-1)+", \"drafter\": \"dflash2\", \"draft_depth\": "+std::to_string(e->df_k)+", \"experimental\": true}";
     }
@@ -5002,7 +5014,16 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         return QE_START_BAD_INPUT;
     }
     const double ts0 = FE::now_ms();  // phases of a slow start (log line below)
-    if (e->dk && e->dk_prepare(ids, n)) return QE_START_DISK;  // (a conversation being read back: nothing changed here)
+    int cache_n = n;
+#ifdef QE_Q35
+    if (e->df) {
+        // best()/dk_plan() select L < n: bound lookup so every required tap
+        // is recomputed at its original position. Never reuse a draft ring.
+        cache_n = e->df_cache && !img_cnt && e->steer_vec < 0
+            ? q35_dflash::cache_lookup_rows(n, q35_dflash::kDflWin) : 0;
+    }
+#endif
+    if (e->dk && cache_n && e->dk_prepare(ids, cache_n)) return QE_START_DISK;
     e->drain();
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
@@ -5010,10 +5031,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();
-    FE::Src s = e->best(ids, n, false);
-#ifdef QE_Q35
-    if (e->df) s = FE::Src{};  // first serving tier: every request has a fresh target AND draft context
-#endif
+    FE::Src s = cache_n ? e->best(ids, cache_n, false) : FE::Src{};
     if (!e->budget && s.c && !s.live) s = FE::Src{};  // archive off: only a live sequence is reused
     const double ts_best = FE::now_ms();
     const char* src = "new";  // where the start resumed (slow-start log)
@@ -5226,6 +5244,8 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         q.df_allowed = true;
         if (img_cnt) e->df_disable(q,"image input");
         if (e->steer_vec >= 0) e->df_disable(q,"activation steering");
+        if (e->df_cache && !img_cnt && e->steer_vec < 0)
+            pf.df_tail = q35_dflash::prompt_tail_begin(n,q35_dflash::kDflWin);
         // Reset the draft ring only after a start successfully acquired its
         // sole slot. A BUSY return must not disturb the active request.
         if (q.df_allowed) {
@@ -5330,6 +5350,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         }
         for (int i = n - 1 - e->tail_skip; tail_on && i > L + e->ckpt_min && (int)pf.marks.size() < e->ckpt_tail; i--)
             if (ids[i] == e->ckpt_mark && i != hint) { pf.marks.push_back(i); c.push_back(i); }
+        if (pf.df_tail > L) c.push_back(pf.df_tail);
         std::sort(c.begin(), c.end());
         c.erase(std::unique(c.begin(), c.end()), c.end());
         pf.cks = c;
@@ -5369,6 +5390,7 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     // a conversation keeps one prompt-end state, its latest: the older one goes before the new one is written (with a
     // full archive the write would otherwise evict another conversation for a state that is dropped right after)
     if (kind == 7 && e->sl[pf.slot].conv) kve::drop_kind(*e->sl[pf.slot].conv, 7);
+    if (kind == 9 && e->sl[pf.slot].conv) kve::drop_kind(*e->sl[pf.slot].conv, 9);
     // [ckpt-tail] review L1: likewise the oldest message start beyond ckpt_tail - 1 goes before the new one is written
     if (kind == 8 && e->sl[pf.slot].conv) kve::drop_oldest_kind(*e->sl[pf.slot].conv, 8, e->ckpt_tail - 1);
     auto st = e->save_state(pf.slot, false, kind);
@@ -5435,7 +5457,10 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
             int done_tok = 0;
             std::vector<int> predictions(e->ng);
             while (pf.i < n && done_tok < budget) {
-                const int i=pf.i, m=std::min(PFM,n-i);
+                const int i=pf.i;
+                int m=std::min(PFM,n-i);
+                while (!pf.cks.empty() && pf.cks.front() <= i) pf.cks.erase(pf.cks.begin());
+                if (!pf.cks.empty() && pf.cks.front() < i+m) m=pf.cks.front()-i;
                 const auto span=q35_dflash::prompt_tail_slice(i,m,n,q35_dflash::kDflWin);
                 hist.insert(hist.end(),ids+i,ids+i+m);
                 std::vector<bf16> rows(size_t(m)*H);
@@ -5455,6 +5480,10 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
                     e->df->append(i+span.offset,span.rows,span.offset);
                 }
                 pf.nxt=next; pf.i=i+m; done_tok+=m;
+                if (!pf.cks.empty() && pf.cks.front() == pf.i) {
+                    take_ck(e,pf,pf.i);
+                    pf.cks.erase(pf.cks.begin());
+                }
             }
         } catch (const std::exception& ex) {
             e->W[0]->q35_df_tap_finish();

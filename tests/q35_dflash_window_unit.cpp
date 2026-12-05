@@ -7,6 +7,10 @@ static int cases=0;
 static void check(bool ok) {if(!ok){std::fputs("window test failed\n",stderr);std::exit(1);} }
 template<class F> static void rejects(F fn) {bool bad=false;try{fn();}catch(const std::invalid_argument&){bad=true;}check(bad);++cases;}
 int main(){
+    for(int n:{1,2047,2048,2049,4096,1048576}) {
+        int tail=prompt_tail_begin(n,2048), limit=cache_lookup_rows(n,2048);
+        check(limit==(tail?tail+1:0)); ++cases;
+    }
     for(int prompt:{1,2,17,2047,2048,2049,2065,4095,4096,8192,32769,1048576})
         for(int chunk:{1,7,17,64,512,2048,4096,65536,1048576}) {
             constexpr int win=2048;
