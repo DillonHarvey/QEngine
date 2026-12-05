@@ -122,6 +122,7 @@ add_dependencies(qflash qe_build_id)
 add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 foreach(t flash_run_q35 qflash_q35)
+  target_sources(${t} PRIVATE src/flash/dflash_q35_kernels.cu)
   target_compile_definitions(${t} PRIVATE QE_Q35=1)
   target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
@@ -130,6 +131,14 @@ endforeach()
 
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
 enable_testing()
+# Opt-in hardware test: builds against the real Q35 library, not a mocked CUDA path.
+option(QE_BUILD_Q35_DFLASH_TESTS "Build and register Q35 DFlash2 CUDA tests" OFF)
+if(QE_BUILD_Q35_DFLASH_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/q35_dflash_kernels_unit.cu)
+  add_executable(q35_dflash_kernels_unit tests/q35_dflash_kernels_unit.cu)
+  target_include_directories(q35_dflash_kernels_unit PRIVATE src)
+  target_link_libraries(q35_dflash_kernels_unit PRIVATE qflash_q35 CUDA::cudart)
+  add_test(NAME q35_dflash_kernels_unit COMMAND q35_dflash_kernels_unit)
+endif()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)

@@ -3,7 +3,12 @@
 // DFlash2 block drafter kernels (dflash.cuh)
 #include <cfloat>
 #include <climits>
+#ifdef QE_DFLASH_Q35_KERNELS
+#include "../flash/dflash_q35_kernels.cuh"
+namespace q35_dflash {
+#else
 #include "dflash.cuh"
+#endif
 
 namespace {
 
@@ -32,7 +37,16 @@ __global__ void tap_kernel(const float* __restrict__ resid, int j, bf16* __restr
     }
 }
 
-constexpr int kRmsThreads = kDflHid / 16;  // 320: 4 float4 per thread
+#ifdef QE_DFLASH_Q35_KERNELS
+__global__ void tap_bf16_kernel(const bf16* __restrict__ features, int j, bf16* __restrict__ tap, int row0) { QE_IDLE_PROBE_SITE;
+    const int r = blockIdx.x;
+    const bf16* src = features + (size_t)r * kDflHid;
+    bf16* dst = tap + ((size_t)(row0 + r) * kDflTaps + j) * kDflHid;
+    for (int c = threadIdx.x; c < kDflHid; c += blockDim.x) dst[c] = src[c];
+}
+#endif
+
+constexpr int kRmsThreads = kDflHid / 16;  // four float4 per thread
 __global__ void __launch_bounds__(kRmsThreads) rms_kernel(const float* __restrict__ x, int ldx, const bf16* __restrict__ w,
                                                          float eps, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     __shared__ float sh[32];
@@ -205,7 +219,7 @@ __global__ void __launch_bounds__(256) attn_kernel(const bf16* __restrict__ q, c
             *reinterpret_cast<uint4*>(&Ks[j][c]) = *reinterpret_cast<const uint4*>(kb + o);
             *reinterpret_cast<uint4*>(&Vs[j][c]) = *reinterpret_cast<const uint4*>(vb + o);
         }
-        if (threadIdx.x < kDflBlock) Ps[threadIdx.x] = -1;  // (always visible)
+        if (threadIdx.x < kDflBlock) Ps[threadIdx.x] = kDflCausal ? apos + threadIdx.x : -1;  // non-causal: always visible
         __syncthreads();
     }
     float qv[kQpk][4];
@@ -225,7 +239,7 @@ __global__ void __launch_bounds__(256) attn_kernel(const bf16* __restrict__ q, c
     }
     for (int j = 0; j < n; j++) {
         const int p = Ps[j];
-        if (p >= 0 && qpos - p >= kDflWin) continue;
+        if (p >= 0 && (qpos - p >= kDflWin || (kDflCausal && p > qpos))) continue;
         const bf162 ka = *reinterpret_cast<const bf162*>(&Ks[j][lane * 4]), kb2 = *reinterpret_cast<const bf162*>(&Ks[j][lane * 4 + 2]);
         const float k0 = __low2float(ka), k1 = __high2float(ka), k2 = __low2float(kb2), k3 = __high2float(kb2);
         float dt[kQpk];
@@ -257,6 +271,11 @@ __global__ void __launch_bounds__(256) attn_kernel(const bf16* __restrict__ q, c
     }
 }
 
+// Q35 has eight query heads per KV head, rather than four. The 27B
+// tensor-core kernel hard-codes 32 query pairs and is not valid for Q35.
+// Start with the generic warp-loop implementation; add a tuned MMA kernel
+// only after checking the causal mask and reference intermediate outputs.
+#ifndef QE_DFLASH_Q35_KERNELS
 // [q27-dfl-attn-mma] the same split / work layout on bf16 tensor cores: per block S = Q K^T (32 pairs = 8 query rows x 4
 // q heads of the kv head, <= 72 keys) and O = P V (P in bf16), the softmax of each pair in shared memory. The split's
 // visible rows are listed as in attn_kernel. Not bit-identical to attn_kernel (P is rounded to bf16): drafter numerics
@@ -433,6 +452,8 @@ __global__ void __launch_bounds__(256) attn_mma_kernel(const bf16* __restrict__ 
         wp[kDflHd + 1] = Ls[tid];
     }
 }
+
+#endif // !QE_DFLASH_Q35_KERNELS
 
 __global__ void __launch_bounds__(128) attn_combine_kernel(const float* __restrict__ work, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -674,6 +695,12 @@ __global__ void set_tok_kernel(int* tok, const int* src) { QE_IDLE_PROBE_SITE;
 void dfl_tap(const float* resid, int m, int j, bf16* tap, int row0, cudaStream_t st) {
     if (m > 0) tap_kernel<<<m, 256, 0, st>>>(resid, j, tap, row0);
 }
+#ifdef QE_DFLASH_Q35_KERNELS
+void dfl_tap_bf16(const bf16* features, int m, int j, bf16* tap, int row0, cudaStream_t st) {
+    CHECK(j >= 0 && j < kDflTaps && row0 >= 0 && m >= 0, "q35 dflash tap bounds");
+    if (m > 0) tap_bf16_kernel<<<m, 256, 0, st>>>(features, j, tap, row0);
+}
+#endif
 void dfl_rms(const float* x, int ldx, const bf16* w, int m, float eps, bf16* out, cudaStream_t st) {
     if (m > 0) rms_kernel<<<m, kRmsThreads, 0, st>>>(x, ldx, w, eps, out);
 }
@@ -692,9 +719,12 @@ void dfl_kv_ctx(const float* kv, const bf16* kn, const float* inv, const int* po
 size_t dfl_attn_work_floats() { return (size_t)(kDflSplits + 1) * kDflNq * kDflBlock * kAttnPart; }
 void dfl_attn(const bf16* q, const bf16* kb, const bf16* vb, const DflRing* ring, int l, const int* pos, float* work,
               bf16* out, cudaStream_t st) {
+#ifndef QE_DFLASH_Q35_KERNELS
     static const bool mma = env_int("QE_DF_ATTN_MMA", 1) != 0;  // [q27-dfl-attn-mma] 0: the per-key warp loop
     if (mma) attn_mma_kernel<<<dim3(kDflNkv, kDflSplits + 1), 256, kAmSmem, st>>>(q, kb, vb, ring, l, pos, work);
-    else attn_kernel<<<dim3(kDflNkv, kDflSplits + 1), 256, 0, st>>>(q, kb, vb, ring, l, pos, work);
+    else
+#endif
+        attn_kernel<<<dim3(kDflNkv, kDflSplits + 1), 256, 0, st>>>(q, kb, vb, ring, l, pos, work);
     attn_combine_kernel<<<dim3(kDflNq, kDflBlock), 128, 0, st>>>(work, out);
 }
 void dfl_ring_inval(const DflRing* ring, const int* from, int from_host, cudaStream_t st) {
@@ -732,3 +762,7 @@ __global__ void take_row0_kernel(const float* __restrict__ g, int* __restrict__ 
 }
 void dfl_take_row0(const float* gathered, int* tokens, cudaStream_t st) { take_row0_kernel<<<1, 32, 0, st>>>(gathered, tokens); }
 void dfl_set_block_tokens(int* tok, const int* src, cudaStream_t st) { set_tok_kernel<<<1, 32, 0, st>>>(tok, src); }
+
+#ifdef QE_DFLASH_Q35_KERNELS
+} // namespace q35_dflash
+#endif
