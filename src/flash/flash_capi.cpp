@@ -6028,9 +6028,9 @@ static int q35_df_step(FE* e, int* out) {
         ? std::max(0,std::min({e->df_k,remaining-1,e->ctx-pos-2})) : 0;
     // When speculative rows do not fit, reduce depth. At the boundary
     // the same target-only path as ordinary k=0 still consumes one row.
-    if (pos+2>e->ctx) return 0;
+    if (pos+2>e->ctx) { q.remain=0; out[0]=EOS; return 1; }
     while (k>0 && !e->room_or_pause(e->cs,pos+k+2,{e->cs})) --k;
-    if (!e->room_or_pause(e->cs,pos+k+2,{e->cs})) return 0;
+    if (!e->room_or_pause(e->cs,pos+k+2,{e->cs})) { q.remain=0; out[0]=EOS; return 1; }
     try {
         const unsigned* mask=q.con ? e->mh(e->cs) : nullptr;
         e->job=[&](int r){
@@ -6061,10 +6061,15 @@ static int q35_df_step(FE* e, int* out) {
                 return q35_dflash::merge_rank_candidates(pairs,e->df_maps,rows,kTopK,q35_dflash::kDflTopK,VOCAB);
             };
         }
-        // The adapter synchronizes its private stream before the host
-        // head callback and before returning. Do not hold qe_drv::Step
-        // across the callback (it enters the normal FE::run gate).
-        auto candidates=e->df->propose(q.pending,pos,k,head);
+        // The adapter synchronizes its private stream before the host head
+        // callback and before returning. Nested Step gates on this host
+        // thread are supported by drv_gate.h (FE::run in the callback).
+        std::vector<int> candidates;
+        {
+            FE::WaitMon mon(e,"q35_df_propose");
+            qe_drv::Step gate;
+            candidates=e->df->propose(q.pending,pos,k,head);
+        }
         std::vector<int> inputs{q.pending};
         inputs.insert(inputs.end(),candidates.begin(),candidates.end());
         std::vector<int> temp_hist=q.hist;

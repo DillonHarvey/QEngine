@@ -22,6 +22,12 @@ services:
       QE_DEVICES: "${QE_DEVICES:-}"   # the same; wins over QE_GPUS when set
       QE_PORT: "8080"
       QE_EXTRA_ARGS: "${QE_EXTRA_ARGS:-}"
+      QE_MODEL: "${QE_MODEL:-/app/models/Qwen3.8-27B-INT4}"
+      QE_DRAFTER: "${QE_DRAFTER:-}"
+      QE_DFLASH: "${QE_DFLASH:-}" # path inside the container, under /app/models
+      QE_DF_HEAD: "${QE_DF_HEAD:-}"
+      QE_DF_PRECISION: "${QE_DF_PRECISION:-}"
+      QE_DF_K: "${QE_DF_K:-}"
       QE_STEERING: "${QE_STEERING:-0}"   # steering: 0 off, 1 = included refusal_projection (Flash-Next), or a vector name
     ports:
       # all interfaces (the server has no API keys): QE_HOST_PORT=127.0.0.1:8080 publishes it on this machine only

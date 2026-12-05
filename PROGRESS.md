@@ -73,6 +73,13 @@
 - Initial support is greedy text. Sampling, penalties, image input, steering, grammar/forced-close and token bans turn speculation off for the affected reply, using the original target-only head, not fake DFlash2 or MTP. No cache/parking/graph support yet. Existing model paths guarded by QE_Q35 and explicit selection.
 - No CUDA build or GPU validation has been done. Native interface is not yet a complete launcher: Python profile/env validation, preflight, stale-library refusal and metrics display follow. Verify source/compile and runtime before relying on this path.
 
+## Milestone 5b — Python/API and launcher configuration (CPU config tests passed; CUDA pending)
+- Added server/q35_dflash_serving.py. On an explicit Q35 DFlash2 start, validates local RadixArk config and safetensors metadata, rejects missing/invalid checkpoint or replica settings, sets one plain TP slot, disables graphs/lookahead-by-path and conversation cache/archive, and separates QE_DF_K from the existing Python MTP/grammar draft count. Defaults to greedy only when the launcher has not specified temperature. Existing MTP and other models remain unchanged.
+- Engine wrapper requires the native activation and statistics symbols before creating the requested engine, then checks the active mode. A stale libqflash_q35.so cannot silently run MTP. Dockerfile includes the checkpoint validator; Compose passes through explicit model/drafter settings. Stats report DFlash2 counts separately from MTP and lookup, preserving the original native five-counter ABI.
+- Actual CPU run: python -m unittest discover -s tests -p test_q35_dflash_serving.py -v: 13 tests passed with mocked checkpoint preflight. Exact tested file blob hashes verified. Real checkpoint metadata, CUDA compile, HTTP generation and TP2 GPU parity remain pending.
+- Native proposal path now uses the nested driver gate and terminates like the ordinary batch path when even one target row cannot fit.
+- Launchers must rebuild this branch's library/container; merely pulling Python files is not sufficient. Both launchers can share target model files; stop one before launching the other on the same GPUs.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.

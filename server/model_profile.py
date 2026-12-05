@@ -450,7 +450,7 @@ ENV = {
     "QE_YARN": Knob({Q27}, note="Flash-Next: FLASH_YARN; the other models keep their own RoPE"),
     "QE_LSA": Knob({Q27}, note="Latent Sparse Attention is for Qwen3.8-27B only"),
     "QE_LSA_MODE": Knob({Q27}), "QE_LSA_PF_MIN": Knob({Q27}), "QE_LSA_DEC_MIN": Knob({Q27}),
-    "QE_DFLASH": Knob({Q27}, note="the DFlash2 drafter is Qwen3.8-27B's"), "QE_DRAFTER": Knob({Q27}),
+    "QE_DFLASH": Knob({Q27}, note="DFlash2 is supported for Qwen3.8-27B and the opt-in Qwen4 serving port"), "QE_DRAFTER": Knob({Q27}),
     "QE_DF_SIB": Knob({Q27}), "QE_DRAFT_VOCAB": Knob({Q27}), "QE_MTP_VOCAB": Knob({Q27}), "QE_LOOKUP": Knob({Q27}),
     "QE_MTP_FILE": Knob({Q27}, note="the engine loads its own MTP head"), "QE_INT8_MTP_FT": Knob({Q27}),
     "QE_ARCH_SUBS": Knob({Q27}), "QE_ARCH_DEMOTE": Knob({Q27}), "QE_ARCH_REPLY": Knob({Q27}),
@@ -535,6 +535,12 @@ def ignored_settings(family, given=None, env=None, caps=None, args=None):
     for k in sorted(env or {}):
         v = (env or {})[k]
         if v is None or not str(v).strip():
+            continue
+        # Q35 shares QFN's family name, but now has its own opt-in drafter.
+        # Do not broaden the whitelist to Qwen3.8-Flash-Next.
+        if getattr(getattr(args, "profile", None), "q35", False) and (
+                k == "QE_DRAFTER" or (getattr(args, "q35_dflash", False) and
+                k in ("QE_DFLASH", "QE_DF_PRECISION", "QE_DF_HEAD", "QE_DF_K"))):
             continue
         row, _ = _env_row(k)
         if row is None or (row.when is not None and not row.when(v, args)) or not _ignored(row, family, caps):

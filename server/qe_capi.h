@@ -166,6 +166,11 @@ int qe_capture(void* e, const int* ids, int n, int r0, float* out);
 // draft statistics of a slot since its creation: out[5] = {verify steps, MTP drafted, MTP accepted, lookup drafted,
 // lookup accepted}; the server prints their difference over a request (server/engine_stats.py, QE_STATS_LOG)
 void qe_draft_stats(void* e, int slot, long long* out);
+// Optional Qwen4 DFlash2 serving capability: 1 only when the local drafter
+// initialized successfully. Separate [proposed, accepted] counters keep the
+// legacy five-counter qe_draft_stats ABI unchanged.
+int qe_q35_dflash_active(void* e);
+void qe_q35_dflash_stats(void* e, int slot, long long* out);
 
 #ifdef __cplusplus
 }

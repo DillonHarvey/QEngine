@@ -34,6 +34,8 @@ SIGS = {
     "qe_par_info": (c_int, [c_void_p, c_char_p, c_int]),
     # ---- optional
     "qe_vocab": (c_int, [c_void_p]),
+    "qe_q35_dflash_active": (c_int, [c_void_p]),
+    "qe_q35_dflash_stats": (None, [c_void_p, c_int, P_i64]),
     "qe_num_slots": (c_int, [c_void_p]),
     "qe_pool_tokens": (c_i64, [c_void_p]),
     "qe_kv_in_ram": (c_int, [c_void_p]),
@@ -179,7 +181,7 @@ def drain_logs():
 
 
 class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/steering.py)
-    def __init__(self, model_dir, devices="0,1,2", max_t=262144, split="", lib_path=None, vocab=None):
+    def __init__(self, model_dir, devices="0,1,2", max_t=262144, split="", lib_path=None, vocab=None, q35_dflash=False):
         self.lib_path = lib_path or env_str("QE_LIB") or os.path.join(_ROOT, "build", "libqengine.so")
         with env_write():  # its constructor writes the environment (qe_process_env) while a fetch thread may run (FX11-L1)
             self.lib = ctypes.CDLL(self.lib_path)
@@ -187,15 +189,18 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             LOG_DRAIN.append(self.lib.qe_log_drain)
         except AttributeError:
             pass
-        self._init(model_dir, devices, max_t, split, vocab)
+        self._init(model_dir, devices, max_t, split, vocab, q35_dflash=q35_dflash)
 
-    def _init(self, model_dir, devices, max_t, split, vocab):
+    def _init(self, model_dir, devices, max_t, split, vocab, q35_dflash=False):
         L = self.lib
         self.fns = bind(L)
         miss = [f for f in REQUIRED if f not in self.fns]
         if miss:
             raise RuntimeError(f"{self.lib_path}: required engine functions missing: {', '.join(miss)}")
         self.caps = {g: all(f in self.fns for f in fs) for g, fs in GROUPS.items()}
+        self.q35_dflash = False
+        if q35_dflash and not {"qe_q35_dflash_active", "qe_q35_dflash_stats"} <= self.fns:
+            raise EngineRefused(f"{self.lib_path}: this library has no Qwen4 DFlash2 serving support; rebuild libqflash_q35.so")
         self._vocab = vocab
         self._bout = (ctypes.c_int * (32 * 64))()  # kMaxSegs sequences per batched step
         self._bcnt = (ctypes.c_int * 32)()
@@ -207,6 +212,12 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         self.h = L.qe_create(model_dir.encode(), devices.encode(), max_t, (split or "").encode())
         if not self.h:  # the engine printed why (not enough VRAM / host RAM, a refused setting): a refusal, not a crash
             raise EngineRefused(f"the engine did not start for {model_dir} (see the message above)")
+        if q35_dflash:
+            if L.qe_q35_dflash_active(self.h) != 1:
+                L.qe_destroy(self.h)
+                self.h = None
+                raise EngineRefused("Qwen4 DFlash2 was requested but is not active in the native engine")
+            self.q35_dflash = True
         self.max_t = L.qe_max_context(self.h)
         self.pool_tokens = L.qe_pool_tokens(self.h) if "qe_pool_tokens" in self.fns else self.max_t
         # the context served per conversation fits the KV pool it lives in (club-3090 #1966; the engines fit it

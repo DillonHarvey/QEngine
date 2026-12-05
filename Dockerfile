@@ -94,6 +94,7 @@ COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")
 COPY --from=build /src/build/flash_run ./build/flash_run
 COPY tools/flash_kl_ref.py ./tools/flash_kl_ref.py
+COPY tools/check_q35_dflash.py ./tools/check_q35_dflash.py
 COPY LICENSE ./
 # the release version and the engine's build hash, shown in /api/stats (qetop, web dashboard) and the start-up log
 COPY VERSION ./

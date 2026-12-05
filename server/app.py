@@ -1340,7 +1340,8 @@ class Generator:
         else:
             self.engine = Engine(args.model, args.devices, args.max_ctx, getattr(args, "split", "") or "",
                                  lib_path=getattr(args, "engine_lib", None) or None,
-                                 vocab=prof.vocab_size)
+                                 vocab=prof.vocab_size,
+                                 **({"q35_dflash": True} if getattr(args, "q35_dflash", False) else {}))
         self.dstats = engine_stats.DraftStats(self.engine)  # per-slot draft counters (qe_draft_stats)
         asked = args.max_ctx  # review rel8 L5: the DSV4 default served at its static value is no "lowered" request
         if getattr(args, "max_ctx_model", False):  # [ink-ctx-cap] review L1: the model's limit, not a request
@@ -3442,7 +3443,7 @@ class Job:
             if self.lp is not None:
                 self.stats["logprobs"] = self.lp_out  # (entries no text carried: the HTTP side's last chunk)
             if ds is not None:
-                self.stats["drafts"] = ds  # [steps, MTP drafted, accepted, lookup drafted, accepted]
+                self.stats["drafts"] = ds  # legacy five counters; Q35 DFlash2 appends drafted/accepted
             if trimmed is not None:
                 self.stats["stop_trim"] = trimmed
             if getattr(self, "client_gone", False):
@@ -5114,8 +5115,13 @@ def parse_args(argv=None):
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
         print("[sched] --main-bonus is ignored: no main-thread priority since 2026-11-12 (every conversation alike)", flush=True)
     resolve_model_args(args)
+    import q35_dflash_serving
+    try:
+        df_lines = q35_dflash_serving.prepare(args)
+    except (OSError, ValueError) as ex:
+        ap.error(str(ex))
     # [feature-matrix] flags / variables that have no effect for this model: logged by main() after the log starts
-    args.ignored_start = ignored_settings(args.profile.family, args.given, env0, args=args) + getattr(args, "ink_lines", [])
+    args.ignored_start = ignored_settings(args.profile.family, args.given, env0, args=args) + getattr(args, "ink_lines", []) + df_lines
     args.env0 = env0
     if not args.template:
         args.template = os.path.join(args.model, "chat_template.jinja")

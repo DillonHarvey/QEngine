@@ -36,13 +36,22 @@ class DraftStats:
         f.restype = None
         self.fn = f
         self.buf = (ctypes.c_longlong * 5)()
+        self.df_fn = None
+        if getattr(engine, "q35_dflash", False):
+            self.df_fn = engine.lib.qe_q35_dflash_stats
+            self.df_fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_longlong)]
+            self.df_fn.restype = None
+            self.df_buf = (ctypes.c_longlong * 2)()
 
     def read(self, slot):
-        """[steps, MTP drafted, MTP accepted, lookup drafted, lookup accepted] of the slot, or None."""
+        """Five legacy counters, plus DFlash2 drafted/accepted when that mode is active."""
         if self.fn is None or slot is None or slot < 0:
             return None
         try:
             self.fn(self.h, int(slot), self.buf)
+            if self.df_fn is not None:
+                self.df_fn(self.h, int(slot), self.df_buf)
+                return list(self.buf) + list(self.df_buf)
         except Exception:
             return None
         return list(self.buf)
@@ -52,7 +61,7 @@ def delta(a, b):
     """Counters over a request: b - a (a slot reset in between: b alone)."""
     if b is None:
         return None
-    if a is None or any(y < x for x, y in zip(a, b)):
+    if a is None or len(a) != len(b) or any(y < x for x, y in zip(a, b)):
         return b
     return [y - x for x, y in zip(a, b)]
 
@@ -63,14 +72,16 @@ def lines(st, ds=None):
     out = []
     dec_s = max(st["decode_s"], 1e-9)
     gen = st["completion_tokens"]
-    if ds and ds[0] > 0 and (ds[1] + ds[3]) > 0:
-        steps, drafted, accepted = ds[0], ds[1] + ds[3], ds[2] + ds[4]
+    df_drafted, df_accepted = ds[5:7] if ds and len(ds) >= 7 else (0, 0)
+    if ds and ds[0] > 0 and (ds[1] + ds[3] + df_drafted) > 0:
+        steps, drafted, accepted = ds[0], ds[1] + ds[3] + df_drafted, ds[2] + ds[4] + df_accepted
+        df_label = f", DFlash2 {df_accepted}/{df_drafted}" if len(ds) >= 7 else ""
         out.append(f"[stats] SpecDecoding metrics: Mean acceptance length: {(accepted + steps) / steps:.2f}, "
                    f"Accepted throughput: {accepted / dec_s:.2f} tokens/s, "
                    f"Drafted throughput: {drafted / dec_s:.2f} tokens/s, "
                    f"Accepted: {accepted} tokens, Drafted: {drafted} tokens, "
                    f"Avg Draft acceptance rate: {100.0 * accepted / drafted:.1f}% "
-                   f"(MTP {ds[2]}/{ds[1]}, lookup {ds[4]}/{ds[3]}, {steps} steps)")
+                   f"(MTP {ds[2]}/{ds[1]}, lookup {ds[4]}/{ds[3]}{df_label}, {steps} steps)")
     n_pf = st["prompt_tokens"] - st["cached_tokens"]
     pf_ms = 1000.0 * st["prefill_s"]
     if n_pf > 0 and pf_ms > 0:
