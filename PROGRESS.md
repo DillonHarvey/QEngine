@@ -1,5 +1,13 @@
 # Qwen4 DFlash2 progress
 
+## Qwen4 workstation launcher
+
+- Added `model/Start-QwenServer.bat` and its PowerShell companion. They use the installed QEngine 1.7.1 controller with one slot and a 262,144-token context. On first startup the launcher links the checkpoint's old location to its directory under `QEngine/model`.
+- Ran `QEngine\model\Start-QwenServer.bat` from the workstation root for a cold start and a warm rerun. Both returned 0. Windows verified the Qwen API on port 18080, Observatory on 18761, and the Responses adapter on 18486. QEngine's monitoring page on port 9393 returned HTTP 200.
+- Posted a low-effort prompt via `Invoke-RestMethod` to `http://127.0.0.1:18486/v1/responses`. It returned status `completed` and exact text `QWEN_READY`. QEngine logged accepted MTP draft tokens.
+- Codex CLI 0.173.0 smoke test: `codex exec --ephemeral -C C:/Server/Qwen/QEngine -m qwen4-35b-a3b-qengine -c model_provider=qwen_local -c 'model_providers.qwen_local={name="Qwen Local",base_url="http://127.0.0.1:18486/v1",wire_api="responses"}' -c model_reasoning_effort=low 'Reply with exactly CODEX_QWEN_READY. Do not use tools.'` returned `CODEX_QWEN_READY` and exit 0. The adapter responded 404 to the CLI model-catalog discovery request, so the CLI used fallback model metadata.
+- Qwen4 DFlash2 serving is pending. The branch exposes the isolated `--dflash2-probe`; QEngine 1.7.1 serves DFlash2 through its Qwen3.8-27B engine.
+
 ## Baseline
 - Original branch parent: e836bdde4a01b9ba957234b451ad4d9ba0a3a237 (QEngine 1.7.1).
 - Existing 27B DFlash2 is compiled into libqengine; Qwen4 uses libqflash_q35 (QE_Q35).
