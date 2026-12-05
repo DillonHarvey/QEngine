@@ -2,6 +2,7 @@
 
 ## Qwen4 workstation launcher
 
+- Added `model/Stop-QwenServer.bat` using the existing controller's managed stop action. The controller verifies process ownership and waits for QEngine to exit. Windows controller status initially reported `running`. QEngine went offline before the batch test. Running `QEngine\model\Stop-QwenServer.bat` then reported `stopped` and exited 0, verifying the already-stopped case. Live shutdown remains untested.
 - Added `model/Start-QwenServer.bat` and its PowerShell companion. They use the installed QEngine 1.7.1 controller with one slot and a 262,144-token context. On first startup the launcher links the checkpoint's old location to its directory under `QEngine/model`.
 - Ran `QEngine\model\Start-QwenServer.bat` from the workstation root for a cold start and a warm rerun. Both returned 0. Windows verified the Qwen API on port 18080, Observatory on 18761, and the Responses adapter on 18486. QEngine's monitoring page on port 9393 returned HTTP 200.
 - Posted a low-effort prompt via `Invoke-RestMethod` to `http://127.0.0.1:18486/v1/responses`. It returned status `completed` and exact text `QWEN_READY`. QEngine logged accepted MTP draft tokens.
