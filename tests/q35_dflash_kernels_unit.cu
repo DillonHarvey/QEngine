@@ -1,5 +1,7 @@
 // CUDA smoke test for the isolated Q35 DFlash2 primitives. No model weights required.
 #include "flash/dflash_q35_kernels.cuh"
+#include "flash/q35_prefill_trace.cuh"
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +23,43 @@ static void near(float got, float want, const char* which, int row, int head) {
         std::exit(1);
     }
 }
+static void test_prefill_fingerprint() {
+    namespace tr=q35_pftrace;
+    constexpr int W=128, S=4, rows=35, n=rows*W*S;
+    auto* r=alloc<float>(n);
+    auto* y=alloc<float>(rows*W);
+    auto* inj=alloc<float>(rows*S);
+    auto* out=alloc<tr::Digest>(2*tr::kBlocks);
+    std::vector<float> r0(n),y0(rows*W),i0(rows*S);
+    for(int i=0;i<n;++i) r[i]=r0[i]=float(i%101-50)/16;
+    for(int i=0;i<rows*W;++i) y[i]=y0[i]=float(i%41-20)/16;
+    for(int i=0;i<rows*S;++i) inj[i]=i0[i]=float(i%9-4)/8;
+    // Write every result block, even when the digest range is smaller
+    // than the grid. No host access to managed data until synchronization.
+    tr::hash_words<W,S><<<tr::kBlocks,tr::kThreads>>>(reinterpret_cast<const unsigned*>(r),n,nullptr,nullptr,out);
+    tr::hash_words<W,S><<<tr::kBlocks,tr::kThreads>>>(reinterpret_cast<const unsigned*>(r),n,y,inj,out+tr::kBlocks);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for(int k=0;k<2;++k) {
+        tr::Digest got{},want{};
+        for(int b=0;b<tr::kBlocks;++b) got=tr::combine(got,out[k*tr::kBlocks+b]);
+        for(int i=0;i<n;++i) {
+            int row=i/(W*S),channel=i%(W*S);
+            float v=k?std::fma(i0[row*S+channel/W],y0[row*W+channel%W],r0[i]):r0[i];
+            want=tr::combine(want,tr::word(std::bit_cast<unsigned>(v),i));
+        }
+        if(got.sum!=want.sum || got.xors!=want.xors) {
+            std::fprintf(stderr,"prefill fingerprint mismatch mode=%d\n",k); std::exit(4);
+        }
+    }
+    for(int i=0;i<n;++i) if(std::bit_cast<unsigned>(r[i])!=std::bit_cast<unsigned>(r0[i])) std::exit(5);
+    for(int i=0;i<rows*W;++i) if(y[i]!=y0[i]) std::exit(6);
+    for(int i=0;i<rows*S;++i) if(inj[i]!=i0[i]) std::exit(7);
+    for(void* p:{static_cast<void*>(r),static_cast<void*>(y),static_cast<void*>(inj),static_cast<void*>(out)})
+        CUDA_CHECK(cudaFree(p));
+    std::puts("Q35 read-only prefill fingerprint test passed");
+}
 int main() {
+    test_prefill_fingerprint();
     constexpr int B = df::kDflBlock, H = df::kDflHid, D = df::kDflHd;
     constexpr int Q = df::kDflNq, K = df::kDflNkv, R = df::kDflRing;
     int* pos = alloc<int>(1);

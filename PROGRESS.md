@@ -140,6 +140,12 @@
 - Native proposal path now uses the nested driver gate and terminates like the ordinary batch path when even one target row cannot fit.
 - Launchers must rebuild this branch's library/container; merely pulling Python files is not sufficient. Both launchers can share target model files; stop one before launching the other on the same GPUs.
 
+## Milestone 5c — lower-perturbation repeat-prefill diagnosis (CPU trace tested, CUDA pending)
+- Reviewed the 8cb5de4 hardware handoff: BF16 native TP2 serving is real, but repeated-prefill/independent-load correctness remains open. The earliest observed mismatch predates proposals. BDUMP forces residual flushes and per-layer host synchronization; do not use a matching BDUMP run as proof of a fix.
+- Added opt-in FLASH_Q35_PFTRACE read-only, stream-ordered target fingerprints. Covers fresh short plain prefills, coarse layer residuals, optional layer-local state/inputs/partials/reductions/routing, and final head pairs and selected token. It enqueues one end-of-prefill D2H copy ahead of the original sync, writes per-rank TSV files, and does not modify target state or force an intermediate flush. Optional row/layer/site filters reduce the perturbation further.
+- Trace helper CPU tests compiled with strict g++ flags and passed 95 checks. The GPU primitive test now exercises the actual fingerprint kernel against a CPU oracle and verifies that logical-residual tracing does not mutate its inputs. CUDA build/test and reproduction of the hardware failure are pending Codex's workstation round.
+- Handoff specifies uninstrumented 30-repeat tests, selective tracing and separate existing LL16/LL8/fenced and QSA host-transport experiments. The documented LL16 host-transfer assumption is a hypothesis, not a diagnosed fault. Keep production settings/defaults unchanged until the cause is demonstrated.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.

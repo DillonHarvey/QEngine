@@ -29,6 +29,9 @@
 #include "../kernels/head4r.cuh"
 #include "../safetensors.h"
 #include "graph_oom.h"
+#ifdef QE_Q35
+#include "q35_prefill_trace.h"
+#endif
 #include <sys/stat.h>
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
@@ -961,6 +964,21 @@ private:
     bf16* q35_df_tap_ = nullptr;
     int q35_df_rows_ = 0, q35_df_offset_ = 1;
     unsigned q35_df_seen_ = 0;
+    // Optional diagnostic of short, fresh plain prefills. The trace owns
+    // separate scratch and never flushes or modifies the target residual.
+    std::string q35_pftrace_prefix_, q35_pftrace_site_;
+    int q35_pftrace_layer_ = -1, q35_pftrace_rows_ = 0, q35_pftrace_count_ = 0;
+    unsigned long long q35_pftrace_seq_ = 0;
+    bool q35_pftrace_active_ = false;
+    q35_pftrace::Digest *q35_pftrace_d_ = nullptr, *q35_pftrace_h_ = nullptr;
+    std::array<q35_pftrace::Record, q35_pftrace::kMaxRecords> q35_pftrace_records_{};
+    void q35_pftrace_alloc();
+    void q35_pftrace_begin(int pos, int m, bool mtp_fill);
+    void q35_pftrace_record(int li, q35_pftrace::Site site, const void* data, size_t words,
+                            const float* pending_y = nullptr, const float* pending_inj = nullptr);
+    void q35_pftrace_residual(int li, q35_pftrace::Site site, int m);
+    void q35_pftrace_copy();
+    void q35_pftrace_finish(int pos, int m);
 public:
 #endif
     void selwin_report();  // FLASH_SELWIN: selected blocks vs recent-position windows / a recency cache (stderr)

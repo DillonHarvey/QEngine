@@ -6,6 +6,7 @@
 #include "flash.h"
 #ifdef QE_Q35
 #include "dflash_q35_kernels.cuh"
+#include "q35_prefill_trace.cuh"
 #endif
 #include "pp_plan.h"
 #include <cuda.h>
@@ -2762,6 +2763,9 @@ void Worker::alloc_state() {
     if (env_int("FLASH_DETERMINISTIC", 0)) {  // fixed-order / exact float sums
         detpart_ = (unsigned long long*)dalloc((size_t)pfbn_ * std::max(H, HC * HCD_ROWS + HC) * 8);  // MoE partial / HC down sums
     }
+#ifdef QE_Q35
+    q35_pftrace_alloc();
+#endif
     if (env_int("FLASH_DBGHASH", 0)) dbgh_ = (unsigned long long*)dalloc((size_t)(LAYERS + 1) * DBGK * 8);
     if (env_int("FLASH_DBG_XQCHK", 0)) {
         xqsnap_ = dalloc((size_t)pfbn_ * H * 2 + (size_t)pfbn_ * (TOPK + 1) * 8);
@@ -6499,6 +6503,108 @@ bool Worker::q35_df_tap_finish() {
 
 // trunk forward of m rows (tokens on the device, positions posd_[0].., commit posd_[1], n-gram rows in pler_):
 // argmax per row -> otok_, trunk residual rows -> Rsave_
+#ifdef QE_Q35
+void Worker::q35_pftrace_alloc() {
+    const char* prefix=env_str("FLASH_Q35_PFTRACE");
+    if (!prefix) return;
+    static_assert(LAYERS == q35_pftrace::kLayers && RW == HC*H);
+    CHECK(p_.first() && p_.last() && !p_.pp() && !cp_on() &&
+          env_int("FLASH_GRAPH",1)==0 && !env_str("FLASH_BDUMP") &&
+          !env_int("FLASH_DBGHASH",0) && !env_int("FLASH_NF_LAYERS",0),
+          "FLASH_Q35_PFTRACE requires plain TP, FLASH_GRAPH=0 and no BDUMP/DBGHASH/NF_LAYERS");
+    q35_pftrace_prefix_=prefix;
+    q35_pftrace_layer_=env_int("FLASH_Q35_PFTRACE_LAYER",-1);
+    q35_pftrace_rows_=env_int("FLASH_Q35_PFTRACE_ROWS",0);
+    CHECK(q35_pftrace::valid_layer(q35_pftrace_layer_) &&
+          q35_pftrace_rows_>=0 && q35_pftrace_rows_<=q35_pftrace::kMaxRows,
+          "Q35 prefill trace layer must be -1..39; rows must be 0..64");
+    if (const char* site=env_str("FLASH_Q35_PFTRACE_SITE")) {
+        q35_pftrace_site_=site;
+        bool known=false;
+        for (int i=0;i<int(q35_pftrace::Site::count);++i)
+            known |= q35_pftrace_site_==q35_pftrace::name(q35_pftrace::Site(i));
+        CHECK(known,"unknown FLASH_Q35_PFTRACE_SITE");
+    }
+    const size_t bytes=size_t(q35_pftrace::kMaxRecords)*q35_pftrace::kBlocks*sizeof(q35_pftrace::Digest);
+    q35_pftrace_d_=static_cast<q35_pftrace::Digest*>(dalloc(bytes));
+    // Pinned host storage is allocated at boot, never in a traced forward.
+    // Same process lifetime as the worker's other prefill host buffers.
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&q35_pftrace_h_),bytes,cudaHostAllocDefault));
+    fprintf(stderr,"[q35-pftrace] rank %d prefix=%s rows=%d layer=%d site=%s scratch=%zu bytes/device\n",
+            p_.rank,prefix,q35_pftrace_rows_,q35_pftrace_layer_,
+            q35_pftrace_site_.empty()?"all":q35_pftrace_site_.c_str(),bytes);
+}
+
+void Worker::q35_pftrace_begin(int pos,int m,bool mtp_fill) {
+    q35_pftrace_active_=false;
+    q35_pftrace_count_=0;
+    if (!q35_pftrace_d_ || !q35_pftrace::matches(pos,m,q35_pftrace_rows_)) return;
+    // The head-pair snapshots below are meaningful for the greedy target
+    // only; do not change behavior or impose tracing on other requests.
+    if (mtp_fill || sampling_ || con_ || ban_any_ || steer_w_ || dump_ || cap_ || in_batch_ || nfl_d_) {
+        fprintf(stderr,"[q35-pftrace] rank %d skipped incompatible prefill pos=%d rows=%d\n",p_.rank,pos,m);
+        return;
+    }
+    q35_pftrace_active_=true;
+}
+
+void Worker::q35_pftrace_record(int li,q35_pftrace::Site site,const void* data,size_t words,
+                                const float* pending_y,const float* pending_inj) {
+    if (!q35_pftrace_active_ || !data || !words) return;
+    if (li>=0 && q35_pftrace_layer_>=0 && li!=q35_pftrace_layer_) return;
+    if (!q35_pftrace_site_.empty() && q35_pftrace_site_!=q35_pftrace::name(site)) return;
+    CHECK(q35_pftrace_count_<q35_pftrace::kMaxRecords,"Q35 prefill trace overflow");
+    const int r=q35_pftrace_count_++;
+    q35_pftrace_records_[r]={li,site,words};
+    q35_pftrace::hash_words<H,HC><<<q35_pftrace::kBlocks,q35_pftrace::kThreads,0,st_>>>(
+        static_cast<const unsigned*>(data),words,pending_y,pending_inj,
+        q35_pftrace_d_+size_t(r)*q35_pftrace::kBlocks);
+    KCHK("q35 prefill fingerprint");
+}
+
+void Worker::q35_pftrace_residual(int li,q35_pftrace::Site site,int m) {
+    if (!q35_pftrace_active_) return;
+    CHECK(!fz_pend_ && steer_pend_<0,"Q35 trace: unavailable deferred residual");
+    q35_pftrace_record(li,site,R_,size_t(m)*RW,ypend_?y_:nullptr,ypend_?inj_:nullptr);
+}
+
+void Worker::q35_pftrace_copy() {
+    if (!q35_pftrace_active_ || q35_pftrace_count_==0) return;
+    // The only D2H copy: enqueue immediately before the existing prefill
+    // stream synchronization, after the target head and output copy.
+    CUDA_CHECK(cudaMemcpyAsync(q35_pftrace_h_,q35_pftrace_d_,
+        size_t(q35_pftrace_count_)*q35_pftrace::kBlocks*sizeof(q35_pftrace::Digest),
+        cudaMemcpyDeviceToHost,st_));
+}
+
+void Worker::q35_pftrace_finish(int pos,int m) {
+    if (!q35_pftrace_active_) return;
+    q35_pftrace_active_=false;
+    // Called only after the original prefill stream synchronization.
+    // Separate rank files avoid interleaving while the other rank finishes.
+    const auto seq=q35_pftrace_seq_++;
+    const std::string path=q35_pftrace_prefix_+".r"+std::to_string(p_.rank)+".s"+std::to_string(seq)+".tsv";
+    FILE* f=fopen(path.c_str(),"w");
+    if (!f) {
+        fprintf(stderr,"[q35-pftrace] cannot write %s: %s\n",path.c_str(),strerror(errno));
+        return;
+    }
+    fprintf(f,"# q35-pftrace-v1 rank=%d device=%d sample=%llu pos=%d rows=%d next=%d prev_commit=%d detail=%d\n",
+            p_.rank,dev_,seq,pos,m,pfh_out_[0],pfh_pos_[1],q35_pftrace_layer_);
+    fprintf(f,"index\tlayer\tsite\twords\tsum\txor\n");
+    for (int i=0;i<q35_pftrace_count_;++i) {
+        q35_pftrace::Digest d{};
+        for (int b=0;b<q35_pftrace::kBlocks;++b)
+            d=q35_pftrace::combine(d,q35_pftrace_h_[size_t(i)*q35_pftrace::kBlocks+b]);
+        const auto& r=q35_pftrace_records_[i];
+        fprintf(f,"%d\t%d\t%s\t%zu\t%016llx\t%016llx\n",i,r.layer,q35_pftrace::name(r.site),r.words,d.sum,d.xors);
+    }
+    if (fclose(f)!=0) fprintf(stderr,"[q35-pftrace] write failed: %s\n",path.c_str());
+    else fprintf(stderr,"[q35-pftrace] rank=%d sample=%llu rows=%d next=%d records=%d file=%s\n",
+                 p_.rank,seq,m,pfh_out_[0],q35_pftrace_count_,path.c_str());
+}
+#endif
+
 void Worker::trunk(int m, const int* toks) {
     ll_idx_ = 0;
     curpos_ = posd_;
@@ -6511,12 +6617,35 @@ void Worker::trunk(int m, const int* toks) {
         k_embed<<<m, 256, 0, st_>>>(embed_, toks, R_);
         KCHK("k_embed");
     }
+#ifdef QE_Q35
+    using TraceSite=q35_pftrace::Site;
+    q35_pftrace_record(-1,TraceSite::embedding,R_,size_t(m)*RW);
+#endif
     for (int li = p_.l0; li < p_.l1; li++) {
         Layer& L = L_[li];
-        if (li == PLE_LAYER) ple(L, 0, m, nullptr);
+#ifdef QE_Q35
+        const bool detail=q35_pftrace_active_ && q35_pftrace_layer_==li;
+        if (detail) {
+            const int vl=p_.v1-p_.v0, kl=p_.k1-p_.k0, ch=2*kl*DK+vl*DV;
+            q35_pftrace_record(li,TraceSite::recurrent_state,L.S,size_t(vl)*DK*DV);
+            q35_pftrace_record(li,TraceSite::conv_history,L.conv_hist,size_t(3)*ch);
+            q35_pftrace_record(li,TraceSite::ple_history,L.ple_hist,size_t(9)*RW);
+            q35_pftrace_record(li,TraceSite::index_tail,L.ik_tail,size_t(IDX_TAIL)*IDX_HD);
+        }
+#endif
+        if (li == PLE_LAYER) {
+            ple(L, 0, m, nullptr);
+#ifdef QE_Q35
+            q35_pftrace_residual(li,TraceSite::ple_output,m);
+#endif
+        }
         tail_pf(L.full ? L.qkv : L.dn_in8, m);  // [qfn-tailpf] the mixer's first dense weights, from k_hcu's tail
         hc_read(L.hca, m, true);
 #ifdef QE_Q35
+        if (detail) {
+            q35_pftrace_record(li,TraceSite::attention_input,x_,size_t(m)*H/2);
+            q35_pftrace_record(li,TraceSite::attention_injection,inj_,size_t(m)*HC);
+        }
         // x_ is the H-wide BF16 hyper-connection mixed attention input.
         // Never capture the raw four-stream R_, nor the post-MoE residual.
         // The copy is on the target stream before the consumer reuses x_.
@@ -6534,18 +6663,43 @@ void Worker::trunk(int m, const int* toks) {
         fz_mod_ = true;  // [q35-fzar] next read: L.hcm (a trunk read)
         if (L.full) qsa(L, li, 0, m);
         else gdn(L, li, 0, m);
+#ifdef QE_Q35
+        if (detail) q35_pftrace_record(li,TraceSite::attention_local,part_,size_t(m)*H);
+#endif
         next_hc_ = &L.hcm;
         hc_write(m);
+#ifdef QE_Q35
+        if (detail) q35_pftrace_record(li,TraceSite::attention_reduced,y_,size_t(m)*H);
+        q35_pftrace_residual(li,TraceSite::attention_residual,m);
+#endif
         bdump(li, 0, m, m);  // debug FLASH_BDUMP (as trunk_b: [qfn-boot-det] single vs batched check)
         tail_pf(L.router8, m);  // the router's weights
         hc_read(L.hcm, m, true);
+#ifdef QE_Q35
+        if (detail) {
+            q35_pftrace_record(li,TraceSite::moe_input,x_,size_t(m)*H/2);
+            q35_pftrace_record(li,TraceSite::moe_injection,inj_,size_t(m)*HC);
+        }
+#endif
         tpf_p_ = nullptr; tpf_b_ = 0;
         // [q35-fzar] next read: the next layer's hca (not before the PLE layer, whose ple() flushes y first, nor after the last)
         fz_mod_ = li + 1 < p_.l1 && li + 1 != PLE_LAYER;
         moe(L, m);
+#ifdef QE_Q35
+        if (detail) {
+            q35_pftrace_record(li,TraceSite::route_ids,gsel_,size_t(m)*TOPK);
+            q35_pftrace_record(li,TraceSite::route_weights,gw_,size_t(m)*TOPK);
+            q35_pftrace_record(li,TraceSite::shared_route_weight,gsh_,size_t(m));
+            q35_pftrace_record(li,TraceSite::moe_local,part_,size_t(m)*H);
+        }
+#endif
         next_hc_ = li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
         steer_mark(li, nullptr);  // the layer output: steered by the next HC read (fused) or flush_y
+#ifdef QE_Q35
+        if (detail) q35_pftrace_record(li,TraceSite::moe_reduced,y_,size_t(m)*H);
+        q35_pftrace_residual(li,TraceSite::moe_residual,m);
+#endif
         if (nfl_d_) { flush_y(m); nf_layer(li, m); }
         bdump(li, 1, m, m);
         if (cap_) {  // activation capture (eager): the layer output with its steering applied
@@ -6560,6 +6714,9 @@ void Worker::trunk(int m, const int* toks) {
         }
     }
     flush_y(m);
+#ifdef QE_Q35
+    q35_pftrace_record(-1,TraceSite::final_residual,R_,size_t(m)*RW);
+#endif
     if (!p_.last()) {  // pipeline stage before the last: the rows go to the next stage (prefill: from the batch R)
         if (!pf_) CUDA_CHECK(cudaMemcpyAsync(pp_dout_, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));
         return;
@@ -6572,6 +6729,14 @@ void Worker::trunk(int m, const int* toks) {
         R_ = Rt;
         if (sampling_) head_sample(1, otok_);
         else head(1, otok_);
+#ifdef QE_Q35
+        // The target head is finished before these fingerprints are enqueued;
+        // in particular, no extra kernel separates its argmax and gather.
+        q35_pftrace_record(-1,TraceSite::head_input,x_,H/2);
+        q35_pftrace_record(-1,TraceSite::local_head_pair,pairs_,2);
+        if (p_.ngpu>1) q35_pftrace_record(-1,TraceSite::gathered_head_pairs,pairs_all_,2*p_.ngpu);
+        q35_pftrace_record(-1,TraceSite::output_token,otok_,1);
+#endif
         return;
     }
     hc_read(mixer_, m, false);
@@ -7064,6 +7229,12 @@ void Worker::prefill_body(int m, bool mtp_fill, int) {
     CUDA_CHECK(cudaMemcpyAsync(toks_, pfh_tok_, (size_t)m * 4, cudaMemcpyHostToDevice, st_));
     if (layer_here(PLE_LAYER)) CUDA_CHECK(cudaMemcpyAsync(pler_, pfh_ple_, (size_t)m * H * 2, cudaMemcpyHostToDevice, st_));
     if (mtp_fill) CUDA_CHECK(cudaMemcpyAsync(mtok_, pfh_mt_, (size_t)m * 4, cudaMemcpyHostToDevice, st_));
+#ifdef QE_Q35
+    q35_pftrace_record(-1,q35_pftrace::Site::positions,posd_,2);
+    q35_pftrace_record(-1,q35_pftrace::Site::tokens,toks_,m);
+    if (layer_here(PLE_LAYER)) q35_pftrace_record(-1,q35_pftrace::Site::ple_rows,pler_,size_t(m)*H/2);
+    q35_pftrace_record(-1,q35_pftrace::Site::step_counter,stepc_,1);
+#endif
     comm_begin_unit(ctr_, st_);
     trunk(m, toks_);
     if (mtp_fill) {
@@ -7214,6 +7385,7 @@ void Worker::prefill(const int* tokens, int pos, int m, const bf16* ple_rows, in
                           ((long long)con_ << 50);
     pp_in_rows(pfb_.R, m);  // pipeline stage: the previous stage's rows straight into the chunk's R (no embedding)
 #ifdef QE_Q35
+    q35_pftrace_begin(pos,m,mf);
     if (q35_df_tap_) {
         CHECK(!mf, "Q35 DFlash2 capture requires plain target prefill");
         prefill_body(m, false, 0);
@@ -7226,8 +7398,14 @@ void Worker::prefill(const int* tokens, int pos, int m, const bf16* ple_rows, in
     pp_hout_ = nullptr;
     pp_nxo_ = 0;
     pp_skip_out_ = false;
+#ifdef QE_Q35
+    q35_pftrace_copy();
+#endif
     CUDA_CHECK(cudaStreamSynchronize(st_));
     CUDA_CHECK(cudaGetLastError());
+#ifdef QE_Q35
+    q35_pftrace_finish(pos,m);
+#endif
     if (selst_) {  // per batch (reset after printing): union of R consecutive rows' selected blocks, R = 2..32
         unsigned long long h[15];
         CUDA_CHECK(cudaMemcpy(h, selst_, sizeof(h), cudaMemcpyDeviceToHost));
