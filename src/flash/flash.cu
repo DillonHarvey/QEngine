@@ -6667,6 +6667,34 @@ void Worker::h4_cand(int m, const int* banrows) {
     KCHK("head4r sample");
 }
 
+#ifdef QE_Q35
+void Worker::q35_df_head_candidates(const bf16* host_hidden, int m, float* host_pairs) {
+    CHECK(host_hidden && host_pairs && m >= 1 && m <= q35_dflash::kDflDrafts &&
+          !q35_df_tap_ && !pf_ && !in_batch_ && !con_ && !ban_any_ && !sampling_ &&
+          p_.first() && p_.last() && lmap_ && vslice() >= kTopK,
+          "Q35 draft head requires an idle plain-TP greedy worker");
+    static_assert(kTopK == 64);
+    CUDA_CHECK(cudaSetDevice(dev_));
+    // The completed eager trunk has already written its recurrent state
+    // and residual. x_, logits_, cand_ are scratch, not committed KV.
+    CUDA_CHECK(cudaMemcpyAsync(x_, host_hidden, size_t(m)*H*sizeof(bf16),
+                               cudaMemcpyHostToDevice, st_));
+    if (h4r_ > 0 && h4host_ && lm4_.q) {
+        h4_cand(m, nullptr); // INT4 screen; rescore 64 candidates in BF16
+    } else {
+        CHECK(lm_.q && lm_.n == vslice(), "Q35 draft head unavailable");
+        gemv_w8(lm_, x_, H, logits_, vslice(), m, st_);
+        topk_local(logits_, vslice(), m, 0, cand_, st_);
+    }
+    // Do not call k_remap_cand: invalid/sentinel local rows are checked
+    // by the host merger before reading the vocabulary map.
+    CUDA_CHECK(cudaMemcpyAsync(host_pairs,cand_,size_t(m)*kTopK*2*sizeof(float),
+                               cudaMemcpyDeviceToHost,st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 void Worker::head_sample(int m, int* dst) {  // full lm_head, local top-64 -> gathered -> same sample on every card
     const int nv = p_.voc1 - p_.voc0;
     if (nf_d_) k_nonfinite<<<8, 256, 0, st_>>>(x_, m, H, nf_d_, nfr_d_, MAXM);  // guard, as in head()

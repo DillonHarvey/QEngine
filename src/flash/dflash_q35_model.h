@@ -38,10 +38,15 @@ public:
     // Greedy selector only, initially. logits are full-vocabulary target-head
     // logits of the seven draft features [7][248320], not verifier logits.
     // out_tokens[0..7] receives anchor plus the seven proposed token IDs.
-    // A future TP adapter will use the same top-k/selector primitives but
-    // gather the ranks' candidate lists, not the entire vocabulary.
     void select_from_logits(const bf16* hidden, const float* logits,
                             const int* anchor, int* out_tokens);
+
+    // Same greedy selector, but consume the already merged top-16 pairs
+    // [7][16][2] (score, global token ID encoded as int32 bits in a float).
+    // Caller validates IDs, distinctness, finite scores and buffer size.
+    // These are device pointers on the drafter's stream.
+    void select_from_candidates(const bf16* hidden, const float* pairs,
+                                const int* anchor, int* out_tokens);
 
 private:
     struct Impl;

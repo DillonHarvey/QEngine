@@ -313,9 +313,17 @@ void Drafter::select_from_logits(const bf16* hidden,const float* logits,
     if (!hidden || !logits || !anchor || !out_tokens)
         throw std::invalid_argument("Q35 DFlash2 null selector argument");
     auto& d=*impl_;
-    dfl_set_block_tokens(out_tokens,anchor,d.stream);
     dfl_topk_local(logits,kDflVocab,M,nullptr,0,d.chunk,d.pairs,d.stream);
-    dfl_topk_merge(d.pairs,1,M,d.unary,d.cand,d.stream);
+    select_from_candidates(hidden,d.pairs,anchor,out_tokens);
+}
+void Drafter::select_from_candidates(const bf16* hidden,const float* pairs,
+                                     const int* anchor,int* out_tokens) {
+    impl_->check_device();
+    if (!hidden || !pairs || !anchor || !out_tokens)
+        throw std::invalid_argument("Q35 DFlash2 null candidate argument");
+    auto& d=*impl_;
+    dfl_set_block_tokens(out_tokens,anchor,d.stream);
+    dfl_topk_merge(pairs,1,M,d.unary,d.cand,d.stream);
     gemv_w16(d.selector,hidden,H,d.hp,kDflRank,M,d.stream);
     dfl_cb_fetch(d.pred_cb,d.succ_cb,out_tokens,d.cand,M,d.pc,d.sc,kDflVocab,d.stream);
     dfl_select(d.unary,d.cand,d.hp,d.pc,d.sc,M,out_tokens,kDflVocab,d.stream);

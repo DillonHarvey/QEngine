@@ -28,6 +28,7 @@
 #ifdef QE_Q35
 #include "dflash_q35_probe.h"
 #include "dflash_q35_verify.h"
+#include "dflash_q35_candidates.h"
 #include <fstream>
 #endif
 #include "flash_pp.h"
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
     std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
 #ifdef QE_Q35
-    std::string df_probe_path, df_taps_path;
+    std::string df_probe_path, df_taps_path, df_head_mode;
     int df_tap_offset = 1;
 #endif
     for (int i = 1; i < argc; i++) {
@@ -125,11 +126,12 @@ int main(int argc, char** argv) {
         else if (a == "--k") kdraft = std::stoi(nxt());
         else if (a == "--ids-file") ids_file = nxt();
         else if (a == "--cold") cold_file = nxt();
-        else if (a == "--dflash2-probe" || a == "--dflash2-taps" || a == "--dflash2-tap-offset") {
+        else if (a == "--dflash2-probe" || a == "--dflash2-taps" || a == "--dflash2-tap-offset" || a == "--dflash2-head") {
 #ifdef QE_Q35
             if (i + 1 >= argc) { fprintf(stderr, "%s requires a value\n", a.c_str()); return 2; }
             if (a == "--dflash2-probe") df_probe_path = nxt();
             else if (a == "--dflash2-taps") df_taps_path = nxt();
+            else if (a == "--dflash2-head") df_head_mode = nxt();
             else df_tap_offset = std::stoi(nxt());
 #else
             fprintf(stderr, "%s requires flash_run_q35\n", a.c_str()); return 2;
@@ -201,8 +203,12 @@ int main(int argc, char** argv) {
     // half (the peer half staged per batch from the peer rank's VRAM); FLASH_CP_HOLD_GB kept free for it during the TP load
     const int cpmode = ncards == 2 && pps.par == flash_pp::Par::TP ? env_int("FLASH_CP", 0) : 0;
 #ifdef QE_Q35
-    if (!df_taps_path.empty() && df_probe_path.empty()) {
-        fprintf(stderr, "--dflash2-taps requires --dflash2-probe\n"); return 2;
+    if ((!df_taps_path.empty() || !df_head_mode.empty()) && df_probe_path.empty()) {
+        fprintf(stderr, "--dflash2-taps / --dflash2-head require --dflash2-probe\n"); return 2;
+    }
+    if (df_head_mode.empty()) df_head_mode = "bf16";
+    if (df_head_mode != "bf16" && df_head_mode != "reuse") {
+        fprintf(stderr, "--dflash2-head must be bf16 or reuse\n"); return 2;
     }
     if (!df_probe_path.empty()) {
         // Deliberately bounded diagnostic: eager text-only TP1/TP2, no MTP,
@@ -284,9 +290,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<q35_dflash::TargetProbe> df_probe;
     if (!df_probe_path.empty()) {
         try {
-            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP);
-            printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + BF16 target head + scratch), tap offset %d\n",
-                   devs[0], df_probe->allocated_bytes()/1e9, df_tap_offset);
+            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP, df_head_mode=="reuse");
+            printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + scratch%s), head=%s, tap offset %d\n",
+                   devs[0], df_probe->allocated_bytes()/1e9, df_head_mode=="bf16"?" + BF16 head":"", df_head_mode.c_str(), df_tap_offset);
         } catch (const std::exception& e) {
             fprintf(stderr, "DFlash2 probe load failed: %s\n", e.what()); return 1;
         }
@@ -981,6 +987,26 @@ int main(int argc, char** argv) {
         int rc = 1;
         try {
             const int np = int(prompt.size());
+            q35_dflash::TargetProbe::CandidateHead candidate_head;
+            std::vector<std::vector<int>> rank_maps;
+            if (df_head_mode=="reuse") {
+                rank_maps.resize(ng);
+                for (int r=0;r<ng;++r) {
+                    rank_maps[r].resize(W[r]->vslice());
+                    W[r]->copy_lmap(rank_maps[r].data());
+                }
+                q35_dflash::validate_candidate_partition(rank_maps,VOCAB);
+                candidate_head = [&](const bf16* features,int rows) {
+                    std::vector<std::vector<float>> rank_pairs(ng,
+                        std::vector<float>(size_t(rows)*kTopK*2));
+                    job = [&](int r) {
+                        W[r]->q35_df_head_candidates(features,rows,rank_pairs[r].data());
+                    };
+                    pool_run();
+                    return q35_dflash::merge_rank_candidates(rank_pairs,rank_maps,rows,kTopK,
+                                                            q35_dflash::kDflTopK,VOCAB);
+                };
+            }
             auto stop = [](int token) { return token == EOS || token == EOS+2; };
             auto valid = [](int token) {
                 if (token < 0 || token >= VOCAB) throw std::runtime_error("target returned an invalid token ID");
@@ -1065,7 +1091,7 @@ int main(int argc, char** argv) {
                 const int remain=gen-int(generated.size());
                 const int k=std::min(q35_dflash::kDflDrafts,remain-1);
                 const double a=secs();
-                auto candidates=df_probe->propose(next,pos,k);
+                auto candidates=df_probe->propose(next,pos,k,candidate_head);
                 draft_s+=secs()-a;
                 std::vector<int> inputs{next};
                 inputs.insert(inputs.end(),candidates.begin(),candidates.end());

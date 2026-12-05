@@ -952,6 +952,11 @@ public:
     // offset=0 is an explicit comparison mode, not an assertion of parity.
     void q35_df_tap_arm(bf16* dst, int rows, int offset);
     bool q35_df_tap_finish();
+    // Eager diagnostic only: use this worker's loaded output-head slice
+    // to score independent draft features. Input [rows][H], output
+    // [rows][64][2] are HOST buffers. IDs are LOCAL permuted rows; caller
+    // must validate/map through copy_lmap before merging across ranks.
+    void q35_df_head_candidates(const bf16* host_hidden, int rows, float* host_pairs);
 private:
     bf16* q35_df_tap_ = nullptr;
     int q35_df_rows_ = 0, q35_df_offset_ = 1;

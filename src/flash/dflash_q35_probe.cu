@@ -2,6 +2,9 @@
 #include "dflash_q35_probe.h"
 #include "../kernels/gemv.cuh"
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,6 +36,7 @@ __global__ void round_logits(float* logits, size_t n) {
 
 struct TargetProbe::Impl {
     int device, max_rows, next_pos = 0;
+    bool reuse_head;
     cudaStream_t stream = nullptr;
     std::vector<void*> allocations;
     size_t bytes = 0;
@@ -41,9 +45,10 @@ struct TargetProbe::Impl {
     const bf16* embedding = nullptr;
     bf16 *tap = nullptr, *block = nullptr, *hidden = nullptr;
     float* logits = nullptr;
+    float* merged = nullptr;
     int *position = nullptr, *seed = nullptr, *tokens = nullptr;
 
-    Impl(int dev, int rows) : device(dev), max_rows(rows) {}
+    Impl(int dev, int rows, bool reuse) : device(dev), max_rows(rows), reuse_head(reuse) {}
     ~Impl() {
         int old = -1;
         (void)cudaGetDevice(&old);
@@ -73,7 +78,7 @@ struct TargetProbe::Impl {
         if (max_rows < B || max_rows > 64)
             throw std::invalid_argument("Q35 target probe invalid tap capacity");
         embedding = bf16_matrix(target, "model.language_model.embed_tokens.weight", V,H);
-        const bf16* lm = bf16_matrix(target, "lm_head.weight", V,H);
+        const bf16* lm = reuse_head ? nullptr : bf16_matrix(target, "lm_head.weight", V,H);
         select_device();
         check_cuda(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking), "create stream");
         {
@@ -85,6 +90,7 @@ struct TargetProbe::Impl {
         // Stage at most 16 MiB of raw BF16 at a time rather than a second
         // full 1 GB head. This is an exact BF16 diagnostic head, not QEngine's
         // usual quantized verifier head.
+        if (!reuse_head) {
         auto* packed = alloc<uint4>(w16_bytes(V,H)/sizeof(uint4));
         bf16* tmp = nullptr;
         check_cuda(cudaMalloc(reinterpret_cast<void**>(&tmp), size_t(HEAD_TILE_ROWS)*H*sizeof(bf16)), "head scratch");
@@ -100,10 +106,12 @@ struct TargetProbe::Impl {
         } catch (...) { (void)cudaFree(tmp); throw; }
         check_cuda(cudaFree(tmp),"free head scratch");
         head = W16{packed,V,H};
+        }
         tap = alloc<bf16>(size_t(max_rows)*F);
         block = alloc<bf16>(B*H);
         hidden = alloc<bf16>(M*H);
-        logits = alloc<float>(size_t(M)*V);
+        if (reuse_head) merged = alloc<float>(M*kDflTopK*2);
+        else logits = alloc<float>(size_t(M)*V);
         position = alloc<int>(1);
         seed = alloc<int>(1);
         tokens = alloc<int>(B);
@@ -114,8 +122,9 @@ struct TargetProbe::Impl {
     }
 };
 
-TargetProbe::TargetProbe(int device,const SafeTensors& target,const std::string& draft_file,int max_rows)
-    : impl_(std::make_unique<Impl>(device,max_rows)) {
+TargetProbe::TargetProbe(int device,const SafeTensors& target,const std::string& draft_file,int max_rows,
+                         bool reuse_target_head)
+    : impl_(std::make_unique<Impl>(device,max_rows,reuse_target_head)) {
     impl_->initialize(target,draft_file);
 }
 TargetProbe::~TargetProbe() = default;
@@ -149,13 +158,15 @@ std::vector<bf16> TargetProbe::read_taps(int rows) const {
     check_cuda(cudaMemcpy(result.data(),d.tap,result.size()*sizeof(bf16),cudaMemcpyDeviceToHost),"read capture");
     return result;
 }
-std::vector<int> TargetProbe::propose(int anchor,int pos,int count) {
+std::vector<int> TargetProbe::propose(int anchor,int pos,int count,const CandidateHead& candidate_head) {
     auto& d=*impl_;
     d.select_device();
     d.require_pos(pos);
     if (anchor<0 || anchor>=V || count<0 || count>M || pos+count+1>1048576)
         throw std::invalid_argument("Q35 target probe invalid draft request");
     if (!count) return {};
+    if (d.reuse_head != bool(candidate_head))
+        throw std::invalid_argument("Q35 target probe head mode/callback mismatch");
     // Reference embeddings: actual target's anchor and mask rows, no PLE
     // or hyper-connection expansion in the drafter itself.
     std::vector<bf16> host(B*H);
@@ -167,10 +178,38 @@ std::vector<int> TargetProbe::propose(int anchor,int pos,int count) {
     check_cuda(cudaMemcpyAsync(d.position,&pos,sizeof(int),cudaMemcpyHostToDevice,d.stream),"upload block position");
     check_cuda(cudaMemcpyAsync(d.seed,&anchor,sizeof(int),cudaMemcpyHostToDevice,d.stream),"upload anchor");
     d.drafter->forward_block(d.block,d.position,d.hidden);
-    gemv_w16(d.head,d.hidden,H,d.logits,V,M,d.stream);
-    constexpr size_t total=size_t(M)*V;
-    round_logits<<<(total+255)/256,256,0,d.stream>>>(d.logits,total);
-    d.drafter->select_from_logits(d.hidden,d.logits,d.seed,d.tokens);
+    // Keep the host pair buffer alive until the asynchronous H2D copy
+    // and selector have completed.
+    std::vector<float> candidates;
+    if (d.reuse_head) {
+        std::vector<bf16> host_hidden(M*H);
+        check_cuda(cudaMemcpyAsync(host_hidden.data(),d.hidden,host_hidden.size()*sizeof(bf16),
+                                  cudaMemcpyDeviceToHost,d.stream),"read draft hidden");
+        d.sync();
+        candidates = candidate_head(host_hidden.data(),M);
+        if (candidates.size()!=size_t(M)*kDflTopK*2)
+            throw std::runtime_error("Q35 target probe invalid merged candidate count");
+        for (int row=0; row<M; ++row) {
+            for (int j=0;j<kDflTopK;++j) {
+                const size_t i=(size_t(row)*kDflTopK+j)*2;
+                const int id=std::bit_cast<std::int32_t>(candidates[i+1]);
+                if (!std::isfinite(candidates[i]) || id<0 || id>=V)
+                    throw std::runtime_error("Q35 target probe invalid merged candidate");
+                for (int k=0;k<j;++k)
+                    if (std::bit_cast<std::int32_t>(candidates[(size_t(row)*kDflTopK+k)*2+1])==id)
+                        throw std::runtime_error("Q35 target probe duplicate merged candidate");
+            }
+        }
+        d.select_device();
+        check_cuda(cudaMemcpyAsync(d.merged,candidates.data(),candidates.size()*sizeof(float),
+                                  cudaMemcpyHostToDevice,d.stream),"upload merged candidates");
+        d.drafter->select_from_candidates(d.hidden,d.merged,d.seed,d.tokens);
+    } else {
+        gemv_w16(d.head,d.hidden,H,d.logits,V,M,d.stream);
+        constexpr size_t total=size_t(M)*V;
+        round_logits<<<(total+255)/256,256,0,d.stream>>>(d.logits,total);
+        d.drafter->select_from_logits(d.hidden,d.logits,d.seed,d.tokens);
+    }
     int out[B]{};
     check_cuda(cudaMemcpyAsync(out,d.tokens,sizeof(out),cudaMemcpyDeviceToHost,d.stream),"read draft tokens");
     d.sync();
