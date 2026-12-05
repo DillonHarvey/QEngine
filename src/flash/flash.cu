@@ -6474,7 +6474,7 @@ void Worker::body(int m) {
 
 #ifdef QE_Q35
 void Worker::q35_df_tap_arm(bf16* dst, int rows, int offset) {
-    CHECK(!q35_df_tap_ && dst && rows >= 1 && rows <= MAXP &&
+    CHECK(!q35_df_tap_ && dst && rows >= 1 && rows <= std::max(MAXP, PFM) &&
           (offset == 0 || offset == 1) && p_.l0 == 0 && p_.l1 == LAYERS &&
           !cp_on(), "invalid Q35 DFlash2 diagnostic capture");
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -6521,7 +6521,7 @@ void Worker::trunk(int m, const int* toks) {
         // Never capture the raw four-stream R_, nor the post-MoE residual.
         // The copy is on the target stream before the consumer reuses x_.
         if (q35_df_tap_) {
-            CHECK(!pf_ && m == q35_df_rows_, "Q35 DFlash2 unexpected capture shape");
+            CHECK(m == q35_df_rows_, "Q35 DFlash2 unexpected capture shape");
             for (int j = 0; j < q35_dflash::kDflTaps; ++j) {
                 if (li != q35_dflash::kDflTapLayers[j] + q35_df_offset_) continue;
                 CHECK(!(q35_df_seen_ & (1u << j)), "Q35 DFlash2 duplicate capture");
@@ -6670,7 +6670,7 @@ void Worker::h4_cand(int m, const int* banrows) {
 #ifdef QE_Q35
 void Worker::q35_df_head_candidates(const bf16* host_hidden, int m, float* host_pairs) {
     CHECK(host_hidden && host_pairs && m >= 1 && m <= q35_dflash::kDflDrafts &&
-          !q35_df_tap_ && !pf_ && !in_batch_ && !con_ && !ban_any_ && !sampling_ &&
+          !q35_df_tap_ && !pf_ && !in_batch_ && !con_ && !sampling_ &&
           p_.first() && p_.last() && lmap_ && vslice() >= kTopK,
           "Q35 draft head requires an idle plain-TP greedy worker");
     static_assert(kTopK == 64);
@@ -6680,7 +6680,10 @@ void Worker::q35_df_head_candidates(const bf16* host_hidden, int m, float* host_
     CUDA_CHECK(cudaMemcpyAsync(x_, host_hidden, size_t(m)*H*sizeof(bf16),
                                cudaMemcpyHostToDevice, st_));
     if (h4r_ > 0 && h4host_ && lm4_.q) {
-        h4_cand(m, nullptr); // INT4 screen; rescore 64 candidates in BF16
+        gemv_w4(lm4_, x_, H, logits_, vslice(), m, st_);
+        h4_select(logits_, vslice(), m, kH4MaxR, h4ws_, st_);
+        h4_rescore_bf16(h4host_, x_, H, m, kH4MaxR, h4ws_, st_);
+        h4_topk(h4ws_, m, kH4MaxR, ~0ull, kH4MaxR, 0, cand_, st_);
     } else {
         CHECK(lm_.q && lm_.n == vslice(), "Q35 draft head unavailable");
         gemv_w8(lm_, x_, H, logits_, vslice(), m, st_);
@@ -7210,6 +7213,12 @@ void Worker::prefill(const int* tokens, int pos, int m, const bf16* ple_rows, in
     const long long key = ((long long)m << 4) | (mf << 2) | (sel_on_ << 1) | (prev_m_ > 0 ? 1 : 0) | ((long long)sampling_ << 3) |
                           ((long long)con_ << 50);
     pp_in_rows(pfb_.R, m);  // pipeline stage: the previous stage's rows straight into the chunk's R (no embedding)
+#ifdef QE_Q35
+    if (q35_df_tap_) {
+        CHECK(!mf, "Q35 DFlash2 capture requires plain target prefill");
+        prefill_body(m, false, 0);
+    } else
+#endif
     run_cached(pgraphs_, key, [&] { prefill_body(m, mf, 0); });
     CHECK(!p_.pp() || R_ == pfb_.R, "flash: pipeline stage %d: the prefill rows did not end in the batch R (FLASH_HCW?)", p_.stage);
     pp_out_rows(pfb_.R, m);

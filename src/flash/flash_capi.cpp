@@ -47,6 +47,12 @@
 
 #include "../json.h"
 #include "flash.h"
+#ifdef QE_Q35
+#include "dflash_q35_probe.h"
+#include "dflash_q35_verify.h"
+#include "dflash_q35_candidates.h"
+#include "dflash_q35_window.h"
+#endif
 #include "pp_plan.h"
 #include "flash_pp.h"
 #include "../kernels/comm_cache.h"
@@ -403,6 +409,10 @@ struct Slot {
     int blk_last = 0;         // drafts of its last batched step when that step verified long lookup drafts (else 0)
     bool blk_full = false;    // ... and all of them were accepted
     bool fault = false;       // the NaN guard failed this reply (FE::fault): its conversation is dropped, qe_release frees it
+#ifdef QE_Q35
+    bool df_allowed = false;   // sticky per reply: unsupported sampling/constraints/trim disable speculation until next start
+    long long df_ds[2] = {0, 0}; // DFlash2 proposed and accepted, separate from legacy MTP counters
+#endif
     unsigned long long used = 0;
     double idle_ms = 0;       // when its last reply ended (qe_release; 0: never released)
     // draft statistics since the slot was created (qe_draft_stats): steps, MTP drafted / accepted, lookup drafted / accepted
@@ -450,6 +460,29 @@ struct FE {
     std::vector<int> devs;
     int ng = 3, ctx = 0, kmax = 3;
     SafeTensors st, mst;
+#ifdef QE_Q35
+    // Initial serving implementation: one active text sequence, plain TP,
+    // no live-prefix/archived draft state and no graph capture of tap buffers.
+    std::unique_ptr<q35_dflash::TargetProbe> df;
+    int df_k = 0;
+    bool df_reuse_head = false;
+    std::vector<std::vector<int>> df_maps;
+    void df_disable(Slot& q, const char* why) {
+        if (!df || !q.df_allowed) return;
+        q.df_allowed = false;
+        fprintf(stderr, "[qflash] DFlash2: target-only for this reply (%s)\n", why);
+    }
+    void df_fault(Slot& q, const char* why) {
+        q.df_allowed = false;
+        q.pending = -1;
+        q.fault = true;
+        q.synced = true;
+        ++n_fault;
+        if (fault_msg.size() < sl.size()) fault_msg.resize(sl.size());
+        fault_msg[cs] = std::string("Qwen4 DFlash2: ") + why;
+        fprintf(stderr, "[qflash] DFlash2 request failed: %s\n", why);
+    }
+#endif
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
     std::unique_ptr<flash_ng::RowsAhead> ra;
@@ -3576,6 +3609,25 @@ int qe_drv_gate(int on) {
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
     qe_log::install();  // no blocking log write inside a step (issue #32; QE_LOG_ASYNC=0: off)
     (void)kv4_mode();  // the KV format (FLASH_KV_BITS) before any plan sizes the pool
+#ifdef QE_Q35
+    const std::string df_mode = env_str("QE_DRAFTER") ? env_str("QE_DRAFTER") : "auto";
+    const bool df_requested = df_mode == "dflash2";
+    if (df_requested) {
+        // Python launcher configures these before loading the library. Direct
+        // C API clients must opt into the same supported serving envelope.
+        const char* p = env_str("FLASH_PAR");
+        if (!env_str("QE_DFLASH") || !p || strcmp(p, "tp") ||
+            env_int("FLASH_MAX_SEQS", 16) != 1 || env_int("FLASH_GRAPH", 1) != 0 ||
+            env_double("FLASH_KV_ARCHIVE_GB",48.) != 0. ||
+            env_double("FLASH_PREFIX_GB",8.) != 0. || env_str("FLASH_DISK_CACHE")) {
+            fprintf(stderr, "qflash: Qwen4 DFlash2 requires a local QE_DFLASH file, FLASH_PAR=tp, FLASH_MAX_SEQS=1, FLASH_GRAPH=0, FLASH_KV_ARCHIVE_GB=0, FLASH_PREFIX_GB=0, no disk cache\n");
+            return nullptr;
+        }
+    } else if (df_mode != "auto" && df_mode != "mtp" && df_mode != "none") {
+        fprintf(stderr, "qflash: unsupported Qwen4 QE_DRAFTER=%s\n", df_mode.c_str());
+        return nullptr;
+    }
+#endif
     flash_pp::Par par = flash_pp::Par::AUTO;
     bool pptp = false;
     std::string par_note;  // why the mode differs from the request (refusals)
@@ -3680,6 +3732,12 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     const std::string model = model_dir;
     for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) e->devs.push_back(std::stoi(x));
     e->ng = e->devs.size();
+#ifdef QE_Q35
+    if (df_requested && (e->ng < 1 || e->ng > 2 || (e->ng == 2 && e->devs[0] == e->devs[1]))) {
+        fprintf(stderr, "qflash: Qwen4 DFlash2 serving requires one or two distinct GPUs\n");
+        delete e; return nullptr;
+    }
+#endif
     std::vector<std::vector<int>> groups;  // PP x TP: the stages' cards
     if (pptp) {
         std::string err;
@@ -3760,6 +3818,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
     e->kmax = env_int("FLASH_MTP_K", 3);
+#ifdef QE_Q35
+    if (df_requested) e->kmax = 0; // never enter the legacy MTP chain
+    if (df_mode == "none") e->kmax = 0;
+#endif
     // QE_STEER / QE_STEER_DIR (flash_steer.h): checked first, a refused vector stops the start
     try {
         e->steer = steer_load_env(H, LAYERS, model, &e->steer_def);
@@ -3795,6 +3857,30 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         delete e;
         return nullptr;
     }
+#ifdef QE_Q35
+    if (df_requested) {
+        try {
+            e->df_k = env_int("QE_DF_K", q35_dflash::kDflDrafts);
+            if (e->df_k < 1 || e->df_k > q35_dflash::kDflDrafts)
+                throw std::invalid_argument("QE_DF_K must be 1..7");
+            const std::string head = env_str("QE_DF_HEAD") ? env_str("QE_DF_HEAD") : "bf16";
+            if (head != "bf16" && head != "reuse")
+                throw std::invalid_argument("QE_DF_HEAD must be bf16 or reuse");
+            e->df_reuse_head = head == "reuse";
+            auto precision = q35_dflash::parse_precision(env_str("QE_DF_PRECISION") ? env_str("QE_DF_PRECISION") : "bf16");
+            // Before target load/memory planning, so no KV/expert budget
+            // silently overlaps the drafter allocation.
+            e->df = std::make_unique<q35_dflash::TargetProbe>(
+                e->devs[0], e->st, env_str("QE_DFLASH"), std::max(PFM,MAXP),
+                e->df_reuse_head, precision);
+            fprintf(stderr, "[qflash] Qwen4 DFlash2 allocated %.3f GB on GPU%d; head=%s precision=%s depth=%d\n",
+                    e->df->allocated_bytes()/1e9,e->devs[0],head.c_str(),q35_dflash::precision_name(precision),e->df_k);
+        } catch (const std::exception& ex) {
+            fprintf(stderr, "qflash: requested Qwen4 DFlash2 failed to load: %s\n", ex.what());
+            delete e; return nullptr;
+        }
+    }
+#endif
     e->mst.open(model + "/mtp.safetensors");
     e->mst.open(model + "/mtp-int4.safetensors");
     open_mtp_ft(e->mst, model);
@@ -4695,6 +4781,30 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         comm_free_decode_host(e->comm);
         e->comm.dcal = false;
     }
+#ifdef QE_Q35
+    if (e->df && e->comm.dcal) {
+        // Keep the selected transport; calibration drives legacy MTP steps.
+        // Do not free candidate buffers while workers still refer to them.
+        e->comm.dcal = false;
+        fprintf(stderr, "[qflash] DFlash2: decode transport calibration skipped for experimental serving\n");
+    }
+    if (e->df && e->df_reuse_head) {
+        try {
+            e->df_maps.resize(e->ng);
+            for (int r=0; r<e->ng; ++r) {
+                e->df_maps[r].resize(e->W[r]->vslice());
+                e->W[r]->copy_lmap(e->df_maps[r].data());
+            }
+            q35_dflash::validate_candidate_partition(e->df_maps,VOCAB);
+        } catch (const std::exception& ex) {
+            // Workers are already started: fail the process rather than
+            // returning a partially initialized engine with live threads.
+            fprintf(stderr, "qflash: DFlash2 output-head partition refused: %s\n",ex.what());
+            qe_log::drain();
+            std::exit(3);
+        }
+    }
+#endif
     if (e->comm.dcal)  // (expert split, context and slots in the cache key: they change the decode step)
         decode_calibrate(e, model_dir, std::string("split ") + (split_s ? split_s : "") + " ctx " + std::to_string(e->ctx) +
                                            " slots " + std::to_string(e->sl.size()) +
@@ -4713,6 +4823,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ra->reserve(e->W[0]->pf_batch_base());
     }
     qe_memp::Monitor::get().start();  // (runtime host-memory pressure: sampled from now on, host_pressure.h)
+#ifdef QE_Q35
+    if (e->df) {
+        fprintf(stderr, "[qflash] drafter=Qwen4 DFlash2 (experimental greedy serving, TP%d, depth=%d; incompatible requests use target-only; prefix/archive reuse and graphs disabled)\n",e->ng,e->df_k);
+        if (e->par_json.size()>1)
+            e->par_json=e->par_json.substr(0,e->par_json.size()-1)+", \"drafter\": \"dflash2\", \"draft_depth\": "+std::to_string(e->df_k)+", \"experimental\": true}";
+    }
+#endif
     fprintf(stderr, "[qflash %.0fs] ready, context %d\n", secs(), e->ctx);
     for (Worker* w : e->W) w->set_serving();  // (the whole load done: the VRAM-pressure check and serving-time reclaims start)
     if (e->pph)
@@ -4741,12 +4858,20 @@ void qe_destroy(void* p) {
     for (auto& t : e->pool) t.join();
     if (e->mon.joinable()) e->mon.join();
     if (e->ppb) qe_drv::async_steps().fetch_sub(1);  // (review N2: a later TP engine in this process is gated again)
+#ifdef QE_Q35
+    e->df.reset();  // independent drafter stream and allocations have an explicit lifetime
+#endif
     for (Worker* w : e->W) if (w) w->free_head_host();  // [q35-rev-m4] the two-stage head's pinned rows (~1 GB)
     // GPU memory is released at process exit
 }
 
 int qe_max_context(void* p) { return ((FE*)p)->ctx; }
 int qe_vocab(void*) { return VOCAB; }
+#ifdef QE_Q35
+// Exported capability/activation handshake: the Python server must reject
+// an explicit DFlash2 request when an older library lacks this symbol.
+int qe_q35_dflash_active(void* p) { return p && ((FE*)p)->df ? 1 : 0; }
+#endif
 
 // activation steering of the next start (QE_STEER / QE_STEER_DIR): vector, scale, mode and layers. Sticky until the
 // next call; the server calls it before every start. A conversation keeps the key it started with (prefix reuse,
@@ -4780,6 +4905,9 @@ void qe_set_sampling(void* p, float temperature, float top_p, int top_k, float m
     // every slot keeps its own (per-slot sampling in batched steps, reloaded when a slot is bound)
     e->each([&](Worker* w) { w->set_sampling(temperature, top_p, top_k, min_p, seed); }, "qe_set_sampling");
     if (e->cs >= 0) e->S().pen = false;
+#ifdef QE_Q35
+    if (e->df && e->cs >= 0 && temperature > 0.f) e->df_disable(e->S(),"sampling requested");
+#endif
 }
 
 // presence / frequency penalty of the bound slot (call after qe_set_sampling, which turns it off): the counts
@@ -4789,6 +4917,9 @@ void qe_set_penalty(void* p, float presence, float frequency, const int* seed, i
     e->drain();
     e->each([&](Worker* w) { w->set_penalty(presence, frequency, seed, n); }, "qe_set_penalty");
     if (e->cs >= 0) e->S().pen = presence != 0.f || frequency != 0.f;
+#ifdef QE_Q35
+    if (e->df && e->cs >= 0 && e->S().pen) e->df_disable(e->S(),"presence/frequency penalty");
+#endif
 }
 
 // lookup drafts off / on for the slot's reply (reset by the next start of the slot)
@@ -4843,6 +4974,10 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
                    int img_rows, const int* rope3, int delta) {
     FE* e = (FE*)p;
     if ((int)e->pfs.size() >= e->max_pf) return QE_START_BUSY;  // prompts in flight
+#ifdef QE_Q35
+    if (e->df && std::any_of(e->sl.begin(),e->sl.end(),[](const Slot& q){return q.active;}))
+        return QE_START_BUSY;
+#endif
     if (n <= 0) return QE_START_BAD_INPUT;
     if (n + 2 > qe_max_context(p)) return QE_START_TOO_LONG;
     if (int b = check_ids(ids, n); b >= 0) {  // would read past the embedding table
@@ -4870,6 +5005,9 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     FE::Pf pf;
     pf.t_begin = FE::now_ms();
     FE::Src s = e->best(ids, n, false);
+#ifdef QE_Q35
+    if (e->df) s = FE::Src{};  // first serving tier: every request has a fresh target AND draft context
+#endif
     if (!e->budget && s.c && !s.live) s = FE::Src{};  // archive off: only a live sequence is reused
     const double ts_best = FE::now_ms();
     const char* src = "new";  // where the start resumed (slow-start log)
@@ -5077,6 +5215,23 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     q.ppb_out.clear();
     q.pen = false;  // set_sampling (next) turns the penalty off; qe_set_penalty after it
     q.ban = false;  // a new request starts without a token ban (qe_ban_tokens after start_begin sets it again)
+#ifdef QE_Q35
+    if (e->df) {
+        q.df_allowed = true;
+        if (img_cnt) e->df_disable(q,"image input");
+        if (e->steer_vec >= 0) e->df_disable(q,"activation steering");
+        // Reset the draft ring only after a start successfully acquired its
+        // sole slot. A BUSY return must not disturb the active request.
+        if (q.df_allowed) {
+            try {
+                qe_drv::Step gate;
+                e->df->reset(q35_dflash::prompt_tail_begin(n,q35_dflash::kDflWin));
+            } catch (const std::exception& ex) {
+                e->df_disable(q,ex.what());
+            }
+        }
+    }
+#endif
     if (q.nolk) {
         q.nolk = false;
         e->each([&](Worker* w) { w->set_no_lookup(y, false); }, "set_no_lookup");
@@ -5265,6 +5420,43 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
     const int* r3 = pf.r3.empty() ? nullptr : pf.r3.data();
     const int pslot = pf.slot;
     auto& hist = e->S().hist;
+#ifdef QE_Q35
+    if (e->df && e->S().df_allowed) {
+        // Single-sequence prefill with already-committed target rows.
+        // Capture only chunks intersecting the final draft attention window.
+        // The target still reads every prompt row at its absolute position.
+        try {
+            int done_tok = 0;
+            while (pf.i < n && done_tok < budget) {
+                const int i=pf.i, m=std::min(PFM,n-i);
+                const auto span=q35_dflash::prompt_tail_slice(i,m,n,q35_dflash::kDflWin);
+                hist.insert(hist.end(),ids+i,ids+i+m);
+                std::vector<bf16> rows(size_t(m)*H);
+                ngram_rows(e->ht,hist,i,m,rows.data());
+                int next=-1;
+                e->job = [&](int r) {
+                    if (r==0 && span.rows) e->W[0]->q35_df_tap_arm(e->df->taps(),m,1);
+                    int out=-1;
+                    e->W[r]->prefill(ids+i,i,m,rows.data(),&out,nullptr,nullptr);
+                    if (r==0) next=out;
+                };
+                { PfPassMark pm(m,1); e->run("q35_df_prefill"); }
+                if (span.rows) {
+                    if (!e->W[0]->q35_df_tap_finish()) throw std::runtime_error("incomplete prompt taps");
+                    qe_drv::Step gate;
+                    e->df->append(i+span.offset,span.rows,span.offset);
+                }
+                if (next<0 || next>=VOCAB) throw std::runtime_error("invalid prefill prediction");
+                pf.nxt=next; pf.i=i+m; done_tok+=m;
+            }
+        } catch (const std::exception& ex) {
+            e->W[0]->q35_df_tap_finish();
+            e->df_fault(e->S(),ex.what());
+            pf.i=n;
+        }
+        return pf.i >= n ? 1 : 0;
+    }
+#endif
     static const bool pfb = !(env_int("FLASH_PFB", 1) == 0);
     // big batches (past pf_batch_base(), buffers borrowed from the expert cache) only when the chunk budget asks for
     // them: the server's 2048-token chunks keep the base batch
@@ -5407,6 +5599,9 @@ int qe_prefill_multi(void* p, const int* slots, int nslots, int budget, int* don
 int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int* done, const int* caps) {
     FE* e = (FE*)p;
     for (int i = 0; i < nslots; i++) done[i] = 0;
+#ifdef QE_Q35
+    if (e->df) return 0;  // scheduler must use the single prefill entry point
+#endif
     if (e->ppb) {  // mode B: the prompts flow through the stage queues together (cross-request pipelining)
         int any = 0;
         for (int i = 0; i < nslots; i++) {
@@ -5605,8 +5800,8 @@ int qe_start_finish_slot(void* p, int slot) {
         e->each([&](Worker* w) { w->nf_check("prefill", n); }, "nf_check");
         nf = e->take_nf() != 0;
     }
-    if (nf) {  // the prompt's forward is garbage: this request fails (qe_slot_fault), the slot is freed on release
-        e->fault(pf.slot, "prefill", n);
+    if (nf || e->S().fault) {  // the prompt's forward is garbage: this request fails (qe_slot_fault), the slot is freed on release
+        if (!e->S().fault) e->fault(pf.slot, "prefill", n);
         e->last_pf_slot = pf.slot;
         for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
             if (&*it == pp) { e->pfs.erase(it); break; }
@@ -5820,6 +6015,100 @@ int qe_spec_step(void* p, int* out) {
     }
     return n;
 }
+#ifdef QE_Q35
+// Initial server path: host-directed DFlash2 proposal, exact same target
+// verifier as normal greedy generation. No cached graphs, no lookahead,
+// no MTP state assumptions. Only consumed inputs enter draft KV or hist.
+static int q35_df_step(FE* e, int* out) {
+    Slot& q=e->S();
+    if (q.pending<0 || q.remain==0 || q.fault) return 0;
+    const int pos=int(q.hist.size());
+    const int remaining=q.remain<0 ? e->df_k+1 : q.remain;
+    int k=q.df_allowed && q.pending!=EOS && q.pending!=EOS+2
+        ? std::max(0,std::min({e->df_k,remaining-1,e->ctx-pos-2})) : 0;
+    // When speculative rows do not fit, reduce depth. At the boundary
+    // the same target-only path as ordinary k=0 still consumes one row.
+    if (pos+2>e->ctx) return 0;
+    while (k>0 && !e->room_or_pause(e->cs,pos+k+2,{e->cs})) --k;
+    if (!e->room_or_pause(e->cs,pos+k+2,{e->cs})) return 0;
+    try {
+        const unsigned* mask=q.con ? e->mh(e->cs) : nullptr;
+        e->job=[&](int r){
+            e->W[r]->ws_ensure();
+            if (mask) e->W[r]->upload_mask(mask,1);
+        };
+        e->run("q35_df_workspace");
+        if (!q.df_allowed || q.pending==EOS || q.pending==EOS+2) {
+            // Constraints/sampling/penalties are handled by the target's
+            // original one-row head; no speculative RNG or grammar state.
+            const int token=e->forward({q.pending},pos);
+            if (q.pen) {
+                e->job=[&](int r){ e->W[r]->pen_host(&token,1,pos+1); };
+                e->run("q35_df_penalty");
+            }
+            q.rb_pos=pos; q.rb_rows=1;
+            q.pending=token; out[0]=token;
+            if (q.remain>0) --q.remain;
+            q.count_step(false,0,1);
+            return 1;
+        }
+        q35_dflash::TargetProbe::CandidateHead head;
+        if (e->df_reuse_head) {
+            head=[&](const bf16* features,int rows) {
+                std::vector<std::vector<float>> pairs(e->ng,std::vector<float>(size_t(rows)*kTopK*2));
+                e->job=[&](int r){e->W[r]->q35_df_head_candidates(features,rows,pairs[r].data());};
+                e->run("q35_df_head");
+                return q35_dflash::merge_rank_candidates(pairs,e->df_maps,rows,kTopK,q35_dflash::kDflTopK,VOCAB);
+            };
+        }
+        // The adapter synchronizes its private stream before the host
+        // head callback and before returning. Do not hold qe_drv::Step
+        // across the callback (it enters the normal FE::run gate).
+        auto candidates=e->df->propose(q.pending,pos,k,head);
+        std::vector<int> inputs{q.pending};
+        inputs.insert(inputs.end(),candidates.begin(),candidates.end());
+        std::vector<int> temp_hist=q.hist;
+        temp_hist.insert(temp_hist.end(),inputs.begin(),inputs.end());
+        const int m=int(inputs.size());
+        std::vector<bf16> rows(size_t(m)*H);
+        ngram_rows(e->ht,temp_hist,pos,m,rows.data());
+        std::vector<std::vector<int>> predictions(e->ng,std::vector<int>(m));
+        e->job=[&](int r) {
+            if (r==0) e->W[0]->q35_df_tap_arm(e->df->taps(),m,1);
+            e->W[r]->forward(inputs.data(),pos,m,rows.data(),predictions[r].data(),nullptr,-1);
+        };
+        e->run("q35_df_verify");
+        if (!e->W[0]->q35_df_tap_finish()) throw std::runtime_error("incomplete verify taps");
+        for (int r=1;r<e->ng;++r)
+            if (predictions[r]!=predictions[0]) throw std::runtime_error("TP rank disagreement");
+        for (int token:predictions[0])
+            if (token<0 || token>=VOCAB) throw std::runtime_error("invalid target prediction");
+        auto accepted=q35_dflash::greedy_commit(inputs,predictions[0],remaining,EOS,EOS+2);
+        const int consumed=accepted.committed_rows;
+        // Target recurrence is deferred; only the verified prefix is
+        // consumed by the NEXT forward. No rejected rows are committed.
+        for (auto* w:e->W) w->set_prev_m(consumed);
+        {
+            qe_drv::Step gate;
+            e->df->append(pos,consumed);
+        }
+        q.rb_pos=pos; q.rb_rows=consumed;
+        q.hist.insert(q.hist.end(),inputs.begin(),inputs.begin()+consumed);
+        q.pending=accepted.emitted.back();
+        std::copy(accepted.emitted.begin(),accepted.emitted.end(),out);
+        if (q.remain>=0) q.remain=std::max(0,q.remain-consumed);
+        ++q.ds[0]; // legacy steps only; do not mislabel DFlash2 as MTP
+        q.df_ds[0]+=candidates.size();
+        q.df_ds[1]+=accepted.accepted_drafts;
+        return consumed;
+    } catch (const std::exception& ex) {
+        e->W[0]->q35_df_tap_finish();
+        e->df_fault(q,ex.what());
+        return 0;
+    }
+}
+#endif
+
 static int spec_step_impl(void* p, int* out) {
     FE* e = (FE*)p;
     Slot& q = e->S();
@@ -5830,6 +6119,9 @@ static int spec_step_impl(void* p, int* out) {
         return 1;
     }
     q.synced = false;
+#ifdef QE_Q35
+    if (e->df) return q35_df_step(e,out);
+#endif
     if (e->k == 0) {
         if ((int)q.hist.size() + 2 > qe_max_context(p) || !e->room_or_pause(e->cs, (int)q.hist.size() + 2, {e->cs})) return 0;
         // constrained (structured output without MTP): this step's mask row 0, which the caller rewrites every step
@@ -6214,6 +6506,20 @@ static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const
 
 void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     FE* e = (FE*)p;
+#ifdef QE_Q35
+    if (e->df) {
+        CHECK(n >= 1 && n <= MAXM,"Q35 DFlash2 batch size");
+        // Only one slot exists. Route even a batch-of-one through the
+        // same verified path, not the ordinary MTP batch scheduler.
+        std::fill(cnt,cnt+n,0);
+        for (int i=0;i<n;++i) if (slots[i]==0 && e->sl[0].active) {
+            if (e->cs!=0) e->bind(0);
+            cnt[i]=qe_spec_step(p,out+size_t(i)*64);
+            break;
+        }
+        return;
+    }
+#endif
     e->pp_idle_polls = 0;
     bool take = e->bin && !e->ppb && n == (int)e->bin_slots.size() && std::equal(slots, slots + n, e->bin_slots.begin());
     for (int i = 0; take && i < n; i++) {  // (a slot constrained, paused, faulted or near a stop since the launch: dropped, review M1)
@@ -6432,6 +6738,14 @@ void qe_draft_stats(void* p, int slot, long long* out) {
     const Slot& q = e->batch_api ? e->sl.at(slot) : e->S();
     for (int i = 0; i < 5; i++) out[i] = q.ds[i];
 }
+#ifdef QE_Q35
+// Additional two counters, without changing the legacy five-value ABI.
+void qe_q35_dflash_stats(void* p,int slot,long long* out) {
+    FE* e=(FE*)p;
+    const Slot& q=e->sl.at(e->batch_api?slot:e->cs);
+    out[0]=q.df_ds[0]; out[1]=q.df_ds[1];
+}
+#endif
 
 // expert cache counters since the last start (all cards): {decode steps, cold reads, of them misses (host), copies,
 // resident groups, cold groups, live slots, slots, prefill cold reads, prefill misses, p90 misses/step}
@@ -6463,6 +6777,9 @@ void qe_release(void* p, int slot) {
     if (ecv2 >= 2 && !e->ppb) e->each([&](Worker* w) { w->ec_verify("reply end"); }, "ec_verify");
     Slot& q = e->sl.at(e->batch_api ? slot : e->cs);
     const int sid = e->batch_api ? slot : e->cs;
+#ifdef QE_Q35
+    if (e->df) q.df_allowed = false; // next admitted request resets the ring
+#endif
     if (e->pph && e->pph->st && e->pph->slot == sid) e->pp_drop();  // its pipelined prefill (waits for the driver)
     // [srv-disconnect] review M2: mode B, a prompt still in the stage queues (its client left): cut consistently (the
     // micro-batches stage 0 took run through every stage, the rest are skipped by all), then its rows done become the
@@ -6771,6 +7088,9 @@ void qe_constrain(void* p, int slot, int on) {
     if (slot == e->cs || e->ppb || e->bin) e->drain();  // nothing of this slot may be queued ahead (batched too: review M1)
     Slot& q = e->sl.at(slot);
     q.con = on != 0;
+#ifdef QE_Q35
+    if (q.con) e->df_disable(q,"grammar or thinking-budget constraint");
+#endif
     if (q.con) {
         int* io = qe_spec_io(p, slot);
         io[0] = io[16] = 0;
@@ -6798,6 +7118,9 @@ void qe_ban_tokens(void* p, int slot, const int* ids, int n) {
     }
     e->drain();  // nothing queued ahead under the old setting (the first ban also drops the cached graphs)
     q.ban = n > 0;
+#ifdef QE_Q35
+    if (q.ban) e->df_disable(q,"static token ban");
+#endif
     e->each([&](Worker* w) { w->set_ban(slot, ids, n); }, "qe_ban_tokens");
 }
 // ---- logprobs tier: a constrained slot (qe_constrain first; ends with it) keeps the target head's raw logits of its steps
@@ -6851,6 +7174,9 @@ int qe_trim(void* p, int slot, int pos) {
     const int r = pos - q.rb_pos;  // rows of the last step that stay (their commit is still deferred)
     q.pending = q.hist[pos];
     q.hist.resize(pos);
+#ifdef QE_Q35
+    e->df_disable(q,"stop sequence trimmed committed context");
+#endif
     q.ppb_out.clear();  // undelivered tokens of settled steps lie past pos: dropped with them
     const int h1 = pos >= 1 ? q.hist[pos - 1] : EOS, h0 = pos >= 2 ? q.hist[pos - 2] : EOS;
     std::vector<int> d(std::max(1, e->k), q.pending);
@@ -7030,6 +7356,9 @@ int qe_pause_for(void* p, int n, int /*prio*/) {
 // ---- cache tier: prompt-cache bookkeeping
 int qe_probe_cached(void* p, const int* ids, int n) {
     FE* e = (FE*)p;
+#ifdef QE_Q35
+    if (e->df) return 0;
+#endif
     FE::Src s = e->best(ids, n, false);
     if (!e->budget && s.c && !s.live) return 0;
     return s.L;

@@ -946,7 +946,7 @@ public:
     void cap_skip(int skip) { cap_skip_ = skip; }
     void cap_end(float* host);
 #ifdef QE_Q35
-    // Eager diagnostic forward only. Caller owns a device-local buffer of
+    // Eager single-sequence trunk or plain prefill. Caller owns a device-local buffer of
     // at least rows * 5 * H BF16 entries and keeps it alive through finish.
     // offset=1 follows the working vLLM reference's pre-attention tap IDs;
     // offset=0 is an explicit comparison mode, not an assertion of parity.

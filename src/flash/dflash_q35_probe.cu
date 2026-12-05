@@ -77,7 +77,7 @@ struct TargetProbe::Impl {
         return static_cast<T*>(p);
     }
     void initialize(const SafeTensors& target, const std::string& path) {
-        if (max_rows < B || max_rows > 64)
+        if (max_rows < B || max_rows > 16384)
             throw std::invalid_argument("Q35 target probe invalid tap capacity");
         embedding = bf16_matrix(target, "model.language_model.embed_tokens.weight", V,H);
         const bf16* lm = reuse_head ? nullptr : bf16_matrix(target, "lm_head.weight", V,H);
