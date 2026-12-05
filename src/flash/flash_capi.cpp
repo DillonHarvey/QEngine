@@ -2359,9 +2359,12 @@ struct FE {
                 if (!dk_dedup) dk_used += en.bytes;
                 dk_idx.push_back(std::move(en));
                 // the file it replaces, also when another write came between
-                if (!d.old_path.empty() && d.old_path != d.path) dk_drop(d.old_path);
+                // CAS snapshots can be shared by several logical conversations.
+                // Keep earlier immutable manifests until the catalog's LRU
+                // needs their unique bytes; avoid deleting a sibling's path.
+                if (!dk_dedup && !d.old_path.empty() && d.old_path != d.path) dk_drop(d.old_path);
                 if (c) {
-                    if (!c->dk_path.empty() && c->dk_path != d.path) dk_drop(c->dk_path);
+                    if (!dk_dedup && !c->dk_path.empty() && c->dk_path != d.path) dk_drop(c->dk_path);
                     c->dk_path = d.path;
                 }
                 dk_backoff = 60000;
@@ -2452,7 +2455,7 @@ struct FE {
         l->dedup = dk_dedup.get();
         if (l->dedup) {
             l->lease = l->dedup->pin(l->path, m);
-            if (!l->lease) return refuse("manifest evicted, replaced, or being written");
+            if (!l->lease) return false; // transient writer/eviction race, not a ten-minute I/O failure
         }
         if (m.external) {
             if (!l->dedup) return refuse("deduplicated manifest has no object store");
@@ -2481,6 +2484,7 @@ struct FE {
         try {
             p->th = std::thread([p] {
                 bool ok = true, damaged = false;
+                try {
                 for (auto& it : p->items) {
                     for (size_t r = 0; ok && r < it.second->p.size(); r++) {
                         if (p->m.external) {
@@ -2494,6 +2498,7 @@ struct FE {
                         }
                     }
                 }
+                } catch (...) { ok = false; } // a cache read allocation/I/O failure is a miss
 #ifdef POSIX_FADV_DONTNEED
                 if (p->fd >= 0) posix_fadvise(p->fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
