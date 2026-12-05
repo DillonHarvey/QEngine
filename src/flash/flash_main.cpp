@@ -29,6 +29,7 @@
 #include "dflash_q35_probe.h"
 #include "dflash_q35_verify.h"
 #include "dflash_q35_candidates.h"
+#include "dflash_q35_window.h"
 #include <fstream>
 #endif
 #include "flash_pp.h"
@@ -1035,24 +1036,33 @@ int main(int argc, char** argv) {
             // and speculation. Only the number of decode rows differs.
             auto prefill = [&](bool capture) {
                 reset_target();
-                if (capture) df_probe->reset();
+                const int first=q35_dflash::prompt_tail_begin(np,q35_dflash::kDflWin);
+                if (capture) {
+                    df_probe->reset(first);
+                    printf("Q35 DFlash2 prompt context: %d of %d rows (absolute positions %d..%d)\n",
+                           np-first,np,first,np-1);
+                }
                 int next = -1;
                 for (int i=0;i<np;i+=MAXP) {
                     const int m=std::min(MAXP,np-i);
                     std::vector<int> ch(prompt.begin()+i,prompt.begin()+i+m);
-                    if (capture) W[0]->q35_df_tap_arm(df_probe->taps(),m,df_tap_offset);
+                    const auto span=q35_dflash::prompt_tail_slice(i,m,np,q35_dflash::kDflWin);
+                    const bool need_taps=capture && (span.rows>0 || dump.is_open());
+                    if (need_taps) W[0]->q35_df_tap_arm(df_probe->taps(),m,df_tap_offset);
                     next=valid(step2(ch,i,false,true,-1));
-                    if (capture && !W[0]->q35_df_tap_finish())
+                    if (need_taps && !W[0]->q35_df_tap_finish())
                         throw std::runtime_error("incomplete Q35 prompt tap capture");
                     check_guard(i);
-                    if (capture) {
+                    if (need_taps) {
+                        // A requested reference dump retains every prompt row;
+                        // only the live draft ring skips the expired prefix.
                         if (dump.is_open()) {
                             const auto taps=df_probe->read_taps(m);
                             dump.write(reinterpret_cast<const char*>(taps.data()),
                                        std::streamsize(taps.size()*sizeof(bf16)));
                             if (!dump) throw std::runtime_error("failed writing prompt taps");
                         }
-                        df_probe->append(i,m);
+                        if (span.rows>0) df_probe->append(i+span.offset,span.rows,span.offset);
                     }
                 }
                 return next;

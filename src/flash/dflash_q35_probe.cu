@@ -133,21 +133,24 @@ TargetProbe::~TargetProbe() = default;
 bf16* TargetProbe::taps() const { return impl_->tap; }
 size_t TargetProbe::allocated_bytes() const { return impl_->bytes+impl_->drafter->allocated_bytes(); }
 
-void TargetProbe::reset() {
+void TargetProbe::reset(int first_pos) {
     auto& d=*impl_;
+    if (first_pos<0 || first_pos>=1048576)
+        throw std::invalid_argument("Q35 target probe invalid first position");
     d.select_device();
     d.drafter->reset();
     d.sync();
-    d.next_pos=0;
+    d.next_pos=first_pos;
 }
-void TargetProbe::append(int pos,int rows) {
+void TargetProbe::append(int pos,int rows,int tap_row_offset) {
     auto& d=*impl_;
     d.select_device();
     d.require_pos(pos);
-    if (rows<1 || rows>d.max_rows || pos+rows>1048576)
+    if (rows<1 || tap_row_offset<0 || tap_row_offset>d.max_rows ||
+        rows>d.max_rows-tap_row_offset || pos+rows>1048576)
         throw std::invalid_argument("Q35 target probe invalid committed span");
     check_cuda(cudaMemcpyAsync(d.position,&pos,sizeof(int),cudaMemcpyHostToDevice,d.stream),"upload context position");
-    d.drafter->append_context(d.tap,rows,d.position);
+    d.drafter->append_context(d.tap+size_t(tap_row_offset)*F,rows,d.position);
     d.sync();
     d.next_pos+=rows;
 }

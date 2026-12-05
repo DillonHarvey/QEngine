@@ -23,8 +23,10 @@ public:
     TargetProbe& operator=(const TargetProbe&) = delete;
     bf16* taps() const;
     size_t allocated_bytes() const;
-    void reset();
-    void append(int pos, int committed_rows);
+    // Reset empty draft context; first_pos may omit a prompt prefix that
+    // is outside the draft attention window. Target position IDs stay absolute.
+    void reset(int first_pos = 0);
+    void append(int pos, int committed_rows, int tap_row_offset = 0);
     std::vector<bf16> read_taps(int rows) const;
     // Optional host callback: score all seven BF16 draft hidden rows using
     // the target's existing head shards; return merged global top-16 pairs.

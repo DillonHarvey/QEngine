@@ -61,6 +61,11 @@
 - Compiled/ran CPU precision unit test: g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_precision_unit.cpp -o /tmp/q35_dflash_precision_unit && /tmp/q35_dflash_precision_unit. 20 cases passed; exact local-tested blob hashes verified. The quantization kernel, CUDA forward and actual acceptance impact have not been run.
 - Hardware A/B: first BF16 exact-head probe, then reused-head BF16, then reused-head INT8; all compare against target greedy baseline. Check accepted draft ratio, time per stage, actual allocated bytes and total verified output throughput. Do not assume 32% less weight memory translates to 32% speedup; INT8 may reduce acceptance.
 
+## Milestone 4d — bounded prompt-tail context projection (implemented; CUDA pending)
+- Target still consumes every prompt token with identical target chunking. Initial draft ring now materializes only the last 2048 committed prompt rows, preserving absolute target positions and handling a partial first overlapping capture chunk. Early chunks skip activation capture unless a complete reference dump is requested; reference dumps still retain every prompt row.
+- Independent CPU window tests compiled and run: g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_window_unit.cpp -o /tmp/q35_dflash_window_unit && /tmp/q35_dflash_window_unit. 118 cases passed, covering 1..1,048,576 positions, multiple chunk sizes, continuity and invalid inputs. Exact tested blobs verified.
+- Actual diagnostic prompt cap remains 8192; 1M is a CPU geometry test, not a GPU support claim. At an 8192-token prompt, draft context projection skips 6144/8192 rows (75%); target prefill is unchanged, and CUDA speedup and ring equivalence still require testing. Test prompts around 2048 and a non-aligned tail boundary, with and without full tap export.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.
