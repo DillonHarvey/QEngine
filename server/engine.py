@@ -80,6 +80,7 @@ SIGS = {
     "qe_disk_policy_info": (c_int, [c_void_p, P_i64]),
     "qe_cache_prewarm_tick": (None, [c_void_p]),
     "qe_cache_prewarm_info": (c_int, [c_void_p, P_i64]),
+    "qe_adaptive_cache_info": (c_int, [c_void_p, P_double]),
     "qe_last_copied": (c_int, [c_void_p]),
     "qe_last_from_archive": (c_int, [c_void_p]),
     "qe_slot_info": (None, [c_void_p, c_int, P_i64]),
@@ -748,6 +749,18 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 archives["prewarm"] = {"limit_bytes": w[0], "scheduled_bytes": w[1],
                     "attempts": w[2], "completed": w[3], "loaded_bytes": w[4],
                     "cancelled": w[5], "failed": w[6], "reuse_hits": w[7], "reused_tokens": w[8]}
+        if convs and "qe_adaptive_cache_info" in self.fns:
+            v = (ctypes.c_double * 19)()
+            if L.qe_adaptive_cache_info(h, v):
+                archives["adaptive"] = {
+                    "prefill_tokens_per_s": v[0], "host_copy_mib_per_s": v[1], "disk_read_mib_per_s": v[2],
+                    "prefill_samples": int(v[3]), "host_samples": int(v[4]), "disk_samples": int(v[5]),
+                    "starts": int(v[6]), "memory_source_changes": int(v[7]), "fresh": int(v[8]),
+                    "live": int(v[9]), "device_checkpoint": int(v[10]), "host": int(v[11]),
+                    "disk_reads_started": int(v[12]), "disk_candidates_skipped": int(v[13]),
+                    "disk_checks_skipped_pressure": int(v[14]), "adaptive_wait_expired": int(v[15]),
+                    "memory_bootstrap_starts": int(v[16]), "memory_calibrated": bool(v[17]),
+                    "disk_calibrated": bool(v[18])}
         return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
                 "archives": archives,
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},

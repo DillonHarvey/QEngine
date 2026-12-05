@@ -64,6 +64,7 @@
 #include "kv_disk.h"
 #include "kv_dedup.h"
 #include "kv_prewarm.h"
+#include "kv_adaptive.h"
 #include "../host_mem.h"
 #include "../host_budget.h"
 [[noreturn]] void qe_wd_host_timeout(const char* what);  // kernels/watchdog.cu: report + exit 75
@@ -821,6 +822,10 @@ struct FE {
         std::vector<int> dev, r3;
         int img0 = 0, img_n = 0;
         double t_begin = 0, ms_sync = 0, ms_restore = 0, ms_pool = 0;
+        bool adaptive_observe = false;
+        int adaptive_rows = 0;
+        double adaptive_compute_ms = 0.;
+        uint64_t adaptive_host_sample = 0;
         bool multi_end = false;   // its last rows ran in a batch with other prompts (qe_prefill_multi): MTP chain row per slot
         int n_multi = 0;          // batches it shared with other prompts (log)
         // FLASH_PAR=pp: the prompt's micro-batches in the stage queues (PpEngine::srv_submit) and its checkpoint states,
@@ -2173,7 +2178,8 @@ struct FE {
         int L = 0;
         long long steer = -1;  // the key of the request it was read for: its steering, in this run's numbering (the same id)
         bool whole = false, prewarm = false;
-        uint64_t planned_bytes = 0;
+        uint64_t planned_bytes = 0, raw_bytes = 0;
+        double read_ms = 0.;
         std::atomic<bool> cancel{false};
         std::vector<std::pair<size_t, std::shared_ptr<HBlob>>> items;  // the blob's index in m, its memory
         int fd = -1;
@@ -2197,6 +2203,12 @@ struct FE {
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
     std::atomic<long long> dk_b{0};
+    // Scheduler-owned observations, never read/written by the disk worker.
+    bool adaptive_enabled = false;
+    kvadaptive::Model adaptive_model;
+    uint64_t adaptive_starts = 0, adaptive_changes = 0, adaptive_fresh = 0, adaptive_live = 0,
+        adaptive_device = 0, adaptive_host = 0, adaptive_disk_reads = 0, adaptive_disk_skips = 0,
+        adaptive_pressure = 0, adaptive_wait_expired = 0, adaptive_bootstrap = 0;
     uint64_t dk_warm_limit = 0; // cumulative startup/idle read allowance, inside the archive budget
     double dk_warm_next_ms = 0;
     std::atomic<long long> dk_warm_attempts{0}, dk_warm_scheduled{0}, dk_warm_done{0}, dk_warm_loaded{0},
@@ -2432,9 +2444,11 @@ struct FE {
     }
     // the longest start a file offers for this prompt: its end (the whole conversation continues), else the last state in the match.
     // Only files computed with this request's steering, as best() does for conversations
-    struct DkPlan { DkEnt* e = nullptr; int L = 0; bool whole = false; };
-    DkPlan dk_plan(const int* ids, int n) {
+    struct DkPlan { DkEnt* e = nullptr; int L = 0; bool whole = false; double wait_ms = kvadaptive::infinity; };
+    DkPlan dk_plan(const int* ids, int n, const kvadaptive::Candidate* incumbent = nullptr, bool* considered = nullptr) {
         DkPlan b;
+        double best_score = -kvadaptive::infinity;
+        const uint64_t cap = incumbent ? eff_budget() : 0;
         const double t = now_ms();
         const std::string want = dk_steer_id(steer_key());
         for (auto& x : dk_idx) {
@@ -2443,6 +2457,43 @@ struct FE {
             int M = 0;
             const int lim = std::min<int>(k.size(), n);
             while (M < lim && k[M] == ids[M]) M++;
+            if (incumbent) {
+                // Same exact matching/steering/state bounds as the legacy
+                // planner. Evaluate at most four longest distinct positions
+                // per manifest; consider partial and whole at equal positions.
+                std::vector<std::pair<int,bool>> choices;
+                auto offer = [&](int L, bool whole) {
+                    if (L <= 0 || L - incumbent->rows < ckpt_min) return;
+                    if (considered) *considered = true;
+                    const std::pair<int,bool> v{L,whole};
+                    auto it = std::lower_bound(choices.begin(),choices.end(),v,
+                                               std::greater<std::pair<int,bool>>{});
+                    if (it != choices.end() && *it == v) return;
+                    if (choices.size() == 8 && it == choices.end()) return;
+                    choices.insert(it,v);
+                    if (choices.size() > 8) choices.pop_back();
+                };
+                for (const auto& bl : x.m.blobs) {
+                    if (bl.kind == kvd::END_STATE && M == (int)k.size() && M < n && bl.a == M && x.m.kv_n >= M)
+                        offer(M,true);
+                    else if (bl.kind == kvd::CK_STATE && bl.a <= M && bl.a < n && bl.a <= x.m.kv_n)
+                        offer(bl.a,false);
+                }
+                int positions = 0, prev = -1;
+                for (const auto& [L,whole] : choices) {
+                    if (L != prev) { prev = L; if (++positions > 4) break; }
+                    const auto bytes = kvadaptive::disk_cost(x.m,L,whole);
+                    if (!bytes.valid || bytes.allocation > cap) continue;
+                    const kvadaptive::Candidate c{kvadaptive::Tier::Disk,L,bytes.copy,bytes.read};
+                    if (!adaptive_model.prefer(c,*incumbent)) continue;
+                    const double score = adaptive_model.saved_ms(c);
+                    if (score > best_score || (score == best_score && b.e && x.last_s > b.e->last_s)) {
+                        b = DkPlan{&x,L,whole,adaptive_model.wait_budget_ms(c,*incumbent)};
+                        best_score = score;
+                    }
+                }
+                continue;
+            }
             int L = 0;
             bool whole = false;
             for (auto& bl : x.m.blobs) {
@@ -2486,7 +2537,8 @@ struct FE {
             const bool want = pl.whole || (b.kind == kvd::KV_SEG ? b.a < pl.L : b.kind == kvd::CK_STATE && b.a == pl.L);
             if (!want) continue;
             use.push_back(i);
-            for (uint64_t x : b.size) tot += (x + 4095) / 4096 * 4096;
+            for (uint64_t x : b.size)
+                if (!kvadaptive::round_add(tot,x) || !kvadaptive::add(l->raw_bytes,x)) return false;
         }
         l->planned_bytes = tot;
         auto refuse = [&](const char* why) {
@@ -2525,6 +2577,7 @@ struct FE {
         try {
             p->th = std::thread([p] {
                 bool ok = true, damaged = false;
+                const double read_start = now_ms();
                 const std::atomic<bool>* cancel = p->prewarm ? &p->cancel : nullptr;
                 try {
                     for (auto& it : p->items) {
@@ -2547,6 +2600,7 @@ struct FE {
                 if (p->fd >= 0) posix_fadvise(p->fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
                 if (p->fd >= 0) { close(p->fd); p->fd = -1; }
+                p->read_ms = now_ms() - read_start;
                 p->ok = ok;
                 p->damaged = damaged;
                 p->done = true;
@@ -2586,6 +2640,7 @@ struct FE {
             dk_count();
             return;
         }
+        if (adaptive_enabled) adaptive_model.observe_disk(l->raw_bytes,l->read_ms);
         Conv d;
         d.id = next_id++;
         d.steer = l->steer;
@@ -2678,22 +2733,45 @@ struct FE {
             return;
         }
     }
-    int dk_prepare(const int* ids, int n) {
+    int dk_prepare(const int* ids, int n, bool adaptive = false) {
         dk_reap();
         if (dk_load && dk_load->prewarm) return 0; // demand never waits for an unfinished speculative read
-        const DkPlan pl = dk_plan(ids, n);
-        if (!pl.e || pl.L < best(ids, n, false).L + ckpt_min) return 0;
-        if (dk_load) {
-            if (dk_load->path != pl.e->path || dk_load->L != pl.L) return 0;  // one read at a time: this prompt does not wait for another's
-        } else if (!dk_begin(pl)) {
+        if (adaptive && (qe_memp::holding() || qe_hostmem::deficit())) {
+            ++adaptive_pressure;
             return 0;
         }
+        bool cost_aware = adaptive && adaptive_model.disk_ready();
+        auto mem = best(ids,n,false,cost_aware);
+        auto incumbent = memory_candidate(mem);
+        if (cost_aware && !std::isfinite(adaptive_model.saved_ms(incumbent))) {
+            cost_aware = false; // e.g. a resident checkpoint would need an unmeasured sync
+            mem = best(ids,n,false);
+            incumbent = memory_candidate(mem);
+        }
+        bool considered = false;
+        const DkPlan pl = dk_plan(ids,n,cost_aware ? &incumbent : nullptr,&considered);
+        if (!pl.e || pl.L - mem.L < ckpt_min) {
+            if (cost_aware && considered) ++adaptive_disk_skips;
+            return 0;
+        }
+        const double wait_start = dk_load ? dk_load->t0 : now_ms();
+        if (dk_load) {
+            if (dk_load->path != pl.e->path || dk_load->L != pl.L ||
+                (cost_aware && dk_load->whole != pl.whole)) return 0;  // never wait for an unrelated read
+        } else {
+            if (!dk_begin(pl)) return 0;
+            if (adaptive) ++adaptive_disk_reads; // actual read admission, not a claimed reuse hit
+        }
+        const double deadline = std::min(dk_load->t0 + dk_load_ms, wait_start + pl.wait_ms);
         bool busy = !pfs.empty();
         for (auto& q : sl) busy |= q.active;
-        if (busy && now_ms() - dk_load->t0 < dk_load_ms) return 1;
-        while (!dk_load->done.load() && now_ms() - dk_load->t0 < dk_load_ms) usleep(1000);
+        if (busy && now_ms() < deadline) return 1;
+        while (!dk_load->done.load() && now_ms() < deadline) usleep(1000);
         if (dk_load->done.load()) dk_commit();
-        else fprintf(stderr, "[qflash] disk cache: %s still being read after %.0f s: the prompt prefills\n", dk_load->path.c_str(), dk_load_ms / 1000.0);
+        else if (cost_aware && wait_start + pl.wait_ms < dk_load->t0 + dk_load_ms) {
+            ++adaptive_wait_expired;
+            fprintf(stderr, "[qflash] adaptive cache: read wait budget expired; use memory or prefill (background read may finish)\n");
+        } else fprintf(stderr, "[qflash] disk cache: %s still being read after %.0f s: the prompt prefills\n", dk_load->path.c_str(), dk_load_ms / 1000.0);
         return 0;
     }
     // the idle save and shutdown (nothing generates): every conversation with a whole copy. Idle ones that still lack a copy get
@@ -2863,47 +2941,93 @@ struct FE {
     // best cached start for ids[0, n): conversation, positions reused, state to load (null: the live end of a slot)
     // best cached start for ids[0, n): conversation, positions reused, state to load (null: the live end of a slot);
     // maxm: the longest common prefix with any known sequence (a divergence point worth a checkpoint)
-    struct Src { Conv* c = nullptr; int L = 0; std::shared_ptr<State> st; bool live = false; int maxm = 0; Pin* pin = nullptr; };
-    Src best(const int* ids, int n, bool any_slot) {
+    struct Src {
+        Conv* c = nullptr; int L = 0; std::shared_ptr<State> st; bool live = false; int maxm = 0; Pin* pin = nullptr;
+        bool adjusted = false;
+    };
+    bool adaptive_scope() const {
+        return adaptive_enabled && !resume_mode && parked.empty() && pfs.empty() && sl.size() == 1 &&
+               !sl[0].active && !sl[0].paused && steer_key() == -1;
+    }
+    kvadaptive::Candidate memory_candidate(const Src& s) const {
+        using kvadaptive::Tier;
+        if (!s.L) return {};
+        if (s.live) return {Tier::Live,s.L};
+        if (s.c && s.c->slot >= 0) {
+            // Single-slot rollback can need a full archive sync. Without a
+            // reliable cost for that operation keep the original selection.
+            return {Tier::Device,s.L,s.st ? s.st->bytes : 0,0,
+                    bool(s.st) && sl[s.c->slot].synced};
+        }
+        kvadaptive::Candidate c{Tier::Host,s.L,s.st ? s.st->bytes : 0};
+        if (!s.st) c.measurable = false;
+        if (s.pin) {
+            c.measurable &= kvadaptive::add(c.host_bytes,s.pin->kv->bytes);
+        } else if (s.c) {
+            for (const auto& g : s.c->segs)
+                if (g->t0 < s.L && !kvadaptive::add(c.host_bytes,g->bytes)) c.measurable = false;
+        } else c.measurable = false;
+        return c;
+    }
+    uint64_t full_host_sample(const Src& s) const {
+        // The estimate charges complete overlapping blobs, but xfer_part can
+        // truncate a segment. Only full transfers can train the byte rate.
+        const auto c = memory_candidate(s);
+        if (!c.measurable || c.tier != kvadaptive::Tier::Host) return 0;
+        if (!s.pin && s.c) for (const auto& g : s.c->segs)
+            if (g->t0 < s.L && g->t1 > s.L) return 0;
+        return c.host_bytes;
+    }
+    Src best(const int* ids, int n, bool any_slot, bool adaptive = false) {
         const long long sk = steer_key();
-        Src b;
+        Src b, fast;
+        const bool use_cost = adaptive && adaptive_model.memory_ready();
+        double fast_score = 0.; // fresh prefill is always an eligible alternative
         int brank = -1, maxm = 0;
         auto better = [&](int L, int rank) { return L > b.L || (L == b.L && L > 0 && rank > brank); };
+        auto score = [&](const Src& s) {
+            if (!use_cost) return;
+            const double v = adaptive_model.saved_ms(memory_candidate(s));
+            if (v > fast_score) { fast = s; fast_score = v; }
+        };
+        auto consider = [&](const Src& s, int rank) {
+            if (better(s.L,rank)) { b = s; brank = rank; }
+            score(s);
+        };
         for (auto& c : convs) {
-            if (c.steer != sk) continue;  // steered KV never serves an unsteered request, nor the reverse
-            if (c.slot >= 0 && sl[c.slot].paused) continue;  // no rows on the device; its archive belongs to the slot
-            if (c.slot >= 0 && sl[c.slot].fault) continue;  // failed by the NaN guard (dropped on its release)
+            if (c.steer != sk) continue;
+            if (c.slot >= 0 && sl[c.slot].paused) continue;
+            if (c.slot >= 0 && sl[c.slot].fault) continue;
             const bool res = c.slot >= 0;
-            // a generating slot: its checkpoints (rows below them do not change), not its live end
             const bool busy = res && sl[c.slot].active && !any_slot;
             const std::vector<int>& t = res ? sl[c.slot].hist : c.toks;
             int M = 0;
             const int lim = std::min<int>(t.size(), n);
             while (M < lim && t[M] == ids[M]) M++;
             maxm = std::max(maxm, M);
-            if (res && !busy && !sl[c.slot].dirty && M == (int)t.size() && M < n && better(M, 3)) {
-                b = Src{&c, M, nullptr, true};
-                brank = 3;
-            }
-            if (!res && kve::end_usable(c, M) && M < n && better(M, 1)) {
-                b = Src{&c, M, c.end, false};
-                brank = 1;
-            }
+            if (res && !busy && !sl[c.slot].dirty && M == (int)t.size() && M < n)
+                consider(Src{&c, M, nullptr, true},3);
+            if (!res && kve::end_usable(c, M) && M < n)
+                consider(Src{&c, M, c.end, false},1);
             for (auto& s : c.ck)
-                if (kve::ck_usable(c, *s, M, res) && s->pos < n && better(s->pos, res ? 2 : 0)) {
-                    b = Src{&c, s->pos, s, false};
-                    brank = res ? 2 : 0;
-                }
+                if (kve::ck_usable(c, *s, M, res) && s->pos < n)
+                    consider(Src{&c, s->pos, s, false},res ? 2 : 0);
         }
-        // a pinned prefix (host copy, like an archived checkpoint): only when no conversation offers as much
+        // Preserve the legacy tie preference for a conversation over a pin.
+        // A shorter pin is also worth scoring when the cost model is ready.
         for (auto& x : pins) {
             const int P = x.toks.size();
-            if (x.steer != sk || P >= n || P < b.L || (P == b.L && b.c)) continue;
+            if (x.steer != sk || P >= n || (!use_cost && (P < b.L || (P == b.L && b.c)))) continue;
             if (!std::equal(x.toks.begin(), x.toks.end(), ids)) continue;
             maxm = std::max(maxm, P);
-            b = Src{nullptr, P, x.st, false};
-            b.pin = &x;
-            brank = -1;
+            Src s{nullptr, P, x.st, false};
+            s.pin = &x;
+            if (P >= b.L && !(P == b.L && b.c)) { b = s; brank = -1; }
+            score(s);
+        }
+        if (use_cost && adaptive_model.prefer(memory_candidate(fast),memory_candidate(b))) {
+            b = fast;
+            b.adjusted = true;
         }
         b.maxm = maxm;
         return b;
@@ -5052,6 +5176,15 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             e->par_json = e->par_json.substr(0, e->par_json.size() - 1) + ", \"decode_collectives\": {\"single\": \"" + nm(d0) + "\", \"batched\": \"" + nm(d1) + "\"}}";
     }
     e->dk_init(model);
+    if (env_int("QE_ADAPTIVE_CACHE",0) == 1) {
+#ifdef QE_Q35
+        e->adaptive_enabled = e->budget && e->sl.size() == 1 && !e->ppb && !e->pph &&
+                              !kv_ram_mode() && (!e->df || e->df_cache);
+#endif
+        fprintf(stderr, "[qflash] adaptive cache: %s\n", e->adaptive_enabled ?
+                "experimental measured selection; legacy until calibrated" :
+                "not enabled for this configuration (requires Qwen4 single-slot TP, VRAM KV and host archive)");
+    }
     if (!e->ppb && flash_ng::RowsAhead::enabled() && env_int("FLASH_PFB", 1) != 0) {  // (pinned rows for base batches now)
         ra_make(e);
         e->ra->reserve(e->W[0]->pf_batch_base());
@@ -5241,7 +5374,8 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
             ? q35_dflash::cache_lookup_rows(n, q35_dflash::kDflWin) : 0;
     }
 #endif
-    if (e->dk && cache_n && e->dk_prepare(ids, cache_n)) return QE_START_DISK;
+    const bool adaptive = !img_cnt && e->adaptive_scope();
+    if (e->dk && cache_n && e->dk_prepare(ids, cache_n, adaptive)) return QE_START_DISK;
     e->drain();
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
@@ -5249,8 +5383,11 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();
-    FE::Src s = cache_n ? e->best(ids, cache_n, false) : FE::Src{};
+    FE::Src s = cache_n ? e->best(ids, cache_n, false, adaptive) : FE::Src{};
     if (!e->budget && s.c && !s.live) s = FE::Src{};  // archive off: only a live sequence is reused
+    pf.adaptive_observe = adaptive;
+    const auto adaptive_source = adaptive ? e->memory_candidate(s) : kvadaptive::Candidate{};
+    if (adaptive) pf.adaptive_host_sample = e->full_host_sample(s);
     // The chosen Conv can leave the archive while a slot is acquired.
     // Keep just its old manifest path, not a dangling Conv pointer.
     const std::string reuse_path = e->dk_dedup && e->dk_dedup->smart_enabled() && s.c
@@ -5450,6 +5587,18 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     }
     if (!reuse_path.empty()) e->dk_note_reuse(reuse_path, ids, L, sk);
     if (warmed_source && L > 0) { ++e->dk_warm_hits; e->dk_warm_reused += L; }
+    if (adaptive) {
+        ++e->adaptive_starts;
+        if (!e->adaptive_model.memory_ready()) ++e->adaptive_bootstrap;
+        if (s.adjusted) ++e->adaptive_changes;
+        switch (adaptive_source.tier) {
+        case kvadaptive::Tier::Fresh: ++e->adaptive_fresh; break;
+        case kvadaptive::Tier::Live: ++e->adaptive_live; break;
+        case kvadaptive::Tier::Device: ++e->adaptive_device; break;
+        case kvadaptive::Tier::Host: ++e->adaptive_host; break;
+        case kvadaptive::Tier::Disk: break; // disk restore enters the host archive first
+        }
+    }
     e->last_reused = L;
     pf.reused = L;
     pf.copied = e->last_copied;
@@ -5663,6 +5812,17 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
     FE::Pf* pp = e->pf_of(slot);
     if (!pp) return 1;
     auto& pf = *pp;
+    // Measure only actual prefill calls, not queueing, disk or other scheduler
+    // work. A failed/partial prompt is never used to train the rate.
+    struct Measure {
+        FE::Pf& pf; int before; double start;
+        ~Measure() {
+            if (start >= 0. && pf.i > before) {
+                pf.adaptive_rows += pf.i-before;
+                pf.adaptive_compute_ms += FE::now_ms()-start;
+            }
+        }
+    } measure{pf,pf.i,pf.adaptive_observe ? FE::now_ms() : -1.};
     if (e->ppb) return ppb_more(e, pf, budget >= (1 << 30));
     if (e->cs != pf.slot) e->bind(pf.slot);
     {
@@ -6074,6 +6234,10 @@ int qe_start_finish_slot(void* p, int slot) {
         for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
             if (&*it == pp) { e->pfs.erase(it); break; }
         return -2;
+    }
+    if (pf.adaptive_observe && pf.i == n && pf.adaptive_rows == n-pf.reused) {
+        e->adaptive_model.observe_prefill(pf.adaptive_rows,pf.adaptive_compute_ms);
+        e->adaptive_model.observe_host(pf.adaptive_host_sample,pf.ms_restore);
     }
     if (pf.multi_end && e->k > 0) {  // the MTP chain continues from its prompt end (kept per slot by the shared batch)
         e->job = [&](int r) { e->W[r]->rmin_load(pf.slot); };
@@ -7746,6 +7910,20 @@ int qe_cache_prewarm_info(void* p, long long* out) {
     out[3] = e->dk_warm_done.load(); out[4] = e->dk_warm_loaded.load();
     out[5] = e->dk_warm_cancelled.load(); out[6] = e->dk_warm_failed.load();
     out[7] = e->dk_warm_hits.load(); out[8] = e->dk_warm_reused.load();
+    return 1;
+}
+// Scheduler thread only, like qe_archive_info / qe_conv_list. Separate ABI.
+int qe_adaptive_cache_info(void* p, double* out) {
+    FE* e = (FE*)p;
+    if (!e->adaptive_enabled || !out) return 0;
+    const auto& m = e->adaptive_model;
+    out[0] = m.prefill.per_ms*1000.; out[1] = m.host.per_ms*1000.; out[2] = m.disk.per_ms*1000.;
+    out[3] = m.prefill.samples; out[4] = m.host.samples; out[5] = m.disk.samples;
+    out[6] = e->adaptive_starts; out[7] = e->adaptive_changes; out[8] = e->adaptive_fresh;
+    out[9] = e->adaptive_live; out[10] = e->adaptive_device; out[11] = e->adaptive_host;
+    out[12] = e->adaptive_disk_reads; out[13] = e->adaptive_disk_skips; out[14] = e->adaptive_pressure;
+    out[15] = e->adaptive_wait_expired; out[16] = e->adaptive_bootstrap;
+    out[17] = m.memory_ready(); out[18] = m.disk_ready();
     return 1;
 }
 int qe_disk_policy_info(void* p, long long* out) {

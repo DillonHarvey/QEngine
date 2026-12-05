@@ -35,6 +35,7 @@ services:
       QE_PREWARM_TOKEN_MIB: "${QE_PREWARM_TOKEN_MIB:-16}"
       QE_PREWARM_TOKEN_MS: "${QE_PREWARM_TOKEN_MS:-250}"
       QE_PREWARM_KV_MIB: "${QE_PREWARM_KV_MIB:-2048}"
+      QE_ADAPTIVE_CACHE: "${QE_ADAPTIVE_CACHE:-0}" # experimental measured restore versus prefill selection
       QE_STEERING: "${QE_STEERING:-0}"   # steering: 0 off, 1 = included refusal_projection (Flash-Next), or a vector name
     ports:
       # all interfaces (the server has no API keys): QE_HOST_PORT=127.0.0.1:8080 publishes it on this machine only

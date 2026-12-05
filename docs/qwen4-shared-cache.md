@@ -169,6 +169,24 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_prew
 
 Workstation gate: seed the cache with real shared instructions/tools, persist and restart an unchanged build/model. Compare prewarm on/off with identical requests after idle startup and immediately during an in-flight warm read. Verify native cached token counts, cancellation, no pressure-induced speculative eviction, exact target output parity, real TTFT, disk I/O and RAM. Repeat with changed model/tokenizer/template, short prompts, steering and images. Native scheduler integration requires a CUDA build and has not been validated on GPU. Defer DFlash2 state persistence until the independent implementation is correct.
 
+## Adaptive cache loading (experimental)
+
+Enable `QE_ADAPTIVE_CACHE=1` on a rebuilt Qwen4 native library. The default is off. Scope is intentionally limited to single-slot TP with GPU-resident KV and a host archive; DFlash2 requires its existing experimental target-cache enablement. It applies only to unsteered text requests with no active, parked or prefilling sequence. Other models, multi-slot/pipeline serving, RAM-streamed KV, images, steering and parked-reply recovery keep the existing longest-prefix selection. No draft-state persistence or inference-kernel changes.
+
+The engine observes successful real prefill work (elapsed time inside prefill calls, not queue or disk wait), complete RAM-to-device archive restores, and successful checksummed disk reads (including completed prewarming). Samples are engine-local, not persisted or assumed portable across model/hardware restarts. Rates are clipped to limit single-sample outliers and exponentially smoothed. Two usable samples per rate are required: until prefill and host-copy rates are ready, memory selection is unchanged; disk selection additionally needs disk-read samples. No synthetic inference is used to obtain timings. The existing longest-prefix policy provides initial real measurements.
+
+Candidates must already pass existing contextual token, checkpoint, model/layout and steering checks. For memory, score fresh computation, live/device checkpoints, pinned prefixes and archived prefixes by discounted saved prefill time minus estimated copy overhead. A resident checkpoint needing an unmeasured archive sync is not a cost-ranked candidate; if it is the legacy winner, retain legacy selection. Full overlapping blob lengths conservatively estimate transfer cost; only complete copies train host bandwidth. For disk, evaluate up to four longest matching positions per compatible manifest, distinguish partial and whole archive reads, and charge the actual selected rank-local payload sizes plus host-copy estimates. Existing minimum additional checkpoint rows and native host budget remain gates. A disk read must beat the best estimated memory choice by a safety margin (at least 25 ms plus relative transfer uncertainty as implemented by the maximum of those thresholds). Host pressure skips optional disk consideration. A calibrated disk wait is limited to the smaller of the existing timeout and estimated incremental recomputation savings; an unfinished demand read may still finish asynchronously. These are estimates, not latency guarantees. Model math, actual restore verification, DFlash2's 2048-token tail replay bound, disk format and cache budgets are unchanged.
+
+Metrics at `/api/stats` -> `archives.adaptive`: measured/smoothed prefill tokens/s, aggregate host-copy MiB/s and disk-read MiB/s, sample counts/calibration state, starts and memory-source changes, actual selected memory tier (fresh/live/device checkpoint/host), disk reads admitted, eligible disk candidates skipped, pressure bypasses, adaptive wait expirations and bootstrap starts. Disk restores enter host archive before use, so disk admission does not itself count as a successful cache hit; actual response `cached_tokens` remains authoritative. Counters are run-local, not a promise of savings.
+
+CPU test:
+
+```bash
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_adaptive_unit.cpp -o /tmp/kv_adaptive_unit && /tmp/kv_adaptive_unit
+```
+
+Workstation gate: rebuild the native library; compare flag off/on on the same model, tokenizer, exact prompts, seed, context, TP settings, cache files and temperature. First establish deterministic target outputs; exercise live, RAM, disk and fresh cases, delayed SSD I/O, insufficient memory, prewarming and restart calibration. Capture estimated rates and actual TTFT, reused tokens and disk reads, p50/p95/p99 latency, and output parity. The one-rate-per-tier heuristic does not explicitly model all context-length/batch-size effects or GPU pool movement; tune only after real measurements. Keep off by default until verified. Persistent DFlash2 state work remains deferred.
+
 ## Validation gates
 
 ```bash

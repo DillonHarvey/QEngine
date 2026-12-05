@@ -114,6 +114,7 @@ int qe_num_disk_archives(void* e);
 int qe_disk_dedup_info(void* e, long long* out); // optional: {managed, reserved, logical, objects, manifests, saved} bytes/counts; 1 active
 int qe_disk_policy_info(void* e, long long* out); // optional: {smart, evictions, reclaimed_bytes, refusals, touches, hot}; 1 CAS active
 void qe_cache_prewarm_tick(void* e); // optional: scheduler idle only, non-waiting host restore
+int qe_adaptive_cache_info(void* e, double* out); // optional: 19 values, scheduler thread only, returns 1 if enabled
 int qe_cache_prewarm_info(void* e, long long* out); // optional 9 counters: limit, scheduled, attempts, completed, loaded, cancelled, failed, hits, reused
 int qe_disk_flush(void* e, double seconds);  // optional (Flash-Next): wait for the queued disk cache files; 1 = all written
 
