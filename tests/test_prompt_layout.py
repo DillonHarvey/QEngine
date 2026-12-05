@@ -145,6 +145,18 @@ class PromptLayoutTests(unittest.TestCase):
         with self.assertRaises(LayoutError):
             prepare_prompt_request(body, self.cache)
 
+    def test_anthropic_tool_names_match_conversion(self):
+        body = self.request(["rules"], tools=[{"name": "read", "function": {"name": "wrong"}},
+                                              {"name": "private"}])
+        body["qengine_prompt"]["shared_tool_names"] = ["read"]
+        _, layout = prepare_prompt_request(body, self.cache, anthropic=True)
+        ordered, shared = layout.order_tools([tool("private"), tool("read")])
+        self.assertEqual(ordered, [tool("read"), tool("private")])
+        self.assertEqual(shared, [tool("read")])
+        body["qengine_prompt"]["shared_tool_names"] = ["wrong"]
+        with self.assertRaises(LayoutError):
+            prepare_prompt_request(body, self.cache, anthropic=True)
+
     def test_verified_common_prefix_across_agents(self):
         shared = "Stable instruction " * 1000
         planner = PrefixPlanner()

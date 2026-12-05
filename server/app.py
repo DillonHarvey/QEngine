@@ -4402,6 +4402,8 @@ def build_app(gen: Generator, args):
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
                                   **({"layout": layout} if layout is not None else {}))
+        except ContentError as ex:
+            return content_error_response(ex, for_request=True)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
                                 status_code=400)
@@ -4585,6 +4587,8 @@ def build_app(gen: Generator, args):
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
             ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw,
                                 **({"layout": layout} if layout is not None else {}))
+        except ContentError as ex:
+            return content_error_response(ex, anthropic=True, for_request=True)
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
@@ -4639,6 +4643,8 @@ def build_app(gen: Generator, args):
             ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
                                   **({"layout": layout} if layout is not None else {}))
+        except ContentError as ex:
+            return content_error_response(ex, anthropic=True, for_request=True)
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)

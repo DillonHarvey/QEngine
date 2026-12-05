@@ -48,23 +48,27 @@ class PromptLayout:
     has_agent: bool
     shared_tool_names: tuple | None
 
-    def order_tools(self, tools):
+    def order_tools(self, tools, *, anthropic=False):
         """Partition the already canonicalized list, without adding any tools."""
         if self.shared_tool_names is None:
             return tools, tools
         if tools is not None and not isinstance(tools, list):
             raise LayoutError("tools must be a list when shared_tool_names is used")
+        def name_of(tool):
+            # Anthropic conversion reads the top-level name, never function.name.
+            return (tool.get("name") if isinstance(tool, dict) else None) if anthropic else _tool_name(tool)
+
         named = {}
         for tool in tools or []:
-            name = _tool_name(tool)
+            name = name_of(tool)
             if not isinstance(name, str) or not name or name in named:
                 raise LayoutError("shared_tool_names requires unique, nonempty tool names")
             named[name] = tool
         wanted = set(self.shared_tool_names)
         if not wanted.issubset(named):
             raise LayoutError("shared_tool_names contains a tool not available in this request")
-        shared = [t for t in tools or [] if _tool_name(t) in wanted]
-        private = [t for t in tools or [] if _tool_name(t) not in wanted]
+        shared = [t for t in tools or [] if name_of(t) in wanted]
+        private = [t for t in tools or [] if name_of(t) not in wanted]
         return shared + private, shared
 
 
@@ -117,7 +121,7 @@ def prepare_prompt_request(body, cache, anthropic=False, enabled=True):
     except UnicodeError as ex:
         raise LayoutError("instructions must be valid UTF-8") from ex
     layout = PromptLayout(common, bool(agent), names)
-    layout.order_tools(result.get("tools"))  # reject ambiguous grouping before generation
+    layout.order_tools(result.get("tools"), anthropic=anthropic)  # validate names before conversion
     if anthropic:
         result["system"] = full
     else:
