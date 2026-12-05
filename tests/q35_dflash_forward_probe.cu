@@ -17,15 +17,18 @@ template<class T> struct Managed {
     ~Managed() { if (p) (void)cudaFree(p); }
 };
 int main(int argc,char** argv) {
-    if (argc!=2) {
-        std::fprintf(stderr,"usage: q35_dflash_forward_probe /path/to/model.safetensors\n");
+    if (argc!=2 && argc!=3) {
+        std::fprintf(stderr,"usage: q35_dflash_forward_probe /path/to/model.safetensors [bf16|int8]\n");
         return 2;
     }
     try {
         CUDA_CHECK(cudaSetDevice(0));
         SafeTensors weights;
         weights.open(argv[1]);
-        df::Drafter d(weights,0,nullptr);
+        const auto precision=df::parse_precision(argc==3?argv[2]:"bf16");
+        df::Drafter d(weights,0,nullptr,precision);
+        if (d.weight_bytes()!=df::expected_weight_bytes(precision))
+            throw std::runtime_error("unexpected drafter weight allocation");
         constexpr int H=df::kDflHid,B=df::kDflBlock,M=df::kDflDrafts;
         constexpr int N=19,V=df::kDflVocab;
         Managed<bf16> features(N*df::kDflTaps*H), embeddings(B*H), out(M*H);
@@ -64,8 +67,8 @@ int main(int argc,char** argv) {
         if (std::memcmp(out.p,first.data(),first.size()*sizeof(bf16))!=0 ||
             std::memcmp(tokens.p,first_tokens.data(),first_tokens.size()*sizeof(int))!=0)
             throw std::runtime_error("reset/replay mismatch");
-        std::printf("Q35 standalone BF16 forward smoke passed; weights=%zu allocated=%zu energy=%f\n",
-                    d.weight_bytes(),d.allocated_bytes(),energy);
+        std::printf("Q35 standalone %s forward smoke passed; weights=%zu allocated=%zu energy=%f\n",
+                    df::precision_name(precision),d.weight_bytes(),d.allocated_bytes(),energy);
         std::printf("proposals:");
         for (int j=0;j<B;++j) std::printf(" %d",tokens.p[j]);
         std::puts("");

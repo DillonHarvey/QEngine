@@ -8,7 +8,7 @@
 
 namespace q35_dflash {
 
-// Diagnostic adapter: rank 0 owns a standalone BF16 drafter. Either keep
+// Diagnostic adapter: rank 0 owns a standalone BF16 or mixed INT8 drafter. Either keep
 // an exact full BF16 diagnostic head, or borrow the target workers' existing
 // quantized head shards. Load before the workers' memory planning. The target supplies
 // captured mixed attention features through the caller-owned tap buffer.
@@ -16,7 +16,8 @@ namespace q35_dflash {
 class TargetProbe {
 public:
     TargetProbe(int device, const SafeTensors& target, const std::string& draft_file,
-                int max_rows, bool reuse_target_head = false);
+                int max_rows, bool reuse_target_head = false,
+                Precision precision = Precision::bf16);
     ~TargetProbe();
     TargetProbe(const TargetProbe&) = delete;
     TargetProbe& operator=(const TargetProbe&) = delete;

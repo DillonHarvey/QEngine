@@ -1,19 +1,21 @@
 #pragma once
 #include "dflash_q35_kernels.cuh"
+#include "dflash_q35_precision.h"
 #include "../safetensors.h"
 #include <cstddef>
 #include <memory>
 
 namespace q35_dflash {
 
-// Standalone, replicated BF16 Q35 drafter. Deliberately not connected to the
+// Standalone Q35 drafter (BF16 or mixed INT8/BF16). Deliberately not connected to the
 // serving scheduler until reference and GPU tests pass. One context ring,
 // one CUDA device and caller-owned stream; not thread-safe. Stream and
 // device context must outlive this object. Inputs/outputs below are device
 // pointers; enqueue in the same stream, synchronize before host inspection.
 class Drafter {
 public:
-    Drafter(const SafeTensors& weights, int device, cudaStream_t stream);
+    Drafter(const SafeTensors& weights, int device, cudaStream_t stream,
+            Precision precision = Precision::bf16);
     ~Drafter();
     Drafter(const Drafter&) = delete;
     Drafter& operator=(const Drafter&) = delete;

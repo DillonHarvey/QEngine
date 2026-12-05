@@ -54,6 +54,13 @@
 - Rank-local top-64 pairs use the actual vocabulary maps (validated once). Host merges global top-16; the new selector interface accepts premerged candidate pairs on device. The CPU bridge still transfers hidden rows and candidate lists through host RAM and synchronizes. It is not the final GPU-native TP gather and it does not guarantee the same proposals as the full BF16 head (screening, quantization and rounding can change candidate sets). Target verification remains unchanged.
 - Candidate merge CPU oracle: 211 passing cases in milestone 4a. Reused-head CUDA wiring not compiled or run. Run the exact same prompt with --dflash2-head bf16 and --dflash2-head reuse; both must pass independent greedy parity and record acceptance/latency, allocations and any numerical differences. Default and serving paths remain unchanged.
 
+## Milestone 4c — mixed INT8 drafter projections (implemented; CUDA pending)
+- Added --dflash2-precision int8 (default bf16) and optional precision argument to q35_dflash_forward_probe. Reuses the existing QEngine W8 group-128 quantizer and packed GEMV implementation, converting the downloaded BF16 checkpoint at load without producing or redistributing a new checkpoint.
+- Quantizes context FC, Q/K/V/O and MLP gate/up/down. Keeps dynamic-convolution projections, base kernels, norms, selector projection and both codebooks in BF16. Activations and draft KV are unchanged. Target-model weights, head verifier, acceptance and rollback semantics are unchanged.
+- Raw persistent drafter weights: BF16 790,317,568 bytes; mixed INT8/BF16 537,430,528 bytes including BF16 group scales, saving 252,887,040 bytes (32.0%). Separate allocation, scratch and KV costs remain; the constructor checks actual weight allocations against this accounting.
+- Compiled/ran CPU precision unit test: g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_precision_unit.cpp -o /tmp/q35_dflash_precision_unit && /tmp/q35_dflash_precision_unit. 20 cases passed; exact local-tested blob hashes verified. The quantization kernel, CUDA forward and actual acceptance impact have not been run.
+- Hardware A/B: first BF16 exact-head probe, then reused-head BF16, then reused-head INT8; all compare against target greedy baseline. Check accepted draft ratio, time per stage, actual allocated bytes and total verified output throughput. Do not assume 32% less weight memory translates to 32% speedup; INT8 may reduce acceptance.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.
@@ -93,3 +100,13 @@ python tools/check_q35_dflash.py /path/to/drafter
 FLASH_PAR=tp FLASH_CP=0 ./build/flash_run_q35 --model /path/to/qengine-q35 --dev 0,1 --ctx 8192 --ids @/path/to/prompt-ids.txt --gen 64 --k 0 --dflash2-probe /path/to/drafter/model.safetensors --dflash2-taps /tmp/q35-taps.bin
 ```
 The IDs file contains comma-separated token IDs from the actual target tokenizer. Repeat with --dev 0 and --dflash2-tap-offset 0 where useful. Stop the existing inference process before launching a separate GPU probe. Do not enable in normal serving until reference and hardware gates pass.
+
+## Additional Stage 4 tests (after baseline CUDA gates)
+```sh
+cmake --build build --target q35_dflash_precision_unit q35_dflash_candidates_unit q35_dflash_forward_probe flash_run_q35
+ctest --test-dir build -R '^q35_dflash_(precision|candidates)_unit$' --output-on-failure
+./build/q35_dflash_forward_probe /path/to/drafter/model.safetensors int8
+# Append these flags to the same real-target probe command, independently:
+# --dflash2-head reuse --dflash2-precision bf16
+# --dflash2-head reuse --dflash2-precision int8
+```

@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
 #ifdef QE_Q35
-    std::string df_probe_path, df_taps_path, df_head_mode;
+    std::string df_probe_path, df_taps_path, df_head_mode, df_precision_mode;
     int df_tap_offset = 1;
 #endif
     for (int i = 1; i < argc; i++) {
@@ -126,12 +126,13 @@ int main(int argc, char** argv) {
         else if (a == "--k") kdraft = std::stoi(nxt());
         else if (a == "--ids-file") ids_file = nxt();
         else if (a == "--cold") cold_file = nxt();
-        else if (a == "--dflash2-probe" || a == "--dflash2-taps" || a == "--dflash2-tap-offset" || a == "--dflash2-head") {
+        else if (a == "--dflash2-probe" || a == "--dflash2-taps" || a == "--dflash2-tap-offset" || a == "--dflash2-head" || a == "--dflash2-precision") {
 #ifdef QE_Q35
             if (i + 1 >= argc) { fprintf(stderr, "%s requires a value\n", a.c_str()); return 2; }
             if (a == "--dflash2-probe") df_probe_path = nxt();
             else if (a == "--dflash2-taps") df_taps_path = nxt();
             else if (a == "--dflash2-head") df_head_mode = nxt();
+            else if (a == "--dflash2-precision") df_precision_mode = nxt();
             else df_tap_offset = std::stoi(nxt());
 #else
             fprintf(stderr, "%s requires flash_run_q35\n", a.c_str()); return 2;
@@ -203,9 +204,13 @@ int main(int argc, char** argv) {
     // half (the peer half staged per batch from the peer rank's VRAM); FLASH_CP_HOLD_GB kept free for it during the TP load
     const int cpmode = ncards == 2 && pps.par == flash_pp::Par::TP ? env_int("FLASH_CP", 0) : 0;
 #ifdef QE_Q35
-    if ((!df_taps_path.empty() || !df_head_mode.empty()) && df_probe_path.empty()) {
-        fprintf(stderr, "--dflash2-taps / --dflash2-head require --dflash2-probe\n"); return 2;
+    if ((!df_taps_path.empty() || !df_head_mode.empty() || !df_precision_mode.empty()) && df_probe_path.empty()) {
+        fprintf(stderr, "--dflash2-taps / --dflash2-head / --dflash2-precision require --dflash2-probe\n"); return 2;
     }
+    if (df_precision_mode.empty()) df_precision_mode = "bf16";
+    q35_dflash::Precision df_precision;
+    try { df_precision = q35_dflash::parse_precision(df_precision_mode); }
+    catch (const std::exception& e) { fprintf(stderr,"%s\n",e.what()); return 2; }
     if (df_head_mode.empty()) df_head_mode = "bf16";
     if (df_head_mode != "bf16" && df_head_mode != "reuse") {
         fprintf(stderr, "--dflash2-head must be bf16 or reuse\n"); return 2;
@@ -290,9 +295,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<q35_dflash::TargetProbe> df_probe;
     if (!df_probe_path.empty()) {
         try {
-            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP, df_head_mode=="reuse");
-            printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + scratch%s), head=%s, tap offset %d\n",
-                   devs[0], df_probe->allocated_bytes()/1e9, df_head_mode=="bf16"?" + BF16 head":"", df_head_mode.c_str(), df_tap_offset);
+            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP, df_head_mode=="reuse", df_precision);
+            printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + scratch%s), head=%s, precision=%s, tap offset %d\n",
+                   devs[0], df_probe->allocated_bytes()/1e9, df_head_mode=="bf16"?" + BF16 head":"", df_head_mode.c_str(), q35_dflash::precision_name(df_precision), df_tap_offset);
         } catch (const std::exception& e) {
             fprintf(stderr, "DFlash2 probe load failed: %s\n", e.what()); return 1;
         }

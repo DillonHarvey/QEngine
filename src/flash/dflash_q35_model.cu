@@ -1,6 +1,6 @@
-// Correctness-first standalone Qwen4 DFlash2 BF16 path.
+// Correctness-first Qwen4 DFlash2, with optional INT8 dense projections.
 // No server flag enables this until reference parity and target-state
-// integration have been validated. Reuses QEngine's W16 packed GEMVs.
+// integration have been validated. Reuses QEngine's W16/W8 packed GEMVs.
 #include "dflash_q35_model.h"
 #include "../kernels/gemv.cuh"
 #include <algorithm>
@@ -16,7 +16,8 @@ namespace {
 constexpr int H = kDflHid, I = kDflInter, B = kDflBlock, M = kDflDrafts;
 constexpr int Q = kDflNq * kDflHd, K = kDflNkv * kDflHd, QKV = Q + 2 * K;
 constexpr int C = 8;  // context projection chunk, bounded independently of prompt length
-constexpr size_t EXPECTED_BYTES = 790317568;
+static_assert(H==2048 && I==6144 && Q==2048 && K==256 && kDflLayers==5 && kDflTaps==5,
+              "update the precision payload accounting for changed dimensions");
 
 void cuda_ok(cudaError_t rc, const char* what) {
     if (rc != cudaSuccess)
@@ -106,16 +107,17 @@ void round_projection(float* data, int n, cudaStream_t s) {
 
 struct Drafter::Impl {
     struct Layer {
-        W16 q, k, v, o, gate, up, down, akp, mkp;
+        Lin q, k, v, o, gate, up, down, akp, mkp;
         const bf16 *in_ln = nullptr, *post_ln = nullptr, *qn = nullptr, *kn = nullptr;
         const bf16 *acb = nullptr, *mcb = nullptr;
     };
     int device;
     cudaStream_t stream;
+    Precision precision;
     std::vector<void*> allocations;
     size_t bytes = 0, weights_bytes = 0;
     std::array<Layer, kDflLayers> layers{};
-    W16 fc, selector;
+    Lin fc, selector;
     const bf16 *hidden_norm = nullptr, *norm = nullptr, *pred_cb = nullptr, *succ_cb = nullptr;
     float* inv = nullptr;
     DflRing ring_host{};
@@ -128,7 +130,7 @@ struct Drafter::Impl {
     bf16 *att = nullptr, *act = nullptr, *ctx = nullptr, *pc = nullptr, *sc = nullptr;
     int* cand = nullptr;
 
-    Impl(int dev, cudaStream_t s) : device(dev), stream(s) {}
+    Impl(int dev, cudaStream_t s, Precision p) : device(dev), stream(s), precision(p) {}
     ~Impl() {
         int previous = -1;
         (void)cudaGetDevice(&previous);
@@ -162,15 +164,26 @@ struct Drafter::Impl {
         cuda_ok(cudaMemcpyAsync(p, t.data, t.nbytes, cudaMemcpyHostToDevice, stream), "weight upload");
         return p;
     }
-    W16 matrix(const SafeTensors& st, const std::string& name, int n, int k) {
+    Lin matrix(const SafeTensors& st, const std::string& name, int n, int k, bool keep_bf16=false) {
         const TensorInfo& t = tensor(st, name, {n,k});
         Temporary tmp(t.nbytes);
         cuda_ok(cudaMemcpyAsync(tmp.p, t.data, t.nbytes, cudaMemcpyHostToDevice, stream), "matrix upload");
-        auto* packed = alloc<uint4>(w16_bytes(n,k) / sizeof(uint4));
-        repack_w16(static_cast<const bf16*>(tmp.p), n, k, packed, stream);
-        cuda_ok(cudaGetLastError(), "matrix repack launch");
-        cuda_ok(cudaStreamSynchronize(stream), "matrix repack");
-        return W16{packed,n,k};
+        Lin result{};
+        if (precision == Precision::int8 && !keep_bf16) {
+            if (n%16 || k%128) throw std::runtime_error("unsupported Q35 W8 matrix shape: "+name);
+            auto* packed = alloc<uint4>(w8_qbytes(n,k)/sizeof(uint4));
+            auto* scales = alloc<bf16>(w4_sbytes(n,k)/sizeof(bf16));
+            quantize_w8(static_cast<const bf16*>(tmp.p),n,k,packed,scales,stream);
+            result.q8 = W8{packed,scales,n,k};
+            result.is8 = true;
+        } else {
+            auto* packed = alloc<uint4>(w16_bytes(n,k)/sizeof(uint4));
+            repack_w16(static_cast<const bf16*>(tmp.p),n,k,packed,stream);
+            result.f = W16{packed,n,k};
+        }
+        cuda_ok(cudaGetLastError(), "matrix pack/quantize launch");
+        cuda_ok(cudaStreamSynchronize(stream), "matrix pack/quantize");
+        return result;
     }
     void load(const SafeTensors& st) {
         schema(st);
@@ -178,7 +191,7 @@ struct Drafter::Impl {
         fc = matrix(st, "fc.weight", H, kDflTaps*H);
         hidden_norm = raw(st, "hidden_norm.weight", {H});
         norm = raw(st, "norm.weight", {H});
-        selector = matrix(st, "candidate_selector.hidden_projection.weight", kDflRank,H);
+        selector = matrix(st, "candidate_selector.hidden_projection.weight", kDflRank,H,true);
         pred_cb = raw(st, "candidate_selector.predecessor_codebook", {kDflVocab,kDflRank});
         succ_cb = raw(st, "candidate_selector.successor_codebook", {kDflVocab,kDflRank});
         for (int l = 0; l < kDflLayers; ++l) {
@@ -197,11 +210,11 @@ struct Drafter::Impl {
             a.down = matrix(st,p+"mlp.down_proj.weight",H,I);
             a.acb = raw(st,p+"attention_conv.base_kernel",{2,2,H});
             a.mcb = raw(st,p+"mlp_conv.base_kernel",{2,2,H});
-            a.akp = matrix(st,p+"attention_conv.kernel_projection.weight",kDflKp,H);
-            a.mkp = matrix(st,p+"mlp_conv.kernel_projection.weight",kDflKp,H);
+            a.akp = matrix(st,p+"attention_conv.kernel_projection.weight",kDflKp,H,true);
+            a.mkp = matrix(st,p+"mlp_conv.kernel_projection.weight",kDflKp,H,true);
         }
         weights_bytes = bytes;
-        if (weights_bytes != EXPECTED_BYTES) throw std::runtime_error("Q35 DFlash2 loaded weight size mismatch");
+        if (weights_bytes != expected_weight_bytes(precision)) throw std::runtime_error("Q35 DFlash2 loaded weight size mismatch");
         inv = alloc<float>(kDflHd/2);
         std::array<float,kDflHd/2> frequencies{};
         for (int j=0; j<kDflHd/2; ++j)
@@ -238,13 +251,13 @@ struct Drafter::Impl {
         // absolute positions, so a long prefill never grows the ring.
         for (int r=std::max(0,count-kDflWin); r<count; r+=C) {
             const int m=std::min(C,count-r);
-            gemv_w16(fc,features+size_t(r)*kDflTaps*H,kDflTaps*H,y,H,m,stream);
+            gemv(fc,features+size_t(r)*kDflTaps*H,kDflTaps*H,y,H,m,stream);
             round_projection(y,m*H,stream);
             dfl_rms(y,H,hidden_norm,m,kDflNormEps,ctx,stream);
             for (int l=0; l<kDflLayers; ++l) {
                 const Layer& a=layers[l];
-                gemv_w16(a.k,ctx,H,kvp,2*K,m,stream);
-                gemv_w16(a.v,ctx,H,kvp+K,2*K,m,stream);
+                gemv(a.k,ctx,H,kvp,2*K,m,stream);
+                gemv(a.v,ctx,H,kvp+K,2*K,m,stream);
                 round_projection(kvp,m*2*K,stream);
                 dfl_kv_ctx(kvp,a.kn,inv,pos,r,m,kDflNormEps,ring,l,l==kDflLayers-1,stream);
             }
@@ -255,25 +268,25 @@ struct Drafter::Impl {
         bf_to_float<<<(B*H+255)/256,256,0,stream>>>(embeddings,x,B*H);
         for (const Layer& a: layers) {
             dfl_rms(x,H,a.in_ln,B,kDflNormEps,h,stream);
-            gemv_w16(a.akp,h,H,dyn,kDflKp,B,stream);
+            gemv(a.akp,h,H,dyn,kDflKp,B,stream);
             dfl_conv(nullptr,h,dyn,0,a.acb,B,hc,nullptr,stream);
-            gemv_w16(a.q,hc,H,proj,QKV,B,stream);
-            gemv_w16(a.k,hc,H,proj+Q,QKV,B,stream);
-            gemv_w16(a.v,hc,H,proj+Q+K,QKV,B,stream);
+            gemv(a.q,hc,H,proj,QKV,B,stream);
+            gemv(a.k,hc,H,proj+Q,QKV,B,stream);
+            gemv(a.v,hc,H,proj+Q+K,QKV,B,stream);
             round_projection(proj,B*QKV,stream);
             dfl_qkv_block(proj,a.qn,a.kn,inv,pos,B,kDflNormEps,q,kb,vb,stream);
             dfl_attn(q,kb,vb,ring,int(&a-layers.data()),pos,work,att,stream);
-            gemv_w16(a.o,att,Q,ov,H,B,stream);
+            gemv(a.o,att,Q,ov,H,B,stream);
             dfl_conv(ov,nullptr,dyn,1,a.acb+2*H,B,nullptr,x,stream);
             round_projection(x,B*H,stream);
 
             dfl_rms(x,H,a.post_ln,B,kDflNormEps,h,stream);
-            gemv_w16(a.mkp,h,H,dyn,kDflKp,B,stream);
+            gemv(a.mkp,h,H,dyn,kDflKp,B,stream);
             dfl_conv(nullptr,h,dyn,0,a.mcb,B,hc,nullptr,stream);
-            gemv_w16(a.gate,hc,H,gate,I,B,stream);
-            gemv_w16(a.up,hc,H,up,I,B,stream);
+            gemv(a.gate,hc,H,gate,I,B,stream);
+            gemv(a.up,hc,H,up,I,B,stream);
             swiglu_bf16<<<(B*I+255)/256,256,0,stream>>>(gate,up,act,B*I);
-            gemv_w16(a.down,act,I,ov,H,B,stream);
+            gemv(a.down,act,I,ov,H,B,stream);
             dfl_conv(ov,nullptr,dyn,1,a.mcb+2*H,B,nullptr,x,stream);
             round_projection(x,B*H,stream);
         }
@@ -281,8 +294,8 @@ struct Drafter::Impl {
     }
 };
 
-Drafter::Drafter(const SafeTensors& weights,int device,cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(device,stream)) { impl_->load(weights); }
+Drafter::Drafter(const SafeTensors& weights,int device,cudaStream_t stream,Precision precision)
+    : impl_(std::make_unique<Impl>(device,stream,precision)) { impl_->load(weights); }
 Drafter::~Drafter()=default;
 size_t Drafter::weight_bytes() const { return impl_->weights_bytes; }
 size_t Drafter::allocated_bytes() const { return impl_->bytes; }
@@ -324,7 +337,7 @@ void Drafter::select_from_candidates(const bf16* hidden,const float* pairs,
     auto& d=*impl_;
     dfl_set_block_tokens(out_tokens,anchor,d.stream);
     dfl_topk_merge(pairs,1,M,d.unary,d.cand,d.stream);
-    gemv_w16(d.selector,hidden,H,d.hp,kDflRank,M,d.stream);
+    gemv(d.selector,hidden,H,d.hp,kDflRank,M,d.stream);
     dfl_cb_fetch(d.pred_cb,d.succ_cb,out_tokens,d.cand,M,d.pc,d.sc,kDflVocab,d.stream);
     dfl_select(d.unary,d.cand,d.hp,d.pc,d.sc,M,out_tokens,kDflVocab,d.stream);
     cuda_ok(cudaGetLastError(),"selector launch");

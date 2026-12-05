@@ -37,6 +37,7 @@ __global__ void round_logits(float* logits, size_t n) {
 struct TargetProbe::Impl {
     int device, max_rows, next_pos = 0;
     bool reuse_head;
+    Precision precision;
     cudaStream_t stream = nullptr;
     std::vector<void*> allocations;
     size_t bytes = 0;
@@ -48,7 +49,8 @@ struct TargetProbe::Impl {
     float* merged = nullptr;
     int *position = nullptr, *seed = nullptr, *tokens = nullptr;
 
-    Impl(int dev, int rows, bool reuse) : device(dev), max_rows(rows), reuse_head(reuse) {}
+    Impl(int dev, int rows, bool reuse, Precision p)
+        : device(dev), max_rows(rows), reuse_head(reuse), precision(p) {}
     ~Impl() {
         int old = -1;
         (void)cudaGetDevice(&old);
@@ -84,7 +86,7 @@ struct TargetProbe::Impl {
         {
             SafeTensors draft;
             draft.open(path);
-            drafter = std::make_unique<Drafter>(draft,device,stream);
+            drafter = std::make_unique<Drafter>(draft,device,stream,precision);
         }
         // Row-tile packing is independent across consecutive 16-row groups.
         // Stage at most 16 MiB of raw BF16 at a time rather than a second
@@ -123,8 +125,8 @@ struct TargetProbe::Impl {
 };
 
 TargetProbe::TargetProbe(int device,const SafeTensors& target,const std::string& draft_file,int max_rows,
-                         bool reuse_target_head)
-    : impl_(std::make_unique<Impl>(device,max_rows,reuse_target_head)) {
+                         bool reuse_target_head,Precision precision)
+    : impl_(std::make_unique<Impl>(device,max_rows,reuse_target_head,precision)) {
     impl_->initialize(target,draft_file);
 }
 TargetProbe::~TargetProbe() = default;
