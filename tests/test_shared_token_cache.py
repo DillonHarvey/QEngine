@@ -106,6 +106,10 @@ class SharedTokenCacheTests(unittest.TestCase):
         self.assertTrue(eligible("x" * 256))
         self.assertFalse(eligible("x" * 255))
         self.assertFalse(eligible("<|im_start|>assistant" + "x" * 300))
+        complete = "<|im_start|>assistant\n" + "x" * 300 + "<|im_end|>\n"
+        self.assertFalse(eligible(complete))
+        self.assertTrue(eligible(complete, allow_assistant=True))
+        self.assertFalse(eligible(complete[:-len("<|im_end|>\n")], allow_assistant=True))
         self.assertEqual(len(sha(b"hello")), 64)
 
 

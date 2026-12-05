@@ -1,6 +1,8 @@
 """CPU-only generated replay tests: no CUDA, model or tokenizers dependency."""
 import hashlib
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,8 +47,8 @@ class GeneratedReplayTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def make(self, ns="tok-v1", **limits):
-        store = SharedTokenCache(self.root, ns, 100)
+    def make(self, ns="tok-v1", store_limits=None, **limits):
+        store = SharedTokenCache(self.root, ns, 100, **(store_limits or {}))
         self.addCleanup(store.close)
         return GeneratedTurnReplay(store, TOK, MARKS, 1, END, {2, 7}, **limits)
 
@@ -105,15 +107,65 @@ class GeneratedReplayTests(unittest.TestCase):
             b.store.db.execute("UPDATE entries SET payload=?,digest=? WHERE key=?", (wrong, sha(wrong), key))
         c = self.make()
         self.assertIsNone(c.get(self.prefix(c), SEG))
+        self.assertEqual(c.store.stats()["generated_hits"], 0)
+        self.assertEqual(c.store.stats()["generated_invalid"], 1)
         d = self.make("new-tokenizer")
         self.assertIsNone(d.get(self.prefix(d), SEG))
 
     def test_invalid_and_abandoned_boundaries(self):
         a = self.make()
-        for out in ([], [1], [2], [7], [20]):
+        for out in ([], [1], [2], [7], [20], [99]):
             self.assertFalse(a.remember(BEFORE + HEAD, out))
         self.assertFalse(a.remember(BEFORE, OUT))
         self.assertIsNone(a.get(self.prefix(a), SEG))
+
+    def test_abrupt_process_exit_after_commit(self):
+        # A completed SQLite transaction must outlive a fresh process, not
+        # merely a reopened object. No graceful cache close is performed.
+        code = """
+import os, sys
+from test_generated_turn_cache import TOK, MARKS, BEFORE, HEAD, OUT, END
+from generated_turn_cache import GeneratedTurnReplay
+from shared_token_cache import SharedTokenCache
+s = SharedTokenCache(sys.argv[1], 'tok-v1', 100)
+r = GeneratedTurnReplay(s, TOK, MARKS, 1, END, {2, 7})
+os._exit(0 if r.remember(BEFORE + HEAD, OUT) else 1)
+"""
+        subprocess.run([sys.executable, "-c", code, str(self.root)],
+                       cwd=Path(__file__).resolve().parent, check=True, timeout=30)
+        replay = self.make()
+        self.assertEqual(replay.get(self.prefix(replay), SEG), HEAD + OUT + END)
+
+    def test_tool_call_and_multi_turn_chain(self):
+        call = [10, 4, 21, 5, 16, 6]
+        first = HEAD + call + END
+        second_before = BEFORE + first + [1, 17, 19, 2, 9]
+        a = self.make()
+        self.assertTrue(a.remember(BEFORE + HEAD, call))
+        self.assertTrue(a.remember(second_before + HEAD, OUT))
+        b = self.make()
+        h = self.prefix(b)
+        got = b.get(h, TOK.decode(first))
+        self.assertEqual(got, first)
+        b.advance(h, got)
+        b.advance(h, [1, 17, 19, 2, 9])
+        self.assertEqual(b.get(h, SEG), HEAD + OUT + END)
+        self.assertIsNone(b.get(self.prefix(b, second_before[:-2]), SEG))
+
+    def test_budget_and_unavailable_store_fallback(self):
+        limits = dict(db_limit=1 << 20, payload_limit=900)
+        a = self.make(store_limits=limits)
+        self.assertTrue(a.remember(BEFORE + HEAD, OUT))
+        for i in range(4):
+            self.assertTrue(a.store.put_segment(str(i), [i] * 100))
+        b = self.make(store_limits=limits)
+        self.assertLessEqual(b.store.stats()["logical_bytes"], 900)
+        self.assertIsNone(b.get(self.prefix(b), SEG))
+        # The closed connection is an unavailable cache; valid chat must
+        # continue using ordinary tokenization rather than raising.
+        b.store.close()
+        self.assertIsNone(b.get(self.prefix(b), SEG))
+        self.assertFalse(b.remember(BEFORE + HEAD, OUT))
 
     def test_ram_bound_and_incremental_prefix(self):
         a = self.make(max_tokens=15, max_entries=1)

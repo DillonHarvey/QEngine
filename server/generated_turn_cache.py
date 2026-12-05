@@ -60,7 +60,7 @@ def ids_key(prefix_digest, ids, tok, atoms):
             yield False, tok.decode(run, skip_special_tokens=False)
     try:
         return _key(prefix_digest, events())
-    except (UnicodeError, ValueError, OverflowError, TypeError):
+    except (UnicodeError, ValueError, OverflowError, TypeError, KeyError, RuntimeError):
         return None
 
 
@@ -128,8 +128,13 @@ class GeneratedTurnReplay:
         ids = self.store.get_generated(key)
         # Validate the payload against the lookup, not just its disk checksum.
         # A swapped/corrupt row or mismatched marker cannot be replayed.
-        if not ids or ids_key(before, ids, self.tok, self.atoms) != key:
+        if not ids:
+            self.store.note_generated_disk_lookup()
             return None
+        if ids_key(before, ids, self.tok, self.atoms) != key:
+            self.store.note_generated_disk_lookup(invalid=True)
+            return None
+        self.store.note_generated_disk_lookup(tokens=len(ids))
         self._retain(key, ids)
         return ids
 
@@ -143,13 +148,13 @@ class GeneratedTurnReplay:
             return False
         start = len(prompt) - prompt[-16:][::-1].index(self.im_start) - 1
         head = list(prompt[start:])
-        if not self.tok.decode(head, skip_special_tokens=False).startswith(START):
+        try:
+            if not self.tok.decode(head, skip_special_tokens=False).startswith(START):
+                return False
+            before = hashlib.sha256(pack_ids(prompt[:start])).digest()
+        except (ValueError, OverflowError, TypeError, KeyError, RuntimeError):
             return False
         ids = head + list(out) + self.end
-        try:
-            before = hashlib.sha256(pack_ids(prompt[:start])).digest()
-        except (ValueError, OverflowError, TypeError):
-            return False
         key = ids_key(before, ids, self.tok, self.atoms)
         if key is None:
             return False

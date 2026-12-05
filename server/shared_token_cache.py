@@ -40,11 +40,14 @@ def namespace(tokenizer_json, tokenizer_version, template_bytes, seg_mark, marke
     return h.hexdigest()
 
 
-def eligible(segment):
-    # Never store assistant segments: the existing generated-turn cache can
-    # deliberately substitute actual sampled IDs instead of re-tokenized text.
+def eligible(segment, allow_assistant=False):
+    # Only the context-bound generated replay path keeps sampled IDs out of
+    # the ordinary segment index. It can safely cache *normal tokenization*
+    # of complete assistant history on a generated replay miss.
     # Skip tiny segments: the disk round trip may cost more than tokenizing.
-    return len(segment) >= 256 and not segment.startswith("<|im_start|>assistant")
+    assistant = segment.startswith("<|im_start|>assistant")
+    return len(segment) >= 256 and (not assistant or
+           (allow_assistant and segment.endswith("<|im_end|>\n")))
 
 
 def pack_ids(ids):
@@ -95,7 +98,8 @@ class SharedTokenCache:
                              toolset_hits=0, toolset_misses=0, write_failures=0,
                              generated_hits=0, generated_misses=0, generated_tokens_loaded=0,
                              generated_ram_hits=0, generated_ram_tokens=0,
-                             generated_saved=0, generated_conflicts=0, generated_write_skips=0)
+                             generated_saved=0, generated_conflicts=0, generated_write_skips=0,
+                             generated_invalid=0)
         self.db = sqlite3.connect(str(self.path), timeout=0.1, check_same_thread=False)
         try:
             self.db.execute("PRAGMA journal_mode=DELETE")
@@ -232,12 +236,15 @@ class SharedTokenCache:
 
     def get_generated(self, key):
         data = self._read(self.generated_ns, key)
-        ids = unpack_ids(data, self.vocab_limit) if data else None
+        return unpack_ids(data, self.vocab_limit) if data else None
+
+    def note_generated_disk_lookup(self, tokens=0, invalid=False):
+        # Count only replayed IDs, after the caller verifies the contextual
+        # signature. A checksum-valid but misplaced payload is not a hit.
         with self.lock:
-            self.counters["generated_hits" if ids else "generated_misses"] += 1
-            if ids:
-                self.counters["generated_tokens_loaded"] += len(ids)
-        return ids
+            self.counters["generated_hits" if tokens else "generated_misses"] += 1
+            self.counters["generated_tokens_loaded"] += tokens
+            self.counters["generated_invalid"] += bool(invalid)
 
     def put_generated(self, key, ids):
         try:

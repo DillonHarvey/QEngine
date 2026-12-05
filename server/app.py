@@ -1973,7 +1973,7 @@ class Generator:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
                 if t is None:
-                    disk_ok = persistent is not None and eligible(seg)
+                    disk_ok = persistent is not None and eligible(seg, allow_assistant=replay is not None)
                     if disk_ok:
                         t = persistent.get_segment(seg)
                     if t is None:
@@ -2038,9 +2038,9 @@ class Generator:
         """The engine's live state holds the tokens the model generated; re-tokenizing the reply
         when the client sends it back often gives other ids (merged whitespace, trimmed reasoning,
         re-serialized tool arguments), so the next request would roll back to the end of the
-        previous prompt and prefill the whole reply again. Keep the generated ids (with the
-        assistant header from the prompt) keyed by the turn's text without whitespace; encode()
-        uses them for a matching assistant segment.
+        previous prompt and prefill the whole reply again. The opt-in persistent path matches
+        exact context, text and protocol boundaries (GeneratedTurnReplay). The legacy RAM-only
+        path keeps its original whitespace-insensitive lookup for other configurations.
         Bounded by tokens (GEN_TURNS_TOKENS), not by turns: a turn whose ids differ from its re-tokenized text (a
         real tag token the Parser passed through as text comes back as plain text, review L2; merged whitespace)
         must keep its ids as long as its KV can still be reused (the live pool and the RAM archive hold far fewer
