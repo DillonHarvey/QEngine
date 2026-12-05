@@ -9,6 +9,17 @@
 - Codex CLI 0.173.0 smoke test: `codex exec --ephemeral -C C:/Server/Qwen/QEngine -m qwen4-35b-a3b-qengine -c model_provider=qwen_local -c 'model_providers.qwen_local={name="Qwen Local",base_url="http://127.0.0.1:18486/v1",wire_api="responses"}' -c model_reasoning_effort=low 'Reply with exactly CODEX_QWEN_READY. Do not use tools.'` returned `CODEX_QWEN_READY` and exit 0. The adapter responded 404 to the CLI model-catalog discovery request, so the CLI used fallback model metadata.
 - Qwen4 DFlash2 serving is pending. The branch exposes the isolated `--dflash2-probe`; QEngine 1.7.1 serves DFlash2 through its Qwen3.8-27B engine.
 
+- Observatory and the WSL controller support 1–32 sequence slots. The batch launcher delegates to its PowerShell companion, which invokes the sibling dashboard's Python environment and `dashboard/qengine_startup.py` to load saved Observatory settings for the next start.
+- Previously recorded validation, recovered from the backup patch. `dashboard/.venv/Scripts/python.exe -B -m unittest discover -s dashboard/tests` passed 38 tests. The WSL controller rejected `start 32768 33` with exit 2, and the reloaded dashboard's `GET /api/qwen/settings` advertised a maximum of 32. A test instance started with temporary settings of two slots and a 32,768-token context. QEngine 1.7.1 logged `FLASH_MAX_SEQS=2` and `GET /props` returned `total_slots: 2`. The stop batch stopped that instance, and the live dashboard still reported the original saved settings.
+
+## Repository recovery validation
+
+- `git apply --reverse --check --include=model/Start-QwenServer.ps1 C:/Users/Dillon/AppData/Local/Temp/qengine-rebase-20261206-013120.patch` and `git diff --exit-code 'stash@{0}' -- model/Start-QwenServer.ps1` both exited 0. The saved-settings launcher matches both backups. The PowerShell AST parser (`[System.Management.Automation.Language.Parser]::ParseFile`) reported zero syntax errors.
+- From the repository root, `../dashboard/.venv/Scripts/python.exe -B -m unittest discover -s ../dashboard/tests` passed 38 tests in 0.873 s, including a mocked check that the startup helper forwards saved settings. `../dashboard/.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_q35_dflash_*.py' -v` passed 25 tests in 31.561 s using CPU fixtures and mocks.
+- The dashboard lives beside this checkout. Reading `dashboard/qengine_startup.py` under the repository root failed. The launcher resolves the sibling copy, which exists along with its virtual environment. Source review confirmed that the startup helper, status check and stop batch use the same managed WSL controller. Live startup, shutdown and GPU inference were outside this recovery and were not run.
+- `git diff --check` and `git diff --cached --check` passed. Both downloaded model directories remained untouched. Root-anchored Git ignore rules now cover both directory trees, including temporary and partial files. Only `.gitignore`, `PROGRESS.md` and `model/Start-QwenServer.ps1` were staged for recovery. The stash, backup branch and patch were retained.
+- Next development step, after the drafter download completes: run `../dashboard/.venv/Scripts/python.exe -B tools/check_q35_dflash.py model/Qwen4-35B-A3B-Dflash2` against the real checkpoint. Then build and validate the BF16 loader and isolated forward probe on Linux/CUDA 13.1 before testing reference parity.
+
 ## Baseline
 - Original branch parent: e836bdde4a01b9ba957234b451ad4d9ba0a3a237 (QEngine 1.7.1).
 - Existing 27B DFlash2 is compiled into libqengine; Qwen4 uses libqflash_q35 (QE_Q35).

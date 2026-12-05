@@ -44,7 +44,9 @@ try {
                 if ($LASTEXITCODE) { throw "Could not link the Qwen4 checkpoint at $installedPath." }
             }
         }
-        wsl.exe @wsl /usr/bin/python3 -B $control start 262144 1
+        $dashboardPython = Join-Path $workspace 'dashboard/.venv/Scripts/python.exe'
+        $qwenStartup = Join-Path $workspace 'dashboard/qengine_startup.py'
+        & $dashboardPython -B $qwenStartup
         if ($LASTEXITCODE) { throw 'The QEngine 1.7.1 start command failed.' }
     }
     Wait-Ready 'Qwen Observatory' "$dashboard/api/health" 30 { param($result) $result.service -eq 'qwen-observatory' }
