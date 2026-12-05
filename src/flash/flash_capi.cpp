@@ -3623,6 +3623,12 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             fprintf(stderr, "qflash: Qwen4 DFlash2 requires a local QE_DFLASH file, FLASH_PAR=tp, FLASH_MAX_SEQS=1, FLASH_GRAPH=0, FLASH_KV_ARCHIVE_GB=0, FLASH_PREFIX_GB=0, no disk cache\n");
             return nullptr;
         }
+        if (env_int("FLASH_ATTN_CHUNK",0) != 1 || env_int("FLASH_DETERMINISTIC",0) != 1 ||
+            env_int("FLASH_MOE_DN_FX",1) != 1 || env_int("FLASH_ATTN_DEC",1) != 1) {
+            fprintf(stderr, "qflash: Qwen4 DFlash2 requires deterministic target reductions "
+                            "(FLASH_ATTN_CHUNK=1, FLASH_DETERMINISTIC=1, FLASH_MOE_DN_FX=1, FLASH_ATTN_DEC=1)\n");
+            return nullptr;
+        }
     } else if (df_mode != "auto" && df_mode != "mtp" && df_mode != "none") {
         fprintf(stderr, "qflash: unsupported Qwen4 QE_DRAFTER=%s\n", df_mode.c_str());
         return nullptr;
@@ -5427,26 +5433,27 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
         // The target still reads every prompt row at its absolute position.
         try {
             int done_tok = 0;
+            std::vector<int> predictions(e->ng);
             while (pf.i < n && done_tok < budget) {
                 const int i=pf.i, m=std::min(PFM,n-i);
                 const auto span=q35_dflash::prompt_tail_slice(i,m,n,q35_dflash::kDflWin);
                 hist.insert(hist.end(),ids+i,ids+i+m);
                 std::vector<bf16> rows(size_t(m)*H);
                 ngram_rows(e->ht,hist,i,m,rows.data());
-                int next=-1;
                 e->job = [&](int r) {
                     if (r==0 && span.rows) e->W[0]->q35_df_tap_arm(e->df->taps(),m,1);
-                    int out=-1;
-                    e->W[r]->prefill(ids+i,i,m,rows.data(),&out,nullptr,nullptr);
-                    if (r==0) next=out;
+                    e->W[r]->prefill(ids+i,i,m,rows.data(),&predictions[r],nullptr,nullptr);
                 };
                 { PfPassMark pm(m,1); e->run("q35_df_prefill"); }
+                const int next=predictions[0];
+                if (next<0 || next>=VOCAB) throw std::runtime_error("invalid prefill prediction");
+                for (int r=1;r<e->ng;++r)
+                    if (predictions[r]!=next) throw std::runtime_error("TP rank disagreement during prefill");
                 if (span.rows) {
                     if (!e->W[0]->q35_df_tap_finish()) throw std::runtime_error("incomplete prompt taps");
                     qe_drv::Step gate;
                     e->df->append(i+span.offset,span.rows,span.offset);
                 }
-                if (next<0 || next>=VOCAB) throw std::runtime_error("invalid prefill prediction");
                 pf.nxt=next; pf.i=i+m; done_tok+=m;
             }
         } catch (const std::exception& ex) {

@@ -65,6 +65,8 @@ def prepare(args, env=None, validate=_preflight):
         "QE_DF_PRECISION": precision, "QE_DF_HEAD": head, "QE_DF_K": str(depth),
         "FLASH_PAR": "tp", "FLASH_MAX_SEQS": "1", "FLASH_GRAPH": "0",
         "FLASH_KV_ARCHIVE_GB": "0", "FLASH_PREFIX_GB": "0", "FLASH_LOOKUP": "0",
+        "FLASH_ATTN_CHUNK": "1", "FLASH_DETERMINISTIC": "1",
+        "FLASH_MOE_DN_FX": "1", "FLASH_ATTN_DEC": "1",
         "QE_WARMUP": "0",
     }
     lines = [f"[settings] DFlash2 serving overrides {key}={env[key]} -> {value}"
@@ -87,5 +89,5 @@ def prepare(args, env=None, validate=_preflight):
     args.q35_dflash = True
     lines.append(f"[settings] Qwen4 DFlash2 experimental serving: TP{len(devs)}, depth={depth}, "
                  f"precision={precision}, head={head}, validated {report['tensors']} BF16 tensors; "
-                 "one slot, fresh prompts, no CUDA graphs, no conversation archive")
+                 "one slot, fresh prompts, deterministic target reductions, no CUDA graphs, no conversation archive")
     return lines

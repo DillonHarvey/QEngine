@@ -232,8 +232,10 @@ int main(int argc, char** argv) {
             fprintf(stderr, "DFlash2 probe requires TP1/TP2, FLASH_CP=0, --k 0, one text prompt <=8192, --gen 2..512, valid context, tap offset 0/1, no other debug/sampling/steering modes\n");
             return 2;
         }
-        if (setenv("FLASH_GRAPH", "0", 1) != 0) {
-            fprintf(stderr, "DFlash2 probe could not disable graphs\n"); return 2;
+        if (setenv("FLASH_GRAPH", "0", 1) != 0 || setenv("FLASH_ATTN_CHUNK", "1", 1) != 0 ||
+            setenv("FLASH_DETERMINISTIC", "1", 1) != 0 || setenv("FLASH_MOE_DN_FX", "1", 1) != 0 ||
+            setenv("FLASH_ATTN_DEC", "1", 1) != 0) {
+            fprintf(stderr, "DFlash2 probe could not configure deterministic eager target verification\n"); return 2;
         }
     }
 #endif
@@ -296,7 +298,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<q35_dflash::TargetProbe> df_probe;
     if (!df_probe_path.empty()) {
         try {
-            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, MAXP, df_head_mode=="reuse", df_precision);
+            df_probe = std::make_unique<q35_dflash::TargetProbe>(devs[0], st, df_probe_path, std::max(MAXP,PFM),
+                                                               df_head_mode=="reuse", df_precision);
             printf("Q35 DFlash2 diagnostic on GPU%d: %.3f GB persistent allocation (drafter + scratch%s), head=%s, precision=%s, tap offset %d\n",
                    devs[0], df_probe->allocated_bytes()/1e9, df_head_mode=="bf16"?" + BF16 head":"", df_head_mode.c_str(), q35_dflash::precision_name(df_precision), df_tap_offset);
         } catch (const std::exception& e) {
@@ -1032,8 +1035,10 @@ int main(int argc, char** argv) {
                 dump.open(df_taps_path,std::ios::binary|std::ios::trunc);
                 if (!dump) throw std::runtime_error("cannot open DFlash2 prompt tap dump");
             }
-            // Same eager prompt chunking and target verifier for baseline
-            // and speculation. Only the number of decode rows differs.
+            // Exercise the server's eager prefill kernels and chunk geometry.
+            // The baseline and DFlash2 runs share this prefill and target head.
+            std::vector<bf16> prefill_ple(size_t(PFM) * H);
+            std::vector<int> prefill_predictions(ng);
             auto prefill = [&](bool capture) {
                 reset_target();
                 const int first=q35_dflash::prompt_tail_begin(np,q35_dflash::kDflWin);
@@ -1043,13 +1048,23 @@ int main(int argc, char** argv) {
                            np-first,np,first,np-1);
                 }
                 int next = -1;
-                for (int i=0;i<np;i+=MAXP) {
-                    const int m=std::min(MAXP,np-i);
-                    std::vector<int> ch(prompt.begin()+i,prompt.begin()+i+m);
+                for (int i=0;i<np;i+=PFM) {
+                    const int m=std::min(PFM,np-i);
+                    hist.insert(hist.end(),prompt.begin()+i,prompt.begin()+i+m);
+                    ngram_rows(ht,hist,i,m,prefill_ple.data());
                     const auto span=q35_dflash::prompt_tail_slice(i,m,np,q35_dflash::kDflWin);
                     const bool need_taps=capture && (span.rows>0 || dump.is_open());
                     if (need_taps) W[0]->q35_df_tap_arm(df_probe->taps(),m,df_tap_offset);
-                    next=valid(step2(ch,i,false,true,-1));
+                    job = [&](int r) {
+                        W[r]->prefill(prompt.data()+i,i,m,prefill_ple.data(),
+                                      &prefill_predictions[r],nullptr,nullptr);
+                    };
+                    pool_run();
+                    next=valid(prefill_predictions[0]);
+                    for (int r=1;r<ng;++r)
+                        if (prefill_predictions[r]!=next)
+                            throw std::runtime_error("DFlash2 target rank disagreement during prefill at position " +
+                                                     std::to_string(i));
                     if (need_taps && !W[0]->q35_df_tap_finish())
                         throw std::runtime_error("incomplete Q35 prompt tap capture");
                     check_guard(i);

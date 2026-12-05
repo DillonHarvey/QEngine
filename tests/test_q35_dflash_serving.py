@@ -49,13 +49,17 @@ class ServingConfigTests(unittest.TestCase):
         self.assertEqual((self.env["QE_DF_PRECISION"], self.env["QE_DF_HEAD"], self.env["QE_DF_K"]), ("int8", "reuse", "4"))
 
     def test_restrictions(self):
-        self.env.update(FLASH_PAR="auto", FLASH_MAX_SEQS="16", FLASH_GRAPH="1", FLASH_KV_ARCHIVE_GB="48", FLASH_DISK_CACHE="/cache")
+        self.env.update(FLASH_PAR="auto", FLASH_MAX_SEQS="16", FLASH_GRAPH="1", FLASH_KV_ARCHIVE_GB="48",
+                        FLASH_DISK_CACHE="/cache", FLASH_ATTN_CHUNK="0", FLASH_DETERMINISTIC="0",
+                        FLASH_MOE_DN_FX="0", FLASH_ATTN_DEC="0")
         self.args.disk_cache = "/cache"
         self.args.disk_eager = True
         self.prepare()
         self.assertEqual((self.env["FLASH_PAR"], self.env["FLASH_MAX_SEQS"], self.env["FLASH_GRAPH"]), ("tp", "1", "0"))
         self.assertEqual(self.env["FLASH_KV_ARCHIVE_GB"], "0")
         self.assertEqual(self.env["FLASH_PREFIX_GB"], "0")
+        for key in ("FLASH_ATTN_CHUNK", "FLASH_DETERMINISTIC", "FLASH_MOE_DN_FX", "FLASH_ATTN_DEC"):
+            self.assertEqual(self.env[key], "1")
         self.assertNotIn("FLASH_DISK_CACHE", self.env)
         self.assertEqual(self.args.disk_cache, "")
         self.assertFalse(self.args.disk_eager)
@@ -67,11 +71,12 @@ class ServingConfigTests(unittest.TestCase):
         self.assertEqual(self.args.temperature, 0.7)
 
     def test_mtp_unchanged(self):
-        self.env = {"QE_DRAFTER": "mtp", "FLASH_MAX_SEQS": "16"}
+        self.env = {"QE_DRAFTER": "mtp", "FLASH_MAX_SEQS": "16", "FLASH_ATTN_CHUNK": "0"}
         self.assertEqual(self.prepare(), [])
         self.assertFalse(self.args.q35_dflash)
         self.assertEqual(self.args.mtp_k, 2)
         self.assertEqual(self.env["FLASH_MAX_SEQS"], "16")
+        self.assertEqual(self.env["FLASH_ATTN_CHUNK"], "0")
         self.assertEqual(self.checked, [])
 
     def test_other_model_unchanged(self):
