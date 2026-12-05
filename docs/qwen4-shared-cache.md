@@ -46,11 +46,40 @@ Replay is automatic for a compatible text-only conversation that resends its com
 
 The generated replay RAM LRU is bounded by QE_GEN_TURNS_TOKENS (default 8 million IDs) and 8192 entries. GET /v1/qengine/cache distinguishes generated RAM hits, disk hits and loaded tokens, saved turns, conflicts, invalid records and write skips; successful disk counts are recorded only after contextual payload validation. These are token replay counts, not measured GPU KV reuse. Native KV cache restoration and output parity still require GPU validation. This does not add simultaneous DFlash2 generation or full draft-ring persistence.
 
+## Global content-addressed registry
+
+With QE_DF_CACHE=1 and the persistent token store available, register any UTF-8 text once: skills, agent instructions, AGENTS.md, source files, project documentation, system prompts, or tool results. The immutable qec_ ID is SHA-256 of the exact UTF-8 bytes. Identical bytes share one source entry even across different tokenizer namespaces using the same cache directory. Changing content (including whitespace and line endings) changes its ID. Old IDs still mean the old snapshots until eviction; a filename is never a mutable cache alias.
+
+Register and check existence:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/qengine/content -H 'Content-Type: application/json' -d '{"text":"Follow the project instructions."}'
+curl -s http://127.0.0.1:8080/v1/qengine/content/RETURNED_ID
+python tools/qengine_content.py --base-url http://127.0.0.1:8080 --block AGENTS.md
+```
+
+The standard-library client helper can register multiple files and print their IDs or ordered JSON reference blocks. It reads current file bytes on each invocation (preserving CRLF/BOM), computes the ID, probes metadata, and uploads the text only on a miss. It accepts QE_BASE_URL and optional QE_API_KEY for an authenticated reverse proxy. POST accepts text and optional expected_id; GET returns metadata, not the raw text. The server never opens client-specified paths or fetches URLs. If a file changes after registration, re-run the helper to get a new immutable snapshot.
+
+Use the returned ID instead of repeatedly transmitting the same text:
+
+```json
+{"model":"qengine","messages":[{"role":"system","content":{"type":"qengine_content","id":"RETURNED_ID"}},{"role":"user","content":"Implement the next task."}]}
+```
+
+A reference can replace a whole message's content or be a part in a mixed content array (ordinary text and reference parts, in the exact client-selected order). It also works for OpenAI tool-message content and Anthropic system/messages/tool_result content, including /v1/messages/count_tokens. A reference cannot choose the role, execute a skill/tool, replace arbitrary tool argument fields or expand references contained in stored strings. No implicit whitespace is added; normal protocol-specific join/template behavior still applies. The existing OpenAI qengine_toolset extension can be used alongside content references.
+
+References expand to ordinary text before request validation, chat rendering, marker protection and tokenization. Identical rendered segments can then hit the existing persistent token cache. A source-text reference alone does not make its tokens context-independent, eliminate template rendering, prewarm the model, or guarantee native KV hits. Normal inline clients continue to get existing segment caching without changing their request format; they do not automatically get registered content IDs. Client harness integration is needed to replace file/skill uploads with references.
+
+All registered content shares the existing 96 MiB logical SQLite entry budget, 128 MiB database cap and 64 GiB managed disk allocation, alongside toolsets, generated turns and tokenized segments. Per-object maximum: 4 MiB UTF-8. Per request: up to 256 references and 16 MiB expanded reference bytes, counting repeated references too. Repeated references in a request share one lookup. The same global LRU-style eviction policy applies; an evicted or damaged ID returns qengine_content_missing, 404 on probe or 400 on chat. Re-register the original content and retry, never silently omit it. Oversize references return 413; disabled/unavailable registration returns 503. The current registry is text only, not binary/image or arbitrary remote file caching.
+
+GET /v1/qengine/cache reports registry entry count and bytes, registration/deduplication, probes, reference expansions, unique loads and request-local memo hits. These counters measure content transfer/reuse, not native cached_tokens or GPU throughput. Content IDs are not authorization; use only within one trusted local server or an authenticated boundary. References can reveal stored content via inference, just as inline text can. No multi-tenant isolation is implemented.
+
 ## Validation gates
 
 ```bash
 python -m unittest discover -s tests -p test_shared_token_cache.py -v
 python -m unittest discover -s tests -p test_generated_turn_cache.py -v
+python -m unittest discover -s tests -p test_content_cache.py -v
 python -m unittest discover -s tests -p test_q35_dflash_serving.py -v
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -I src tests/q35_dflash_window_unit.cpp -o /tmp/q35-window && /tmp/q35-window
 ```

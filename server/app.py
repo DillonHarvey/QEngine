@@ -4247,7 +4247,11 @@ def anthropic_tools(tools):
 
 
 def build_app(gen: Generator, args):
+    from content_cache import ContentCache, ContentError, content_error_response, install_content_routes, resolve_content_request
     app = FastAPI()
+    store = getattr(gen, "persistent_tokens", None)
+    content_registry = ContentCache(store) if store is not None else None
+    install_content_routes(app, content_registry)
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
 
@@ -4307,6 +4311,8 @@ def build_app(gen: Generator, args):
         cache = getattr(gen, "persistent_tokens", None)
         return {"enabled": cache is not None,
                 "token_index_enabled": cache is not None,
+                "content_registry_enabled": content_registry is not None,
+                "content_registry": content_registry.stats() if content_registry is not None else None,
                 "generated_turn_replay_enabled": getattr(gen, "generated_replay", None) is not None,
                 "native_cache_requested": bool(getattr(args, "q35_cache_root", None)),
                 "managed_disk_gib": getattr(args, "q35_cache_total_gb", None),
@@ -4325,6 +4331,10 @@ def build_app(gen: Generator, args):
             except CacheError as ex:
                 return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
                                                "param": "qengine_toolset"}}, status_code=400)
+        try:
+            body = resolve_content_request(body, content_registry)
+        except ContentError as ex:
+            return content_error_response(ex, for_request=True)
         bad = request_shape_error(body)
         if bad:
             return JSONResponse({"error": {"message": bad[1], "type": "invalid_request_error", "param": bad[0]}},
@@ -4532,6 +4542,10 @@ def build_app(gen: Generator, args):
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(req: Request):
         body = await req.json()
+        try:
+            body = resolve_content_request(body, content_registry, anthropic=True)
+        except ContentError as ex:
+            return content_error_response(ex, anthropic=True, for_request=True)
         bad = request_shape_error(body, anthropic=True)
         if bad:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}},
@@ -4549,6 +4563,10 @@ def build_app(gen: Generator, args):
     @app.post("/v1/messages")
     async def messages(req: Request):
         body = await req.json()
+        try:
+            body = resolve_content_request(body, content_registry, anthropic=True)
+        except ContentError as ex:
+            return content_error_response(ex, anthropic=True, for_request=True)
         bad = request_shape_error(body, anthropic=True)
         if bad:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}},
