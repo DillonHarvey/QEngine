@@ -195,3 +195,14 @@ ctest --test-dir build -R '^q35_dflash_(precision|candidates)_unit$' --output-on
 # --dflash2-head reuse --dflash2-precision bf16
 # --dflash2-head reuse --dflash2-precision int8
 ```
+
+
+## Workstation validation — ed8247e hardware round
+
+- `git pull --ff-only origin feature/qwen4-dflash2` fast-forwarded to `ed8247e9b0fd2e86370204cb839d0070e661bb13`. Exported with `git archive -o C:/Users/Dillon/AppData/Local/Temp/qengine-ed8247e.tar HEAD` and extracted into the WSL validation root at `round-ed8247e/source`. The initial inline invocation failed to find NVCC. Running `round-ed8247e/build.sh` via stdin with its local PATH and LD_LIBRARY_PATH succeeded. See the exact configure, nine-target build, six-suite CTest command and environment in [HANDOFF.md](HANDOFF.md). Six tests passed in 0.57 s on SM86 with NVCC 13.1.115 and GCC 13.3.0.
+- Ran `wsl -d Ubuntu-24.04 -u root -- bash /root/qengine-dflash2-validation/round-ed8247e/run.sh baseline` and the same invocation with `trace`. From the validation root, then ran `bash round-ed8247e/run.sh layer` and `bash round-ed8247e/run.sh comm`. HANDOFF.md records the exact expanded Python commands, flags, logs and TSVs. Each uninstrumented process used the same 42 IDs, a first one-row continuation capped at 96 output tokens, and 61 prefills per process including 30 release and 30 reset trials.
+- Both default uninstrumented loads returned 15893 in 61/61 with zero reuse/proposals, but their one-row continuations diverged at index 73 (271 vs 561). The head-input-only trace flipped from 15893 to 760 on trial 3 and the head-input digest changed on both ranks. Full and layer-1 traces each stayed at 15893 with stable within-rank digests. The full trace's earliest cross-rank residual difference was layer-1 PLE output. Layer-1 detail showed differing local partials/residuals and matching reduced fingerprints. It did not capture a differing-token pair.
+- `QE_LL16=0` reproduced an uninstrumented flip in DFlash2 (1/61 returned 760) and ordinary target (1/61 returned 15893). `FLASH_LL=0` had stable DFlash2 first tokens and four ordinary outliers (15893 versus 760), including one reset trial. First-token parity and the cause remain open. The conditional QSA probe and post-fix tests were not run. No engine implementation changes were made.
+- Model data and launchers remain local and ignored. The allowed MTP launch check uses the current checkout and this round's native library, as recorded in HANDOFF.md.
+
+- Ran the local Start/Stop batch smoke through `C:/Users/Dillon/AppData/Local/Temp/qengine-ed8247e-mtp-smoke.ps1`. The first HTTP completion returned 400 for conflicting thinking settings. Retried with `reasoning_effort=none` and received `OK`. Verified the current checkout as process CWD, `QE_DRAFTER=mtp`, and two native MTP proposals. Controller status was `stopped` with no GPU compute processes after shutdown. See HANDOFF.md for the request and artifact paths.
