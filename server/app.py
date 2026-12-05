@@ -1302,8 +1302,10 @@ class Generator:
                 ns = stc.namespace(tok_json, tokenizers.__version__, Path(args.template).read_bytes(),
                                    self.seg_mark, Path(__file__).with_name("content_markers.py").read_bytes())
                 self.persistent_tokens = stc.SharedTokenCache(
-                    cache_root, ns, max(self.tok.get_vocab().values()) + 1)
-                print(f"[cache] persistent segment and toolset index: {self.persistent_tokens.path}", flush=True)
+                    cache_root, ns, max(self.tok.get_vocab().values()) + 1,
+                    smart=env_int("QE_SMART_CACHE", 0) == 1)
+                print(f"[cache] persistent token index: {self.persistent_tokens.path} "
+                      f"(policy={'smart' if self.persistent_tokens.smart else 'lru'})", flush=True)
             except (OSError, sqlite3.Error, ValueError) as ex:
                 print(f"[cache] persistent token index unavailable: {ex}; normal tokenization remains active", flush=True)
         self.seg_cache = collections.OrderedDict()
@@ -1760,7 +1762,7 @@ class Generator:
                         probe_msgs = mk.protect_messages(probe_msgs)
                     probe_tools = r_tools[:len(shared_tools or [])] if r_tools else r_tools
                 decision = planner.choose(ids, probe_msgs, probe_tools, kw, self.tmpl.render,
-                                          lambda s: self.encode(s, replay_generated=False))
+                                          lambda s: self.encode(s, replay_generated=False, observe_cache=False))
                 ids.layout_hint = decision
                 ids.hint = decision["checkpoint_hint_tokens"]
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
@@ -1958,14 +1960,17 @@ class Generator:
                           f"the prompt (HF #50, --drop-empty-turns 0 keeps them)", flush=True)
         return messages
 
-    def encode(self, text, replay_generated=True):
+    def encode(self, text, replay_generated=True, observe_cache=True):
         """Tokenize chat text segment by segment (each starts with <|im_start|>, an atomic special
         token, so the result equals tokenizing the whole text) with a cache: every turn of a long
         conversation only tokenizes its new messages (84K tokens: ~85 ms -> <1 ms). A segment with
         content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
         ids = Ids()
         mk = getattr(self, "marks", None)
-        persistent = getattr(self, "persistent_tokens", None)
+        # A shared-only layout probe is not an actual generation request.
+        # Let it use the existing RAM tokens, but don't store synthetic
+        # segments or inflate persistent retention signals.
+        persistent = getattr(self, "persistent_tokens", None) if observe_cache else None
         if persistent is not None:
             from shared_token_cache import eligible
         replay = getattr(self, "generated_replay", None)
@@ -2008,6 +2013,8 @@ class Generator:
                         self.seg_tokens -= len(old)
                 else:
                     self.seg_cache.move_to_end(seg)
+                    if persistent is not None and persistent.smart and eligible(seg, allow_assistant=replay is not None):
+                        persistent.note_segment_ram_hit(seg, t)
                 # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
                 if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
                     ids.hint = len(ids)
@@ -5474,6 +5481,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda n, f: hard_exit(128 + n))
     gen.metrics.save()
+    if gen.persistent_tokens is not None:
+        gen.persistent_tokens.flush_policy()  # persist buffered reuse metadata before hard_exit
     # uvicorn returns after SIGTERM / SIGINT: save the live conversations before exiting
     if args.disk_cache:
         t0 = time.time()

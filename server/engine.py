@@ -77,6 +77,7 @@ SIGS = {
     "qe_num_disk_archives": (c_int, [c_void_p]),
     "qe_disk_flush": (c_int, [c_void_p, ctypes.c_double]),
     "qe_disk_dedup_info": (c_int, [c_void_p, P_i64]),
+    "qe_disk_policy_info": (c_int, [c_void_p, P_i64]),
     "qe_last_copied": (c_int, [c_void_p]),
     "qe_last_from_archive": (c_int, [c_void_p]),
     "qe_slot_info": (None, [c_void_p, c_int, P_i64]),
@@ -727,6 +728,13 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 archives["disk_dedup"] = {"managed_bytes": d[0], "reserved_bytes": d[1],
                                          "logical_bytes": d[2], "unique_objects": d[3],
                                          "manifests": d[4], "saved_bytes": d[5]}
+                if "qe_disk_policy_info" in self.fns:
+                    policy = (ctypes.c_longlong * 6)()
+                    if L.qe_disk_policy_info(h, policy):
+                        archives["disk_dedup"]["policy"] = {
+                            "name": "smart" if policy[0] else "lru", "evictions": policy[1],
+                            "reclaimed_bytes": policy[2], "admission_refusals": policy[3],
+                            "reuse_touches": policy[4], "hot_manifests": policy[5]}
         return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
                 "archives": archives,
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},

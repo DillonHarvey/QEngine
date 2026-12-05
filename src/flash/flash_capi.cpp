@@ -2213,6 +2213,21 @@ struct FE {
             }
         if (!dk_dedup) unlink(path.c_str());
     }
+    // RAM/live reuse can keep a corresponding persisted snapshot valuable.
+    // Verify the actual matching prefix and manifest identity; this is only
+    // a retention signal, never an alternative to normal restore checks.
+    void dk_note_reuse(const std::string& path, const int* ids, int L, long long sk) {
+        if (!dk_dedup || !dk_dedup->smart_enabled() || path.empty() || L < ckpt_min) return;
+        for (auto& x : dk_idx) {
+            if (x.path != path || !x.own || x.m.steer != dk_steer_id(sk)) continue;
+            const int n = std::min<int>(L, x.m.toks.size());
+            if (n >= ckpt_min && std::equal(x.m.toks.begin(), x.m.toks.begin() + n, ids)) {
+                dk_dedup->touch(x.path, x.m);
+                x.last_s = wall_s();
+            }
+            break;
+        }
+    }
     void dk_prune() {
         if (!dk_dedup) return;
         for (auto it = dk_idx.begin(); it != dk_idx.end();)
@@ -2674,11 +2689,13 @@ struct FE {
         if (env_int("FLASH_DISK_DEDUP", 0) != 0 ||
             lstat(kvd::DedupStore::object_directory(dk_dir).c_str(), &cas_stat) == 0) {
             try {
-                auto store = std::make_unique<kvd::DedupStore>(dk_dir, dk_budget, dk_reserve);
+                auto store = std::make_unique<kvd::DedupStore>(
+                    dk_dir, dk_budget, dk_reserve, env_int("QE_SMART_CACHE", 0) == 1, dk_fp);
                 if (!store->recover()) return off("KV dedup recovery/admission failed (not falling back to flat files in this directory)");
                 dk_dedup = std::move(store);
             } catch (const std::exception& ex) { return off(ex.what()); }
-            fprintf(stderr, "[qflash] experimental KV disk dedup enabled: %s\n", dk_dir.c_str());
+            fprintf(stderr, "[qflash] experimental KV disk dedup enabled: %s (policy=%s)\n",
+                    dk_dir.c_str(), dk_dedup->smart_enabled() ? "smart" : "lru");
         }
         int other = 0, bad = 0, unfit = 0;
         if (DIR* d = opendir(dk_dir.c_str())) {
@@ -5125,6 +5142,10 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     pf.t_begin = FE::now_ms();
     FE::Src s = cache_n ? e->best(ids, cache_n, false) : FE::Src{};
     if (!e->budget && s.c && !s.live) s = FE::Src{};  // archive off: only a live sequence is reused
+    // The chosen Conv can leave the archive while a slot is acquired.
+    // Keep just its old manifest path, not a dangling Conv pointer.
+    const std::string reuse_path = e->dk_dedup && e->dk_dedup->smart_enabled() && s.c
+        ? s.c->dk_path : std::string{};
     const double ts_best = FE::now_ms();
     const char* src = "new";  // where the start resumed (slow-start log)
     bool l_ck = false;         // the resume point L is a checkpoint the conversation keeps ([qfn-ck-near])
@@ -5317,6 +5338,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         e->pin_prefix(y, L, s.st);
         ms_pin = FE::now_ms() - tq;
     }
+    if (!reuse_path.empty()) e->dk_note_reuse(reuse_path, ids, L, sk);
     e->last_reused = L;
     pf.reused = L;
     pf.copied = e->last_copied;
@@ -7597,6 +7619,14 @@ int qe_disk_dedup_info(void* p, long long* out) {
     const auto st = e->dk_dedup->stats();
     out[0] = st.used; out[1] = st.reserved; out[2] = st.logical;
     out[3] = st.objects; out[4] = st.manifests; out[5] = st.saved;
+    return 1;
+}
+int qe_disk_policy_info(void* p, long long* out) {
+    FE* e = (FE*)p;
+    if (!e->dk_dedup || !out) return 0;
+    const auto st = e->dk_dedup->policy_stats();
+    out[0] = st.smart; out[1] = st.evictions; out[2] = st.reclaimed;
+    out[3] = st.refusals; out[4] = st.touches; out[5] = st.hot;
     return 1;
 }
 

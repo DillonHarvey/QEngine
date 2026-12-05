@@ -122,6 +122,27 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_dedu
 
 Before production, rebuild native library and compare v2/v3 cold/warm/restart restores on TP1 and TP2, exact greedy outputs, real common-prefix disk savings, cancellation/eviction, model/steering changes and full-disk behavior. Confirm unchanged behavior with dedup off. CUDA integration has not been validated on the workstation.
 
+## Intelligent cache management (experimental)
+
+Set `QE_SMART_CACHE=1` alongside the existing persistent-cache configuration. The Python token/content store uses it when active; the native policy requires the deduplicated disk CAS (`FLASH_DISK_DEDUP=1`, or an existing CAS directory). The default remains LRU. No DFlash2 draft-ring or generation changes are part of this milestone. The existing 64 GiB managed disk split and RAM/VRAM limits are unchanged.
+
+**Persistent token index.** Retention considers successful reuse frequency, age, entry cost and type. Base weights are toolsets 6, registered text content 4, generated turns 2 and normal rendered segments 1. The frequency score (heat) is capped at 32 and halves each hour. Lower scores are evicted first, with deterministic LRU tie-breaking. Successful validated lookups and eligible RAM token hits feed a bounded 256-key batch; registration duplicates, metadata probes and synthetic prefix-layout probes do not inflate heat. Access metadata lives in a separate SQLite table, with deletion cleanup and the existing SQLite physical page cap. Batches flush on subsequent use after five seconds, at the bounded batch threshold, before writes, or during graceful shutdown. A crash can lose unflushed metadata but cannot corrupt committed content.
+
+A speculative first-use rendered segment can be rejected instead of displacing more valuable entries; a bounded probation index retries admission as real RAM use accumulates (4, 8, 16, 32 hits, then rate-limited). This affects only optional disk tokenization entries, not the actual prompt. Explicit content/tool registration and generated-turn writes still use ranked eviction rather than the speculative admission ceiling. They can fail if capacity/I/O prevents a commit. Eviction and admission are transactional, and a rejected write leaves previously committed entries unchanged. No object is permanently pinned.
+
+**Native KV disk store.** Smart CAS eviction ranks active-fingerprint compatibility, last use, decaying observed reuse, estimated reusable checkpoint length and marginal unique bytes actually freed. Incompatible build/model/layout fingerprints are reclaimed first under pressure; exact compatibility checks for restoring state remain unchanged. Shared objects do not count as reclaimable until the last reference goes away. The score is recomputed after each deletion. Active read leases and in-flight references override ranking. Restores and matching live/archive reuse linked to a saved manifest feed the retention signal; not every RAM-only or pinned-prefix hit has a disk-manifest association. Native hit frequency is run-local; recency persists through throttled manifest timestamps, and sharing is rebuilt on restart. Native admission still uses the existing unique-byte budget/no-room checks; it is not the Python speculative admission gate. Existing native RAM eviction and request scheduling rules are unchanged.
+
+**Observability.** `GET /v1/qengine/cache` token_index includes policy, per-class entry/byte totals, evictions, evicted bytes, admission skips, promotions, pending heat and probation counts. `/api/stats` archives.disk_dedup.policy includes policy name, evictions, reclaimed bytes, admission refusals, reuse touches and hot manifests (decayed heat >=3). These are runtime counters, not measured inference speedups. Ranking is a heuristic, not a calibrated latency/cost model; adaptive tier selection is a separate future stage. The 96 MiB logical SQLite budget and 128 MiB physical database cap still apply, including the new metadata under the physical cap. The Python and native policies are separately bounded, not one dynamically reallocating pool.
+
+CPU tests:
+
+```bash
+python -m unittest discover -s tests -p test_cache_policy.py -v
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -pthread -I src tests/kv_policy_unit.cpp -o /tmp/kv_policy_unit && /tmp/kv_policy_unit
+```
+
+Workstation gate: rebuild and run equivalent fixed-budget traces with smart on/off, across repeated tools/skills, mixed agents, one-off long documents, cold/warm/restart cache, old model files, and read/write pressure. Compare native actual cached tokens, time to first token, disk I/O, unique bytes, eviction/refusal rates, GPU output parity and CPU overhead. Do not infer a GPU speedup from synthetic CPU tests. Keep persistent DFlash2 state work deferred until the independent DFlash2 implementation is correct and validated.
+
 ## Validation gates
 
 ```bash
@@ -129,6 +150,7 @@ python -m unittest discover -s tests -p test_shared_token_cache.py -v
 python -m unittest discover -s tests -p test_generated_turn_cache.py -v
 python -m unittest discover -s tests -p test_content_cache.py -v
 python -m unittest discover -s tests -p test_prompt_layout.py -v
+python -m unittest discover -s tests -p test_cache_policy.py -v
 python -m unittest discover -s tests -p test_q35_dflash_serving.py -v
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -I src tests/q35_dflash_window_unit.cpp -o /tmp/q35-window && /tmp/q35-window
 ```
