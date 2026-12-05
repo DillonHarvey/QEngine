@@ -28,6 +28,13 @@
 - Reference caveat: BF16 rounding in RMSNorm, RoPE, convolutions, candidate-selector numerics and tap indexing must be compared to the reference implementation; SGLang reference uses a greedy path through its candidate lattice for greedy requests. Only greedy proposal selection is implemented here.
 - No nvcc or GPU in chat environment; no CUDA compilation or forward probe performed. First hardware gate: build and run both probes; then compare actual intermediate features/hidden states to reference.
 
+## Milestone 3a — target capture and greedy commit rule (implemented; CPU rule tested)
+- Q35 Worker can arm a caller-owned bounded device buffer, capture five BF16 mixed attention inputs in the eager trunk immediately after hc_read(L.hca, ...), and disarm with a completeness check. No allocation or tap runs in ordinary inference. Capture forces an eager forward; the diagnostic caller must keep all participating TP ranks eager.
+- Default offset=1 follows the independent vLLM Qwen4 DFlash2 tap patch: checkpoint IDs [19,23,27,31,35] map to pre-attention layers [20,24,28,32,36]. Explicit offset=0 supports reference comparison. Exact QEngine-vs-reference activation parity remains untested.
+- Added a standalone CPU acceptance rule: anchor is already emitted; accept only matching prefix; emit first mismatch/bonus; commit exactly the consumed input rows; stop at EOS or output budget. Rejected input features cannot enter the committed draft ring if the caller uses this rule.
+- Actually compiled and ran `g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Isrc tests/q35_dflash_verify_unit.cpp -o /tmp/q35_dflash_verify_unit && /tmp/q35_dflash_verify_unit` in chat runtime: 302 cases passed. Exact uploaded blob hashes verified against tested local files. CUDA capture is not compiled or hardware-tested.
+- Next: wire this to a deliberately isolated greedy CLI probe with real target embedding and head, host-side acceptance, baseline comparison and optional activation export. No normal serving changes.
+
 ## Next milestones (in order)
 1. Run metadata preflight against actual downloaded checkpoint; compile/test the BF16 loader and isolated forward probe, including reference parity.
 2. Compare exact layer tap tensor and indexing with reference (Q35 four-stream HC mix, including deferred writes, D3 and prefill). Hook a bounded BF16 capture buffer into supported path only.

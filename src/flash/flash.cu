@@ -4,6 +4,9 @@
 #include "../qe_log.h"
 #include "../drv_gate.h"
 #include "flash.h"
+#ifdef QE_Q35
+#include "dflash_q35_kernels.cuh"
+#endif
 #include "pp_plan.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -6469,6 +6472,31 @@ void Worker::body(int m) {
     CUDA_CHECK(cudaMemcpyAsync(out_h_, otok_, m * 4, cudaMemcpyDeviceToHost, st_));
 }
 
+#ifdef QE_Q35
+void Worker::q35_df_tap_arm(bf16* dst, int rows, int offset) {
+    CHECK(!q35_df_tap_ && dst && rows >= 1 && rows <= MAXP &&
+          (offset == 0 || offset == 1) && p_.l0 == 0 && p_.l1 == LAYERS &&
+          !cp_on(), "invalid Q35 DFlash2 diagnostic capture");
+    CUDA_CHECK(cudaSetDevice(dev_));
+    cudaPointerAttributes attr{};
+    CUDA_CHECK(cudaPointerGetAttributes(&attr, dst));
+    CHECK(attr.type == cudaMemoryTypeDevice && attr.device == dev_,
+          "Q35 DFlash2 tap buffer must be local device memory");
+    q35_df_tap_ = dst;
+    q35_df_rows_ = rows;
+    q35_df_offset_ = offset;
+    q35_df_seen_ = 0;
+}
+bool Worker::q35_df_tap_finish() {
+    const bool complete = q35_df_tap_ &&
+        q35_df_seen_ == ((1u << q35_dflash::kDflTaps) - 1u);
+    q35_df_tap_ = nullptr;
+    q35_df_rows_ = 0;
+    q35_df_seen_ = 0;
+    return complete;
+}
+#endif
+
 // trunk forward of m rows (tokens on the device, positions posd_[0].., commit posd_[1], n-gram rows in pler_):
 // argmax per row -> otok_, trunk residual rows -> Rsave_
 void Worker::trunk(int m, const int* toks) {
@@ -6488,6 +6516,20 @@ void Worker::trunk(int m, const int* toks) {
         if (li == PLE_LAYER) ple(L, 0, m, nullptr);
         tail_pf(L.full ? L.qkv : L.dn_in8, m);  // [qfn-tailpf] the mixer's first dense weights, from k_hcu's tail
         hc_read(L.hca, m, true);
+#ifdef QE_Q35
+        // x_ is the H-wide BF16 hyper-connection mixed attention input.
+        // Never capture the raw four-stream R_, nor the post-MoE residual.
+        // The copy is on the target stream before the consumer reuses x_.
+        if (q35_df_tap_) {
+            CHECK(!pf_ && m == q35_df_rows_, "Q35 DFlash2 unexpected capture shape");
+            for (int j = 0; j < q35_dflash::kDflTaps; ++j) {
+                if (li != q35_dflash::kDflTapLayers[j] + q35_df_offset_) continue;
+                CHECK(!(q35_df_seen_ & (1u << j)), "Q35 DFlash2 duplicate capture");
+                q35_dflash::dfl_tap_bf16(x_, m, j, q35_df_tap_, 0, st_);
+                q35_df_seen_ |= 1u << j;
+            }
+        }
+#endif
         tpf_p_ = nullptr; tpf_b_ = 0;  // (consumed by k_hcu, or unused on the other HC paths)
         fz_mod_ = true;  // [q35-fzar] next read: L.hcm (a trunk read)
         if (L.full) qsa(L, li, 0, m);
@@ -10107,7 +10149,11 @@ void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, in
     static const bool graphs = env_int("FLASH_GRAPH", 1);
     // a grammar-constrained forward (--mtp-k 0: structured output, the thinking budget's forced close) runs eagerly: the
     // graphs are keyed without the mask, so a graph captured unconstrained would replay without it
-    if (!graphs || dump_ || con_) {
+    if (!graphs || dump_ || con_
+#ifdef QE_Q35
+        || q35_df_tap_  // capture addresses must never enter a cached graph
+#endif
+    ) {
         body(m);
     } else {
         cudaGraphExec_t& gm = graph_[sampling_][sel_on_][m];

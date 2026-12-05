@@ -945,6 +945,19 @@ public:
     void cap_begin();
     void cap_skip(int skip) { cap_skip_ = skip; }
     void cap_end(float* host);
+#ifdef QE_Q35
+    // Eager diagnostic forward only. Caller owns a device-local buffer of
+    // at least rows * 5 * H BF16 entries and keeps it alive through finish.
+    // offset=1 follows the working vLLM reference's pre-attention tap IDs;
+    // offset=0 is an explicit comparison mode, not an assertion of parity.
+    void q35_df_tap_arm(bf16* dst, int rows, int offset);
+    bool q35_df_tap_finish();
+private:
+    bf16* q35_df_tap_ = nullptr;
+    int q35_df_rows_ = 0, q35_df_offset_ = 1;
+    unsigned q35_df_seen_ = 0;
+public:
+#endif
     void selwin_report();  // FLASH_SELWIN: selected blocks vs recent-position windows / a recency cache (stderr)
     void kvs_report();  // KV streaming: block cache hits / misses / host fallbacks (stderr)
     bool kv_stream() const { return kvs_; }
