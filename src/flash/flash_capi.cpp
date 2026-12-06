@@ -390,6 +390,8 @@ struct Pin {
     std::shared_ptr<State> st;
     size_t bytes = 0;         // host bytes of kv + st (counted in the pin budget, not the archive's)
     unsigned long long used = 0;
+    int dk_id = 0;            // unique writer key, separate from conversations
+    bool dk_pending = false;  // writer holds immutable KV and state until completion
 };
 static size_t blob_bytes(const HBlob& b) {
     size_t t = 0;
@@ -2301,7 +2303,12 @@ struct FE {
     std::string dk_dir, dk_fp;
     std::list<DkEnt> dk_idx;
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
-    int dk_min = 2048, dk_lock = -1;
+#ifdef QE_Q35
+    int dk_min = 512;  // preserve smaller Codex system/tool prefixes too
+#else
+    int dk_min = 2048;
+#endif
+    int dk_lock = -1;
     bool dk_eager = false;  // [disk-eager] FLASH_DISK_EAGER=1 (server --disk-eager): a file after every reply, once archived
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
@@ -2361,7 +2368,16 @@ struct FE {
     // eager ([disk-eager], the idle archiver just made the copy whole after a reply): no FLASH_DISK_MIN_S, the same queue
     // bound (a skipped one is written by the next reply's or the idle save), and the conversation's write in flight finishes
     // (a newer one waits behind it and replaces only a queued one)
-    void dk_enqueue(Conv& c, bool force, bool eager = false) {
+    std::string dk_file_path(const std::vector<int>& toks, const std::string& steer, bool pin_file) const {
+        char name[80];
+        const uint64_t h = kvd::hash_bytes(toks.data(), toks.size() * sizeof(int)) ^
+                           kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
+                           (steer.empty() ? 0 : kvd::hash_bytes(steer.data(), steer.size()));
+        snprintf(name, sizeof name, "/%s%016llx_%d.qfk", pin_file ? "pin_" : "",
+                 (unsigned long long)h, (int)toks.size());
+        return dk_dir + name;
+    }
+    void dk_enqueue(Conv& c, bool force, bool eager = false, bool pin_file = false) {
         if (!dk || c.dk_no || (int)c.toks.size() < dk_min) return;
         const double t = now_ms();
         if (t < dk_retry_at) return;
@@ -2409,11 +2425,8 @@ struct FE {
             }
             return;
         }
-        char name[64];
-        // (the fingerprint in the name: the same text under another configuration is another file, never replaced by this one)
-        snprintf(name, sizeof name, "/%016llx_%d.qfk", (unsigned long long)(kvd::hash_bytes(c.toks.data(), (size_t)n * 4) ^ kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
-                                                                (j.m.steer.empty() ? 0 : kvd::hash_bytes(j.m.steer.data(), j.m.steer.size()))), n);
-        j.path = dk_dir + name;
+        // Separate names for standalone pinned prefixes and conversations.
+        j.path = dk_file_path(c.toks, j.m.steer, pin_file);
         j.old_path = c.dk_path;
         // (disk review L1) eager: a write of this conversation still running finishes; this one replaces its file too, so
         // that file goes when this one is collected even if the conversation is gone by then (its own old_path is c.dk_path)
@@ -2427,6 +2440,26 @@ struct FE {
         dk_inflight += need;
         dk->push(std::move(j), need, !eager);
     }
+    // Persist the system/tool prefix even if the conversation that made it was evicted.
+    // Store the committed checkpoint and its exact KV rows in the existing file format.
+    // The normal disk planner can restore this as a partial conversation without a new ABI.
+    void dk_enqueue_pin(Pin& p) {
+        if (!dk || p.dk_pending || !p.kv || !p.st ||
+            p.toks.size() < (size_t)std::max(1, dk_min)) return;
+        const std::string path = dk_file_path(p.toks, dk_steer_id(p.steer), true);
+        for (const auto& x : dk_idx)
+            if (x.own && x.path == path) return;  // already durable, including after restart
+        if (!p.dk_id) p.dk_id = next_id++;
+        Conv c;
+        c.id = p.dk_id;
+        c.toks = p.toks;
+        c.steer = p.steer;
+        c.kv_n = (int)p.toks.size();
+        c.segs.push_back(p.kv);
+        c.ck.push_back(p.st);
+        dk_enqueue(c, true, false, true);
+        p.dk_pending = c.dk_sig != 0;
+    }
     // finished writes into the index, a finished read into the archive
     void dk_reap() {
         if (!dk) return;
@@ -2437,6 +2470,8 @@ struct FE {
             Conv* c = nullptr;
             for (auto& x : convs)
                 if (x.id == d.key) c = &x;
+            for (auto& p : pins)
+                if (p.dk_id == d.key) p.dk_pending = false;
             if (d.ok) {
                 dk_drop_entry(d.path);
                 DkEnt en;
@@ -2647,6 +2682,8 @@ struct FE {
     // one now, evicting in the one order: what they push out has its file already (or a write in the queue)
     void dk_persist() {
         dk_reap();
+        // Queue independent pinned prefixes before syncing slots that may need to evict them.
+        for (auto& p : pins) dk_enqueue_pin(p);
         for (auto& c : convs)
             if (c.slot < 0 || (sl[c.slot].synced && !sl[c.slot].active && !sl[c.slot].fault)) dk_enqueue(c, true);
         for (int s = 0; s < (int)sl.size(); s++) {
@@ -2716,8 +2753,8 @@ struct FE {
         if (!budget) return off("it needs the host archive (FLASH_KV_ARCHIVE_GB or the host-RAM plan gave it 0)");
         dk_dir = dir;
         for (size_t i = 1; i <= dk_dir.size(); i++)  // (mkdir -p; an error shows at the lock file)
-            if (i == dk_dir.size() || dk_dir[i] == '/') mkdir(dk_dir.substr(0, i).c_str(), 0755);
-        dk_lock = open((dk_dir + "/.qfk.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (i == dk_dir.size() || dk_dir[i] == '/') mkdir(dk_dir.substr(0, i).c_str(), 0700);
+        dk_lock = open((dk_dir + "/.qfk.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (dk_lock < 0) return off(dk_dir + " is not writable: " + strerror(errno));
         if (flock(dk_lock, LOCK_EX | LOCK_NB) != 0) return off(dk_dir + " is in use by another server");
         dk_budget = (uint64_t)(std::max(0.0, env_double("FLASH_DISK_CACHE_GB", 200.0)) * (1ull << 30));

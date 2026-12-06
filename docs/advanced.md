@@ -843,8 +843,14 @@ archive stays below what your machine can spare with your other programs running
 
 ### Disk cache
 
-`--disk-cache DIR` keeps conversations in files under `DIR`, so they survive a restart. It is off by default, and without the
-flag nothing changes. On Flash-Next it is experimental (1.3.5.3).
+`--disk-cache DIR` keeps reusable KV rows and recurrent checkpoints in files under `DIR`, so they survive a restart.
+Qwen4-35B-A3B defaults to `--disk-cache auto` on the Codex branch: a per-model directory under
+`~/.cache/qengine/kv-pool/` (or `$XDG_CACHE_HOME/qengine/kv-pool/`), with a 64 GiB disk limit.
+Other model families remain opt-in. `--disk-cache off` disables the persistent tier; an explicit directory uses
+ the existing 200 GiB limit unless `--disk-cache-gb` is supplied. Use a local SSD and graceful SIGTERM / Ctrl-C.
+The RAM archive must be enabled. The cache contains prompt-derived data; protect its directory.
+Newly created Flash/Qwen4 cache directories and files use private permissions.
+On Flash-Next the disk tier is experimental (1.3.5.3).
 
 Flash-Next, what it does:
 
@@ -852,7 +858,9 @@ Flash-Next, what it does:
   with no request, and at shutdown (a second Ctrl-C or `docker stop` ends the wait; give `docker stop` a longer `-t`). The writes
   run in the background and do not hold up requests. So the guarantee is a graceful restart: a `kill -9` (or a crash or power
   loss) before the next of these writes loses what the conversation added since its last file. `--disk-eager` closes that
-  window (below). Conversations under 2048 tokens are not written. Steered conversations are, and each file records its steering: the vector's name and contents, mode, layers and scale.
+  window (below). Conversations under 2048 tokens (512 on Qwen4) are not written. The idle/shutdown save also writes
+  standalone pinned system/tool prefixes as separate files, so they can still be reused without the original conversation.
+  Steered conversations are, and each file records its steering: the vector's name and contents, mode, layers and scale.
 - **What comes back.** A prompt that matches a file further than anything in memory reads it back into the host archive: all of
   it when the conversation continues, or only the part up to the last checkpoint in the match, e.g. the end of a shared
   system prompt. Other conversations keep generating during the read. After `FLASH_DISK_LOAD_S` the prompt prefills instead.
@@ -885,7 +893,7 @@ one server per directory (a second one runs without the cache and says so).
 
 | variable | default | what it does |
 |---|---|---|
-| `FLASH_DISK_MIN_TOKENS` | `2048` | shorter conversations are not written |
+| `FLASH_DISK_MIN_TOKENS` | `2048` (Qwen4: `512`) | shorter conversations/pinned prefixes are not written |
 | `FLASH_DISK_MIN_S` | `60` | at most one file per conversation per this many seconds when it leaves VRAM |
 | `FLASH_DISK_LOAD_S` | `30` | how long a prompt waits for its file before it prefills |
 | `FLASH_DISK_RESERVE_GB` | `1` | free room left on the disk |

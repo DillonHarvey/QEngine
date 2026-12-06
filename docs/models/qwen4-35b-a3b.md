@@ -147,6 +147,19 @@ D3 does not fit next to TP2 on 16 GB cards, so those cards always run plain TP2.
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
 host RAM and are moved to the card only while an image is encoded, so text-only use costs nothing (text speed and the expert cache are unchanged with `--vision 1`). Time to first token on two cards: a 1-megapixel image 0.39 s (966 tokens), 4 megapixels 1.09 s (3,901 tokens), the same image again 0.11 s (cached).
 
+## Persistent KV pool (Codex branch)
+
+Qwen4 now enables its disk-backed KV cache by default. Graceful stop/start preserves eligible archived conversations
+and standalone pinned system/tool prefixes; the first matching prompt reads back the longest usable checkpoint rather
+than recomputing its entire prefix. The default is a model-specific directory under `~/.cache/qengine/kv-pool/`
+(or `$XDG_CACHE_HOME/qengine/kv-pool/`) with a 64 GiB limit. This is disk space, separate from the host archive's RAM budget.
+
+Use `--disk-cache /path/on/ssd --disk-cache-gb 64` for an explicit location, or `--disk-cache off` to disable it.
+Writes happen on idle and graceful shutdown; `--disk-eager` also writes completed archived replies in the background,
+at the cost of extra disk writes. An abrupt process kill can lose changes not yet written. Only compatible model/build/layout
+and checksummed files are reused. GPU memory, transient allocations and in-flight generation are not saved as a raw VRAM image.
+See [Disk cache](../advanced.md#disk-cache).
+
 ## Settings
 
 | setting | default | meaning |

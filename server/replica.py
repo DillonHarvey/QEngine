@@ -55,7 +55,7 @@ KEYS = env_int("QE_REPLICA_KEYS", 200000)
 LOG_ROUTES = env_int("QE_REPLICA_LOG", 0)
 # flags of the router's command line that each worker gets its own value of (name -> takes a value)
 OWN = {"--replicas": True, "--devices": True, "--port": True, "--host": True, "--metrics-port": True,
-       "--log-file": True, "--stats-file": True, "--disk-cache": True, "--uds": True}
+       "--log-file": True, "--stats-file": True, "--disk-cache": True, "--disk-cache-gb": True, "--uds": True}
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 
 
@@ -93,8 +93,10 @@ def worker_argv(argv, i, sock, args, n):
     out += ["--log-file", "0"]  # (review L16: every worker line is in the router's log already, prefixed [r<i>])
     st = os.path.expanduser(args.stats_file)
     out += ["--stats-file", (st[:-5] if st.endswith(".json") else st) + f".r{i}.json"]
-    if args.disk_cache:
-        out += ["--disk-cache", os.path.join(args.disk_cache, f"r{i}")]
+    # Forward the resolved setting even when disabled; otherwise Qwen4's
+    # auto default would re-enable the cache in each worker.
+    out += ["--disk-cache", os.path.join(args.disk_cache, f"r{i}") if args.disk_cache else "off",
+            "--disk-cache-gb", str(args.disk_cache_gb)]
     return out
 
 

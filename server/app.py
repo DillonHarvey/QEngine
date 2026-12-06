@@ -46,6 +46,7 @@ import loop_guard
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
 import engine_stats
+from kv_persistence import resolve_disk_cache
 from steering import DEFAULT as STEER_DEFAULT, resolve_steering
 from grammar import Constraint, GrammarError, Grammars, TokenLookup, schema_of
 import tool_choice
@@ -5511,12 +5512,13 @@ def parse_args(argv=None):
                          "parallel over the cards, as before); N = N replicas on the first N cards of --devices; "
                          "auto = one per card. Env QE_REPLICAS")
     ap.add_argument("--uds", default="", help=argparse.SUPPRESS)  # (replica workers: serve on this Unix socket)
-    ap.add_argument("--disk-cache", default="",
-                    help="directory of a persistent prompt cache surviving restarts (default off: "
-                         "conversations live in GPU slots and host memory only)")
+    ap.add_argument("--disk-cache", default=None,
+                    help="persistent KV/prompt cache directory; auto = per-model user cache, off = disabled "
+                         "(Qwen4 defaults to auto; other models remain opt-in)")
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
-    ap.add_argument("--disk-cache-gb", type=float, default=200)
+    ap.add_argument("--disk-cache-gb", type=float, default=None,
+                    help="disk cache limit in GiB (auto: 64; explicit directory: 200 unless overridden)")
     ap.add_argument("--persist-idle", type=float, default=120,
                     help="seconds idle before live conversations are saved to the disk cache")
     ap.add_argument("--disk-eager", action="store_true",
@@ -5547,6 +5549,10 @@ def parse_args(argv=None):
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
         print("[sched] --main-bonus is ignored: no main-thread priority since 2026-11-12 (every conversation alike)", flush=True)
     resolve_model_args(args)
+    args.disk_cache, args.disk_cache_gb = resolve_disk_cache(
+        args.disk_cache, args.disk_cache_gb, args.profile, args.model, env0)
+    if not math.isfinite(args.disk_cache_gb) or not 0 <= args.disk_cache_gb <= 1048576:
+        ap.error("--disk-cache-gb must be finite and between 0 and 1048576 GiB")
     # [feature-matrix] flags / variables that have no effect for this model: logged by main() after the log starts
     args.ignored_start = ignored_settings(args.profile.family, args.given, env0, args=args) + getattr(args, "ink_lines", [])
     args.env0 = env0
@@ -5603,11 +5609,13 @@ def parse_args(argv=None):
         import assets  # 27B INT8 checkpoints keep their own head unless QE_INT8_MTP_FT=1 (Flash-Next's D2 has INT8 groups too: unchanged)
         if args.profile.is_flash or assets.use_mtp_ft(args.model):
             os.environ["QE_MTP_FILE"] = ft
-    if args.disk_cache:  # (also the directory of the start-up cache, comm_cache.h: on Flash-Next too)
+    if args.disk_cache:  # also the directory of the start-up cache (comm_cache.h)
         os.environ["QE_DISK_CACHE"] = args.disk_cache
         os.environ["QE_DISK_CACHE_GB"] = str(args.disk_cache_gb)
-    # Flash-Next: its disk tier has its own variables. QE_DISK_CACHE alone only moves the start-up cache there (documented),
-    # so setting it never turns the tier on; without the flag it is off
+    elif "disk_cache" in args.given:  # explicit off also overrides an inherited cache setting
+        os.environ.pop("QE_DISK_CACHE", None)
+    # Flash-Next and Qwen4: only the resolved server option enables the disk tier.
+    # QE_DISK_CACHE alone still only moves the start-up cache on Flash-Next.
     os.environ.pop("FLASH_DISK_CACHE", None)
     os.environ.pop("FLASH_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
@@ -5766,7 +5774,8 @@ def main():
             flushed = gen.engine.disk_flush(DISK_FLUSH_S)
         if not flushed:
             print(f"shutdown: disk cache writes still running after {DISK_FLUSH_S:.0f}s, not waiting (the unfinished file is dropped at the next start)", flush=True)
-        print(f"shutdown: slots saved in {time.time() - t0:.1f}s", flush=True)
+        print(f"shutdown: disk cache {'flush finished' if flushed else 'flush incomplete'} "
+              f"in {time.time() - t0:.1f}s", flush=True)
     gen.engine.set_exit_hook(None)
     # end here, as the re-raised signal did before: no interpreter / CUDA teardown while engine threads still run
     sys.stdout.flush()

@@ -258,7 +258,7 @@ inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     }
     const std::vector<char> h = encode_header(m);
     const std::string tmp = j.path + ".part";
-    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) { err = errno; return false; }
     bool ok = write_all(fd, h.data(), h.size(), cancel);
     for (size_t i = 0; ok && i < m.blobs.size(); i++)
