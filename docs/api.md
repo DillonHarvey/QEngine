@@ -134,9 +134,10 @@ thinking settings, grammar, scheduler, cache, monitoring and cancellation path a
 namespaces use stable model-facing names; custom/freeform tools (including `apply_patch`) take a raw string
 argument in the Qwen template and return the corresponding custom call item. The actual grammar is guidance
 for custom tools, not an enforced custom grammar. Ordinary function schemas use the existing model tool
-format, with required arguments and disallowed keys checked before dispatch; full JSON Schema validation
-and generation-time strict tool argument constraints are not yet implemented. Codex validates and executes
-its own tools, under its normal permission and sandbox controls. QEngine does not execute them.
+format, with required arguments and disallowed keys checked before dispatch; JSON Schema is validated before dispatch (including nested argument types and additionalProperties); remote
+schema references are not fetched. Generation-time strict tool argument constraints and custom grammar enforcement
+are not implemented. Codex validates and executes its own client-side tools under its normal permission and sandbox controls.
+QEngine only executes the explicitly configured hosted search adapter.
 
 Streaming returns Responses events (`response.created`, output-item and text/reasoning deltas, complete
 tool items, `response.completed` / `response.incomplete` / `response.failed`) instead of Chat chunks or
@@ -147,11 +148,64 @@ Plaintext local reasoning is returned and can be replayed, including when Codex 
 `reasoning.encrypted_content`; this patch does not implement encrypted reasoning or hosted summaries.
 
 Scope: stateless full history (`store: false`), direct function/custom tools, HTTP/SSE, local compaction.
-Server-managed conversation IDs, remote compaction, WebSockets, hosted tools, encrypted history, file-backed
+Server-managed conversation IDs, remote compaction, WebSockets, other hosted tools, encrypted history, file-backed
 media and Responses Lite are not implemented. Image URL inputs reuse `--vision 1` where supported.
-Unsupported item or tool types produce an explicit request error. The pinned Codex integration, continuation
+Unsupported optional tool declarations are omitted with a server warning; explicitly required unsupported tools
+return an informative HTTP 400 before inference. Unsupported history items still return an explicit request error.
+Unexpected post-start exceptions end the SSE stream with one response.failed event, not an unexplained EOF.
+The pinned Codex integration, continuation
 after cancellation, long sessions, real tool execution, cache parity, image inputs and legacy API regressions
 must all be tested before any support claim. See [validation handoff](advanced.md#codex-patch-validation-handoff).
+
+#### Hosted web search (opt-in)
+
+Codex 0.174.0 sends `web_search` in its ordinary Responses tools list, even on
+a greeting. An unconfigured search tool is now omitted instead of rejecting the
+request. Function, custom and namespaced MCP tools continue to work independently.
+No backend is contacted merely because a tool was declared.
+
+For live search, run an operator-controlled SearXNG instance with the JSON output
+format enabled. Set the exact search endpoint in the **QEngine server environment**
+before restarting it (not on each Codex client):
+
+```bash
+export QE_WEB_SEARCH_URL=http://127.0.0.1:8888/search
+```
+
+The URL is an example, not a bundled service. In the existing Qwen profile, set
+`web_search = "live"` if you explicitly permit queries to be sent to the configured
+search backend. Retain HTTP Responses and `supports_standalone_web_search = false`:
+this is in-band hosted search, not Codex's separate standalone search tool.
+For cached/indexed requests (`external_web_access: false` or
+`indexed_web_access: true`), QEngine uses only `QE_WEB_SEARCH_INDEX_URL`.
+Configure that URL only with an operator-controlled cached/index-only backend;
+never point it at a live metasearch service. Without the appropriate endpoint,
+optional search is omitted, and a required search returns a clear error.
+
+The model selects a query (max 500 characters), QEngine calls the configured
+JSON endpoint, streams a native `web_search_call`, then feeds the result back
+through the same inference scheduler and KV cache. Up to four search calls per
+response are allowed. Results are bounded and filtered against allowed domains;
+the adapter does not fetch pages or forward location or Codex credentials.
+A backend error is an explicit tool observation, enabling the model to answer
+or recover without breaking the stream. Raw search observations are held in a
+bounded process-local replay cache (128 items, one-hour replay window) if Codex
+returns the hosted item ID. After expiry, restart or omitted IDs, the model is
+told that old search results are unavailable; replay never triggers network access.
+Search supports text queries/snippets, not native page opening, image search,
+or automatic URL citation annotations. The model can cite returned URLs in text.
+
+The runtime now requires the pinned `jsonschema` dependency in requirements.txt.
+Refresh the server environment using the normal dependency setup before starting.
+
+CPU-only protocol tests (no model/GPU):
+```bash
+python tests/test_codex_responses.py
+```
+
+These isolate the HTTP handler, translator, parser and SSE serializer with scripted
+generation. Also run the mock engine and real Codex acceptance tests before
+declaring the full tool integration validated.
 
 **Security:** the existing server has no authentication. Keep the loopback binding or use an authenticated
 proxy/firewall for a trusted LAN. Codex owns permissions and approvals; do not disable them for compatibility.

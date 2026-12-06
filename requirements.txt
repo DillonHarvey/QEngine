@@ -6,6 +6,7 @@ Jinja2==3.1.6
 tokenizers==0.22.2
 numpy==2.3.5
 llguidance==1.9.1          # structured output (response_format / json_schema)
+jsonschema==4.26.0         # Codex Responses tool argument validation
 nvidia-ml-py==13.610.43    # GPU stats in the monitoring dashboard (module "pynvml")
 rich==15.0.0               # server/qetop.py terminal monitor
 
