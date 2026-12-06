@@ -1,4 +1,4 @@
-"""OpenAI (/v1/chat/completions) and Anthropic (/v1/messages) compatible server for qengine.
+"""OpenAI (/v1/chat/completions, /v1/responses for Codex) and Anthropic (/v1/messages) compatible server for qengine.
 
 usage:
   CUDA_VISIBLE_DEVICES=0,1,2 python server/app.py --port 8080 [--template FILE] [--max-ctx 262144]
@@ -4190,6 +4190,388 @@ def anthropic_tools(tools):
 # ----------------------------------------------------------------------------- app
 
 
+# ---------------- OpenAI Responses (Codex) ----------------
+
+class ResponsesError(ValueError):
+    def __init__(self, message, param="input", code="invalid_request_error"):
+        super().__init__(message)
+        self.param, self.code = param, code
+
+
+def responses_check(ok, message, param="input"):
+    if not ok:
+        raise ResponsesError(message, param)
+
+
+def responses_type(value, kind, param):
+    responses_check(isinstance(value, kind), f"{param} must be {kind.__name__}", param)
+    return value
+
+
+def responses_arguments(value):
+    responses_type(value, str, "arguments")
+    try:
+        return responses_type(json.loads(value), dict, "arguments")
+    except (ValueError, RecursionError):
+        raise ResponsesError("tool arguments must contain a JSON object", "arguments") from None
+
+
+def responses_tool_name(item, namespace=None):
+    """Stable Qwen function name for a Responses name/namespace pair, independent
+    of declaration order or membership (do not invalidate the prefix cache).
+    """
+    ns = item.get("namespace", namespace)
+    name = responses_type(item.get("name"), str, "tools.name")
+    responses_check(0 < len(name) <= 1024, "invalid tool name", "tools")
+    if ns is not None:
+        responses_check(0 < len(responses_type(ns, str, "tools.namespace")) <= 1024, "invalid namespace", "tools")
+    key = (ns, name)
+    if ns is None and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) and not name.startswith("qe_ns_"):
+        return name, key
+    label = re.sub(r"[^A-Za-z0-9_-]", "_", (ns + "_" if ns else "") + name)[:31]
+    digest = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:24]
+    return "qe_ns_" + label + "_" + digest, key
+
+
+def responses_tools(declarations):
+    """Reuse existing function schemas, parser and masks. A Codex custom tool
+    is a model-facing function taking one raw string; Codex executes it.
+    """
+    tools, names = [], {}
+
+    def add(t, ns=None):
+        t = responses_type(t, dict, "tools[]")
+        kind = t.get("type")
+        if kind == "namespace":
+            responses_check(ns is None, "nested namespaces are unsupported", "tools")
+            ns = responses_type(t.get("name"), str, "tools.namespace")
+            for child in responses_type(t.get("tools"), list, "tools.namespace.tools"):
+                responses_check(responses_type(child, dict, "tools[]").get("namespace", ns) == ns,
+                                "conflicting namespace", "tools")
+                add(child, ns)
+            return
+        responses_check(kind in ("function", "custom"), f"unsupported Codex tool type {kind!r}", "tools")
+        alias, key = responses_tool_name(t, ns)
+        responses_check(alias not in names, "duplicate tool name", "tools")
+        desc = responses_type(t.get("description") or "", str, "tools.description")
+        if kind == "custom":
+            fmt = responses_type(t.get("format") or {"type": "text"}, dict, "tools.format")
+            responses_check(fmt.get("type") in ("text", "grammar"), "unsupported custom tool format", "tools")
+            desc += "\nSupply the exact raw tool input in the string parameter input, without Markdown fences."
+            if fmt.get("type") == "grammar":
+                desc += "\nInput grammar (guidance): " + json.dumps(fmt, ensure_ascii=False)
+            schema = {"type": "object", "properties": {"input": {"type": "string"}},
+                      "required": ["input"], "additionalProperties": False}
+        else:
+            schema = responses_type(t.get("parameters") or {"type": "object"}, dict, "tools.parameters")
+            responses_check(schema.get("type", "object") == "object", "function parameters must be an object schema", "tools")
+            for k in responses_type(schema.get("required", []), list, "tools.parameters.required"):
+                responses_type(k, str, "tools.parameters.required")
+            if "properties" in schema:
+                responses_type(schema["properties"], dict, "tools.parameters.properties")
+        if key[0]:
+            desc = f"Namespace {key[0]}, tool {key[1]}.\n" + desc
+        tools.append({"type": "function", "function": {"name": alias, "description": desc, "parameters": schema}})
+        names[alias] = (key, kind, schema)
+
+    for t in responses_type(declarations, list, "tools"):
+        add(t)
+    return tools, names
+
+
+def responses_parts(value, vision):
+    if isinstance(value, str):
+        return value
+    parts = []
+    for p in responses_type(value, list, "input.content"):
+        p = responses_type(p, dict, "input.content[]")
+        kind = p.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            parts.append({"type": "text", "text": responses_type(p.get("text"), str, "input.content.text")})
+        elif kind == "input_image":
+            responses_check(vision, "image input requires QEngine vision")
+            responses_check(not p.get("file_id"), "file-backed images are unsupported")
+            parts.append({"type": "image_url", "image_url": {"url": responses_type(p.get("image_url"), str, "input.image_url")}})
+        else:
+            raise ResponsesError(f"unsupported input part {kind!r}")
+    return parts
+
+
+def responses_messages(body, names, vision):
+    """Codex's full input history -> existing messages. Group reasoning, text
+    and calls into the same assistant turn so replay can reuse the prefix.
+    """
+    messages, pending, seen = [], {}, set()
+    if body.get("instructions") is not None:
+        messages.append({"role": "system", "content": responses_type(body["instructions"], str, "instructions")})
+    items = body.get("input")
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    assistant, has_text = None, False
+
+    def begin():
+        a = {"role": "assistant", "content": ""}
+        messages.append(a)
+        return a
+
+    for item in responses_type(items, list, "input"):
+        item = responses_type(item, dict, "input[]")
+        kind = item.get("type", "message")
+        responses_check(not item.get("encrypted_content"), "opaque encrypted history is unsupported")
+        if kind == "message":
+            role = item.get("role")
+            responses_check(role in ("system", "developer", "user", "assistant"), "unsupported input role")
+            content = responses_parts(item.get("content"), vision and role == "user")
+            responses_check(not pending, "message before pending tool results")
+            if role == "assistant":
+                if assistant is None or has_text or assistant.get("tool_calls"):
+                    assistant = begin()
+                assistant["content"] = content
+                has_text = True
+            else:
+                messages.append({"role": role, "content": content})
+                assistant, has_text = None, False
+        elif kind == "reasoning":
+            text = ""
+            for part in responses_type(item.get("content") or [], list, "input.reasoning.content"):
+                part = responses_type(part, dict, "input.reasoning.content[]")
+                responses_check(part.get("type") in ("reasoning_text", "text"), "unsupported reasoning part")
+                text += responses_type(part.get("text"), str, "input.reasoning.text")
+            if text:
+                if assistant is None or has_text or assistant.get("tool_calls"):
+                    responses_check(not pending, "reasoning before pending tool results")
+                    assistant, has_text = begin(), False
+                assistant["reasoning_content"] = assistant.get("reasoning_content", "") + text
+        elif kind in ("function_call", "custom_tool_call"):
+            alias, key = responses_tool_name(item)
+            tk = "custom" if kind == "custom_tool_call" else "function"
+            responses_check(alias not in names or names[alias][:2] == (key, tk), "history tool identity mismatch")
+            responses_check(not item.get("encrypted_function_args"), "encrypted arguments are unsupported")
+            cid = responses_type(item.get("call_id"), str, "input.call_id")
+            responses_check(bool(cid) and cid not in seen, "duplicate or empty tool call id")
+            seen.add(cid)
+            pending[cid] = tk
+            if assistant is None:
+                assistant, has_text = begin(), False
+            args = (json.dumps({"input": responses_type(item.get("input"), str, "input.custom_tool_call.input")},
+                               ensure_ascii=False) if tk == "custom" else item.get("arguments"))
+            responses_arguments(args)
+            assistant.setdefault("tool_calls", []).append({"id": cid, "type": "function",
+                                                            "function": {"name": alias, "arguments": args}})
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            cid = responses_type(item.get("call_id"), str, "input.call_id")
+            expected = "custom" if kind == "custom_tool_call_output" else "function"
+            responses_check(pending.get(cid) == expected, "tool result has no matching pending call")
+            del pending[cid]
+            messages.append({"role": "tool", "tool_call_id": cid, "content": responses_parts(item.get("output"), vision)})
+            assistant, has_text = None, False
+        else:
+            raise ResponsesError(f"unsupported history item {kind!r}; use direct tools and local compaction")
+    responses_check(not pending, "missing tool results in history")
+    responses_check(bool(messages), "input must contain messages")
+    return messages
+
+
+def responses_request(body, model, vision):
+    body = responses_type(body, dict, "body")
+    if body.get("model") != model:
+        raise ResponsesError("requested model is not the served model", "model", "model_not_found")
+    for k in ("previous_response_id", "conversation", "background"):
+        responses_check(not body.get(k), f"{k} is unsupported; send full history", k)
+    responses_check(body.get("store") in (None, False), "set store=false for local inference", "store")
+    responses_check(body.get("truncation") in (None, "disabled"), "use local compaction", "truncation")
+    for k in ("stream", "parallel_tool_calls"):
+        responses_check(k not in body or isinstance(body[k], bool), f"{k} must be boolean", k)
+    include = responses_type(body.get("include") or [], list, "include")
+    responses_check(all(x == "reasoning.encrypted_content" for x in include), "unsupported include", "include")
+    tools, names = responses_tools(body.get("tools") or [])
+    tc, allowed = body.get("tool_choice", "auto"), None
+    if isinstance(tc, dict):
+        kind = tc.get("type")
+        if kind in ("function", "custom"):
+            alias, key = responses_tool_name(tc)
+            responses_check(alias in names and names[alias][:2] == (key, kind), "unknown named tool", "tool_choice")
+            tc = {"type": "function", "function": {"name": alias}}
+            allowed = {alias}
+        elif kind == "allowed_tools":
+            allowed = set()
+            for t in responses_type(tc.get("tools"), list, "tool_choice.tools"):
+                t = responses_type(t, dict, "tool_choice.tools[]")
+                alias, key = responses_tool_name(t)
+                responses_check(alias in names and names[alias][:2] == (key, t.get("type")),
+                                "unknown allowed tool", "tool_choice")
+                allowed.add(alias)
+            mode = tc.get("mode")
+            responses_check(bool(allowed) and mode in ("auto", "required"), "invalid allowed_tools", "tool_choice")
+            tools = [t for t in tools if t["function"]["name"] in allowed]
+            tc = mode
+        elif kind in ("auto", "none", "required"):
+            tc = kind
+        else:
+            raise ResponsesError("unsupported tool_choice", "tool_choice")
+    responses_check(tc is None or isinstance(tc, dict) or tc in ("auto", "none", "required"), "unsupported tool_choice", "tool_choice")
+    chat = {"model": model, "messages": responses_messages(body, names, vision),
+            "tools": tools, "tool_choice": tc, "stream": body.get("stream", False)}
+    for k in ("temperature", "top_p", "metadata"):
+        if body.get(k) is not None:
+            chat[k] = body[k]
+    if "metadata" in chat:
+        responses_type(chat["metadata"], dict, "metadata")
+    if body.get("reasoning") is not None:
+        rs = responses_type(body["reasoning"], dict, "reasoning")
+        if rs.get("effort") is not None:
+            chat["reasoning"] = {"effort": responses_type(rs["effort"], str, "reasoning.effort")}
+    if body.get("max_output_tokens") is not None:
+        n = body["max_output_tokens"]
+        responses_check(type(n) is int and n > 0, "max_output_tokens must be a positive integer", "max_output_tokens")
+        chat["max_completion_tokens"] = n
+    if body.get("text") is not None:
+        fmt = responses_type(body["text"], dict, "text").get("format")
+        if fmt is not None:
+            fmt = responses_type(fmt, dict, "text.format")
+            kind = fmt.get("type")
+            if kind == "json_schema":
+                chat["response_format"] = {"type": kind, "json_schema": {
+                    "name": responses_type(fmt.get("name"), str, "text.format.name"),
+                    "schema": responses_type(fmt.get("schema"), dict, "text.format.schema"), "strict": fmt.get("strict", True)}}
+            elif kind == "json_object":
+                chat["response_format"] = {"type": kind}
+            else:
+                responses_check(kind == "text", "unsupported text format", "text.format")
+    return chat, names, allowed
+
+
+class ResponsesReply:
+    """Serialize the original Parser's text, calls and usage as Responses items.
+    No second inference job, server, HTTP proxy or KV state.
+    """
+    def __init__(self, body, names, allowed, model):
+        self.names, self.allowed = names, allowed
+        self.serial = body.get("parallel_tool_calls") is False
+        choice = body.get("tool_choice", "auto")
+        self.required = choice == "required" or (isinstance(choice, dict) and
+                        (choice.get("type") in ("required", "function", "custom") or choice.get("mode") == "required"))
+        self.no_calls = choice == "none" or isinstance(choice, dict) and choice.get("type") == "none"
+        self.seq, self.index, self.text = 0, None, []
+        self.response = {"id": "resp_" + uuid.uuid4().hex, "object": "response", "created_at": int(time.time()),
+                         "model": model, "status": "in_progress", "output": [], "usage": None,
+                         "error": None, "incomplete_details": None, "store": False, "parallel_tool_calls": not self.serial,
+                         "tool_choice": choice, "tools": body.get("tools") or [], "instructions": body.get("instructions"),
+                         "reasoning": body.get("reasoning"), "text": body.get("text") or {"format": {"type": "text"}},
+                         "metadata": body.get("metadata") or {}, "max_output_tokens": body.get("max_output_tokens")}
+
+    def event(self, kind, **fields):
+        self.seq += 1
+        return "event: " + kind + "\ndata: " + json.dumps(
+            {"type": kind, "sequence_number": self.seq - 1, **fields}, ensure_ascii=False) + "\n\n"
+
+    def start(self):
+        return self.event("response.created", response=self.response) + self.event("response.in_progress", response=self.response)
+
+    def close(self, status="completed"):
+        if self.index is None:
+            return ""
+        i = self.index
+        item = self.response["output"][i]
+        text = "".join(self.text)
+        fields = {"item_id": item["id"], "output_index": i, "content_index": 0}
+        if item["type"] == "reasoning":
+            item["content"] = [{"type": "reasoning_text", "text": text}]
+            events = self.event("response.reasoning_text.done", text=text, **fields)
+        else:
+            part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+            item.update(status=status, content=[part])
+            events = self.event("response.output_text.done", text=text, logprobs=[], **fields)
+            events += self.event("response.content_part.done", part=part, **fields)
+        events += self.event("response.output_item.done", output_index=i, item=item)
+        self.index, self.text = None, []
+        return events
+
+    def delta(self, kind, text):
+        if not text:
+            return ""
+        events = ""
+        output = self.response["output"]
+        if self.index is None or output[self.index]["type"] != kind:
+            events = self.close()
+            self.index = len(output)
+            if kind == "reasoning":
+                item = {"type": kind, "id": "rs_" + uuid.uuid4().hex, "summary": [], "content": []}
+            else:
+                item = {"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant",
+                        "status": "in_progress", "content": []}
+            output.append(item)
+            events += self.event("response.output_item.added", output_index=self.index, item=item)
+            if kind == "message":
+                events += self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
+                                     content_index=0, part={"type": "output_text", "text": "", "annotations": [], "logprobs": []})
+        self.text.append(text)
+        event = "response.reasoning_text.delta" if kind == "reasoning" else "response.output_text.delta"
+        return events + self.event(event, item_id=output[self.index]["id"], output_index=self.index,
+                                   content_index=0, delta=text, **({"logprobs": []} if kind == "message" else {}))
+
+    def call_item(self, call):
+        name = call["function"]["name"]
+        responses_check(name in self.names and (self.allowed is None or name in self.allowed),
+                        "model generated an undeclared or disallowed tool", "tools")
+        (ns, original), kind, schema = self.names[name]
+        args = call["function"]["arguments"]
+        values = responses_arguments(args)
+        responses_check(all(k in values for k in schema.get("required", [])), "missing required tool arguments", "tools")
+        if schema.get("additionalProperties") is False:
+            responses_check(set(values) <= set(schema.get("properties", {})), "undeclared tool argument", "tools")
+        item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": call["id"],
+                "name": original, "arguments": args, "status": "completed"}
+        if ns is not None:
+            item["namespace"] = ns
+        if kind == "custom":
+            responses_check(set(values) == {"input"} and isinstance(values["input"], str),
+                            "custom tool requires one raw string input", "tools")
+            item.pop("arguments")
+            item.update(type="custom_tool_call", id="ctc_" + uuid.uuid4().hex, input=values["input"])
+        return item
+
+    def fail(self, message, code="server_error"):
+        events = self.close("incomplete")
+        self.response.update(status="failed", error={"code": code, "message": message}, end_turn=False)
+        return events + self.event("response.failed", response=self.response)
+
+    def finish(self, reason, calls, usage):
+        self.response["usage"] = {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
+                                  "total_tokens": usage["total_tokens"],
+                                  "input_tokens_details": {"cached_tokens": usage["prompt_tokens_details"]["cached_tokens"]},
+                                  "output_tokens_details": {"reasoning_tokens": usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0)}}
+        if reason not in ("stop", "length", "tool_calls"):
+            return self.fail(f"unexpected generation finish reason {reason!r}")
+        incomplete = reason == "length"
+        items = []
+        if not incomplete:
+            try:
+                responses_check(not self.no_calls or not calls, "tool call not allowed", "tool_choice")
+                responses_check(not self.required or bool(calls), "required tool was not called", "tool_choice")
+                responses_check(not self.serial or len(calls) <= 1, "model generated multiple calls in a serial turn", "parallel_tool_calls")
+                items = [self.call_item(c) for c in calls]
+                responses_check(bool(items) or any(x["type"] == "message" for x in self.response["output"]),
+                                "model returned neither an answer nor a tool call")
+            except ResponsesError as ex:
+                return self.fail(str(ex), "invalid_tool_call" if calls or self.required else "empty_reply")
+        # Validate the whole set before exposing a call; never dispatch at a length limit.
+        events = self.close("incomplete" if incomplete else "completed")
+        for item in items:
+            i = len(self.response["output"])
+            self.response["output"].append(item)
+            field = "input" if item["type"] == "custom_tool_call" else "arguments"
+            prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
+            events += self.event("response.output_item.added", output_index=i, item={**item, field: "", "status": "in_progress"})
+            events += self.event(prefix + ".delta", output_index=i, item_id=item["id"], delta=item[field])
+            events += self.event(prefix + ".done", output_index=i, item_id=item["id"], **{field: item[field]})
+            events += self.event("response.output_item.done", output_index=i, item=item)
+        status = "incomplete" if incomplete else "completed"
+        self.response.update(status=status, end_turn=not incomplete and not items,
+                             incomplete_details={"reason": "max_output_tokens"} if incomplete else None)
+        return events + self.event("response." + status, response=self.response)
+
+
 def build_app(gen: Generator, args):
     app = FastAPI()
     model_name = args.served_name
@@ -4232,6 +4614,27 @@ def build_app(gen: Generator, args):
     async def chat(req: Request):
         t_in = time.time()  # [ink-srv-gap] QE_REQ_PROF=1: one line of server-side stamps per streamed request
         body = await req.json()
+        return await chat_body(req, body, t_in)
+
+    @app.post("/v1/responses")
+    async def responses(req: Request):
+        t_in = time.time()
+        try:
+            if not getattr(getattr(gen, "profile", None), "family", "").startswith("qwen"):
+                raise ResponsesError("Codex Responses currently targets Qwen", "model")
+            wire = await req.json()
+            body, names, allowed = responses_request(wire, model_name, gen.vision is not None)
+        except ResponsesError as ex:
+            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
+                                           "param": ex.param, "code": ex.code}},
+                                status_code=404 if ex.code == "model_not_found" else 400)
+        except (ValueError, RecursionError):
+            return JSONResponse({"error": {"message": "invalid JSON request", "type": "invalid_request_error"}}, status_code=400)
+        return await chat_body(req, body, t_in, ResponsesReply(wire, names, allowed, model_name))
+
+    async def chat_body(req, body, t_in, response=None):
+        # [codex] Both OpenAI wire formats share the original validation,
+        # prompt rendering, parser, scheduler, cancellation and accounting.
         t_json = time.time()
         bad = request_shape_error(body)
         if bad:
@@ -4326,6 +4729,9 @@ def build_app(gen: Generator, args):
                 lp_buf = []  # logprobs entries that wait for a content chunk (the parser may hold text back)
 
                 def chunk(delta, finish=None, extra=None):
+                    if response is not None:
+                        return (response.delta("reasoning", delta.get("reasoning_content")) +
+                                response.delta("message", delta.get("content")))
                     d = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                          "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
                     if logprobs is not None:
@@ -4338,6 +4744,8 @@ def build_app(gen: Generator, args):
                     return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
                 started = False
                 text_seen, t_role = [False], t_in
+                if response is not None:
+                    yield response.start()
                 sse_s = [0.0, 0]  # QE_STEP_PROF: event-loop time of parser + chunk JSON, chunks
                 async for item in fault_events(stream_bridge(gen, ids, params, aff, req, SSE_KEEPALIVE_S)):
                     if item is KEEPALIVE or (type(item) in (str, LpText) and keepalive_due(last_w)):
@@ -4348,6 +4756,9 @@ def build_app(gen: Generator, args):
                         if item is KEEPALIVE:
                             continue
                     if isinstance(item, SequenceFault):  # the engine failed this request: an error event, then the end
+                        if response is not None:
+                            yield response.fail(str(item), "invalid_request_error" if bad_input(item) else "server_error")
+                            return
                         if bad_input(item):
                             yield "data: " + json.dumps({"error": {"message": str(item), "type": "invalid_request_error",
                                                                    "code": 400}}) + "\n\n"
@@ -4359,7 +4770,8 @@ def build_app(gen: Generator, args):
                     if not started:  # role chunk with the first token: clients measure TTFT on it
                         started = True
                         t_role = time.time()
-                        yield chunk({"role": "assistant", "content": ""})
+                        if response is None:
+                            yield chunk({"role": "assistant", "content": ""})
                     if isinstance(item, dict):
                         st = item
                         for kind, t in parser.feed("", final=True, promote=st.get("promote_call", False)):
@@ -4369,6 +4781,10 @@ def build_app(gen: Generator, args):
                         calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls)
                         if raw_tool:
                             yield chunk({"content": raw_tool})
+                        if response is not None:
+                            yield response.finish(st["finish"], tool_calls_out(calls), usage(st))
+                            log_stats("responses", st)
+                            return
                         if calls:
                             yield chunk({"tool_calls": tool_calls_out(calls)})
                         finish = "tool_calls" if calls else st["finish"]
@@ -4407,7 +4823,8 @@ def build_app(gen: Generator, args):
                         if STEP_PROF:
                             a0 = _pc()
             last_w = [time.monotonic()]
-            return StreamingResponse(stamped(sse(), last_w), media_type="text/event-stream")
+            return StreamingResponse(stamped(sse(), last_w), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"} if response is not None else None)
 
         r = await complete(gen, ids, params, aff, reply_thinking(gen, ids, kw), tools, tchoice, req)
         if isinstance(r, Cancelled):  # [srv-disconnect] the client left (nobody reads it; the access log says 499)
@@ -4418,6 +4835,13 @@ def build_app(gen: Generator, args):
             return JSONResponse({"error": {"message": f"engine error: {r}", "type": "server_error"}},
                                 status_code=500)
         parser, parts, st, calls = r
+        if response is not None:
+            if not hide_rs:
+                response.delta("reasoning", parts["reasoning"])
+            response.delta("message", parts["content"])
+            response.finish(st["finish"], tool_calls_out(calls), usage(st))
+            log_stats("responses", st)
+            return response.response
         raw = PARSER is DsmlParser  # DSV4 renders the history verbatim: the reply as generated (review M3)
         msg = {"role": "assistant", "content": (parts["content"] if raw else parts["content"].strip()) or (None if calls else "")}
         if logprobs is not None and msg["content"]:  # as streamed: the entries join to exactly this text
