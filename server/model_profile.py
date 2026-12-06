@@ -195,6 +195,35 @@ class Profile:
     def is_flash(self):
         return self.family == "qwen38-flash-next"
 
+    def codex_model_info(self, name, limits, vision):
+        """[codex] ModelInfo for the official Codex 0.174.0 model catalog.
+        Report the running engine's fitted limits, not the checkpoint maximum
+        or requested --max-ctx. No OpenAI account/hosted features are advertised.
+        """
+        if self.family not in ("qwen38-27b", "qwen38-flash-next"):
+            return None
+        ctx = min(limits["max_model_len"], limits["max_prompt_tokens"])
+        return {
+            "slug": name, "display_name": name, "description": "Local Qwen on QEngine (Codex patch, validation pending)",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": [{"effort": e, "description": e.capitalize()}
+                                           for e in ("none", "low", "medium", "high", "xhigh")],
+            "shell_type": "unified_exec", "visibility": "list", "supported_in_api": True, "priority": 0,
+            "availability_nux": None, "upgrade": None,
+            "base_instructions": ("You are a coding assistant working through Codex. Use the available tools to inspect "
+                                  "the repository, make the requested changes and verify your work. Follow repository "
+                                  "instructions and respect tool permissions, approvals and existing user changes."),
+            "include_skills_usage_instructions": True, "include_plugin_usage_instructions": True,
+            "include_apps_usage_instructions": False, "supports_reasoning_summary_parameter": False,
+            "default_reasoning_summary": "none", "support_verbosity": False, "default_verbosity": None,
+            "apply_patch_tool_type": "freeform", "truncation_policy": {"mode": "bytes", "limit": 10000},
+            "context_window": ctx, "max_context_window": ctx,
+            "auto_compact_token_limit": max(1, int(ctx * 0.85)), "effective_context_window_percent": 95,
+            "experimental_supported_tools": [], "input_modalities": ["text", "image"] if vision else ["text"],
+            "supports_search_tool": False, "supports_experimental_context": False, "use_responses_lite": False,
+            "supports_reasoning_effort_updates": False, "node_repl_disabled": True, "tool_mode": "direct",
+        }
+
     def sampling(self, thinking, temperature=None, top_p=None, top_k=None, min_p=None, presence_penalty=None):
         """Server defaults of one mode for requests without them: command line > the model card's for this mode. An
         explicit 0 is a value (top_k 0: no top-k cut; top_p 0: greedy, Job.begin_start); only None takes the default."""

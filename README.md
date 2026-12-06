@@ -171,6 +171,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 The served names are `qwen3.8-flash-next-qengine`, `qwen3.8-27b-qengine`, `qwen4-35b-a3b-qengine` (checkpoint B: `qwen4-35b-a3b-qengine-int4`) (and `deepseek-v4.1-flash-qengine`, `glm-5.3-flash-qengine`, `gpt-oss-120b-qengine`, `inkling-2-mini-qengine`; `--served-name` changes it).
 For **Claude Code**, set `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and `CLAUDE_CODE_ATTRIBUTION_HEADER=0`.
 
+### Codex (local Qwen, pre-test patch)
+
+The `codex-chatgpt` branch extends the existing server with `/v1/responses` for unmodified Codex
+(target: 0.174.0), including a native model catalog, HTTP streaming and direct tool calls.
+See [Codex setup and limitations](docs/api.md#codex-local-qwen-http-responses).
+This is a development checkpoint toward `1.7.3.1`, not a validated Codex release.
+
 ### 5. Behind llama-swap (or another model switcher)
 
 I run QEngine behind [llama-swap](https://github.com/mostlygeek/llama-swap) myself. A source build:

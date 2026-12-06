@@ -4542,7 +4542,7 @@ class ResponsesReply:
                                   "input_tokens_details": {"cached_tokens": usage["prompt_tokens_details"]["cached_tokens"]},
                                   "output_tokens_details": {"reasoning_tokens": usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0)}}
         if reason not in ("stop", "length", "tool_calls"):
-            return self.fail(f"unexpected generation finish reason {reason!r}")
+            return self.fail(f"generation ended: {reason}", "server_error")
         incomplete = reason == "length"
         items = []
         if not incomplete:
@@ -4601,6 +4601,14 @@ def build_app(gen: Generator, args):
                                             "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
                                             **limits()}]}
 
+    @app.get("/v1/codex/models")
+    async def codex_models():
+        # [codex] The native Codex catalog has a different schema from the
+        # OpenAI model list. Keep /v1/models unchanged for existing clients.
+        describe = getattr(getattr(gen, "profile", None), "codex_model_info", None)
+        info = describe(model_name, limits(), gen.vision is not None) if describe else None
+        return {"models": [info] if info is not None else []}
+
     @app.get("/props")
     async def props():  # llama.cpp-style server properties (slot count and context for tools that read /props)
         lim = limits()
@@ -4620,7 +4628,7 @@ def build_app(gen: Generator, args):
     async def responses(req: Request):
         t_in = time.time()
         try:
-            if not getattr(getattr(gen, "profile", None), "family", "").startswith("qwen"):
+            if getattr(getattr(gen, "profile", None), "family", "") not in ("qwen38-27b", "qwen38-flash-next"):
                 raise ResponsesError("Codex Responses currently targets Qwen", "model")
             wire = await req.json()
             body, names, allowed = responses_request(wire, model_name, gen.vision is not None)
@@ -4782,7 +4790,8 @@ def build_app(gen: Generator, args):
                         if raw_tool:
                             yield chunk({"content": raw_tool})
                         if response is not None:
-                            yield response.finish(st["finish"], tool_calls_out(calls), usage(st))
+                            yield response.finish("cancelled" if st.get("cancelled") else st["finish"],
+                                                  tool_calls_out(calls), usage(st))
                             log_stats("responses", st)
                             return
                         if calls:
@@ -4839,7 +4848,7 @@ def build_app(gen: Generator, args):
             if not hide_rs:
                 response.delta("reasoning", parts["reasoning"])
             response.delta("message", parts["content"])
-            response.finish(st["finish"], tool_calls_out(calls), usage(st))
+            response.finish("cancelled" if st.get("cancelled") else st["finish"], tool_calls_out(calls), usage(st))
             log_stats("responses", st)
             return response.response
         raw = PARSER is DsmlParser  # DSV4 renders the history verbatim: the reply as generated (review M3)

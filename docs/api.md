@@ -5,6 +5,7 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 ## API
 
 - **OpenAI**: `POST /v1/chat/completions` (streaming or not), `GET /v1/models`.
+- **Codex patch (Qwen, pre-test)**: `POST /v1/responses` (streaming or not), `GET /v1/codex/models`.
 - **Anthropic**: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 - `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`.
 
@@ -83,6 +84,77 @@ thinking setting or effort; `"enabled": true` turns thinking on over the server 
 `--reasoning-effort none`) at the effort the request names, unless the same request turns thinking off.
 `reasoning: {"exclude": true}` on `/v1/chat/completions`: the model reasons as usual (the reasoning tokens are in
 `usage`), but the reply carries no `reasoning_content`, streamed or not.
+
+### Codex (local Qwen, HTTP Responses)
+
+The `codex-chatgpt` branch adds the Responses wire format to the existing OpenAI server; target client:
+[Codex 0.174.0](https://github.com/openai/codex/releases/tag/rust-v0.174.0). This is an implementation
+checkpoint, not a validated release. Qwen3.8-27B, Qwen4-35B-A3B and Flash-Next are the target models;
+other engines retain their existing APIs. Start the server as usual, e.g.:
+
+```bash
+QE_DEVICES=0,1 server/run.sh 8080 --model models/Qwen3.8-27B-INT4
+curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:8080/v1/codex/models
+```
+
+Set the following in the local Codex `config.toml` (use the model id actually returned by `/v1/models`).
+Keep a separate Codex configuration if also using the hosted OpenAI provider:
+
+```toml
+model = "qwen3.8-27b-qengine"
+model_provider = "qengine"
+model_reasoning_effort = "high"
+web_search = "disabled"
+
+[model_providers.qengine]
+name = "QEngine"
+base_url = "http://127.0.0.1:8080/v1"
+model_catalog_url = "http://127.0.0.1:8080/v1/codex/models"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+supports_standalone_web_search = false
+stream_idle_timeout_ms = 600000
+
+[model_providers.qengine.capabilities]
+remote_compaction = "unsupported"
+external_web_access = false
+```
+
+Use an unmodified Codex client. `remote_compaction = "unsupported"` selects Codex's local compaction.
+The catalog reports the actual fitted context and a conservative 85% compaction threshold; no fixed 1M
+context promise is made. `model_catalog_url` is a Codex-native catalog, not the OpenAI model-list schema.
+With a client that needs a static catalog, save the output of `/v1/codex/models` to a local JSON file
+and point `model_catalog_json` at its absolute path. Do not send ChatGPT credentials to QEngine.
+
+Responses translates the full history (`instructions`, `input` messages, reasoning, calls and results) into
+the same message format used by the existing OpenAI route. The same tokenizer, tool parser, tool-choice masks,
+thinking settings, grammar, scheduler, cache, monitoring and cancellation path are used. Function tools and
+namespaces use stable model-facing names; custom/freeform tools (including `apply_patch`) take a raw string
+argument in the Qwen template and return the corresponding custom call item. The actual grammar is guidance
+for custom tools, not an enforced custom grammar. Ordinary function schemas use the existing model tool
+format, with required arguments and disallowed keys checked before dispatch; full JSON Schema validation
+and generation-time strict tool argument constraints are not yet implemented. Codex validates and executes
+its own tools, under its normal permission and sandbox controls. QEngine does not execute them.
+
+Streaming returns Responses events (`response.created`, output-item and text/reasoning deltas, complete
+tool items, `response.completed` / `response.incomplete` / `response.failed`) instead of Chat chunks or
+`[DONE]`. Actual input/output/cached/reasoning token counts are taken from the existing server statistics.
+Tool items are buffered by the existing parser until complete. A request with `parallel_tool_calls: false`
+rejects a multi-call generation rather than dispatching several calls; a length-limited reply dispatches none.
+Plaintext local reasoning is returned and can be replayed, including when Codex requests
+`reasoning.encrypted_content`; this patch does not implement encrypted reasoning or hosted summaries.
+
+Scope: stateless full history (`store: false`), direct function/custom tools, HTTP/SSE, local compaction.
+Server-managed conversation IDs, remote compaction, WebSockets, hosted tools, encrypted history, file-backed
+media and Responses Lite are not implemented. Image URL inputs reuse `--vision 1` where supported.
+Unsupported item or tool types produce an explicit request error. The pinned Codex integration, continuation
+after cancellation, long sessions, real tool execution, cache parity, image inputs and legacy API regressions
+must all be tested before any support claim. See [validation handoff](advanced.md#codex-patch-validation-handoff).
+
+**Security:** the existing server has no authentication. Keep the loopback binding or use an authenticated
+proxy/firewall for a trusted LAN. Codex owns permissions and approvals; do not disable them for compatibility.
 
 ### Thinking budget and the answer tail
 

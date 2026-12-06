@@ -1321,3 +1321,30 @@ python3 tests/test_grammar.py && python3 tests/test_toolcall_parse.py
 ```
 
 Most other tests need the GPUs and a model (`QE_TEST_MODEL`, `QE_LIB=build/libqflash.so` for Flash-Next).
+
+### Codex patch validation handoff
+
+- Branch: `codex-chatgpt`; upstream baseline `1.7.3` / `7058ef917b08bcab6feff2b4a58ecb67c1131211`.
+- Target: official Codex `rust-v0.174.0`, HTTP Responses, local compaction. Target fork release `1.7.3.1`.
+- Implementation: existing `server/app.py` and `server/model_profile.py`; reuse the existing tool parser,
+  templates, scheduler, grammar, accounting and cache; no extra files, service, dependency or native-engine edits.
+- Status: implementation checkpoint; tests NOT RUN. No tag, release, container or root VERSION bump until the
+  acceptance gates pass. Do not advertise upstream `ghcr.io/bpx03/qengine` images as containing this patch.
+- Next: extend the existing `tests/test_server_mock.py` with Responses fixtures, not a new parallel suite.
+  Verify event ordering and unique IDs, full-history replay, multiline Unicode freeform patch input, namespaced
+  tools, serial/parallel restrictions, malformed requests, incomplete/error/cancelled replies, usage and catalog.
+  Use the existing mock tokenizer / `QE_MOCK_MODEL` and script conventions. Then run the current API/grammar
+  regressions (`test_server_mock.py`, `test_think_budget.py`, `test_grammar.py`, `test_toolcall_parse.py`,
+  `test_tool_choice.py`, `test_disconnect.py`, `test_sse_keepalive.py`) with their documented dependencies.
+- Run the actual pinned Codex CLI in a disposable repository on the running Qwen engine: read, shell, patch,
+  test/fix, repeated tool turns, compact, interrupt, resume and restart the server. Check exact file contents,
+  exit codes, usage, cache reuse (`tests/test_prefix_reuse_http.py` and equivalent Responses requests), and
+  whether any requests leave the local host. Repeat on Qwen3.8-27B, Qwen4-35B-A3B and Flash-Next as available.
+- Open issues to validate: Codex request/catalog deserialization, prompt-token identity after history replay,
+  serial multi-call rejection recovery, custom grammar fidelity, function schema strictness, cancellation and
+  local compaction. Do not count a missing model/GPU or skipped case as a pass. Keep test logs redacted.
+- Keep the fourth release component for this patch only: `1.7.3.1` once validated, reset to `.1` when moving
+  to a new upstream base. Reuse root `VERSION`, build hashes, the existing Docker version argument and
+  the author's release commit convention. When upstream adds equivalent functionality, prefer it.
+
+Resume from this checkpoint; check the branch head and upstream changes first. No other branch should be changed.
