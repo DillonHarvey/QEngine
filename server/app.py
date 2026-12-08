@@ -1327,6 +1327,13 @@ class Generator:
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
         self.seg_cache = collections.OrderedDict()
         self.seg_tokens = 0
+        self.disk_segments = None
+        if getattr(args, 'disk_cache', None):
+            try:
+                from codex_token_cache import TokenCache
+                self.disk_segments = TokenCache(args.disk_cache, self.tok)
+            except Exception as ex:
+                print(f'token disk cache disabled: {ex}', flush=True)
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.gen_turn_tokens = 0
@@ -1989,7 +1996,12 @@ class Generator:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
                 if t is None:
-                    t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                    disk = getattr(self, 'disk_segments', None) if not prot else None
+                    t = disk.get(seg) if disk is not None else None
+                    if t is None:
+                        t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                        if disk is not None:
+                            disk.put(seg, t)
                     self.seg_cache[seg] = t
                     self.seg_tokens += len(t)
                     while self.seg_tokens > 2_000_000 and self.seg_cache:
