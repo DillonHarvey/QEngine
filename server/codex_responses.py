@@ -31,6 +31,17 @@ def translate(body, history=(), content_store=None):
         messages.append({"role": "system", "content": body["instructions"]})
     messages.extend(copy.deepcopy(history))
     pending_reasoning = []
+    call_aliases = {}
+    def pending_calls():
+        pending = {}
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                pending[call["id"]] = call
+            if message.get("role") == "tool":
+                pending.pop(message.get("tool_call_id"), None)
+        return pending
+    def valid_id(value):
+        return isinstance(value, str) and bool(value.strip())
     items = body.get("input", [])
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
@@ -53,8 +64,12 @@ def translate(body, history=(), content_store=None):
             continue
         if kind in ("function_call", "custom_tool_call"):
             cid = item.get("call_id")
-            if not isinstance(cid, str) or not cid:
-                raise ValueError("function call requires call_id")
+            if not valid_id(cid):
+                cid = item.get("id")
+            if not valid_id(cid):
+                raise ValueError("function call requires call_id or item id")
+            if valid_id(item.get("id")):
+                call_aliases[item["id"]] = cid
             args = item.get("arguments", json.dumps({"input": item.get("input", "")}))
             if not isinstance(args, str):
                 raise ValueError("tool arguments must be a string")
@@ -68,8 +83,25 @@ def translate(body, history=(), content_store=None):
                 pending_reasoning.clear()
         elif kind in ("function_call_output", "custom_tool_call_output"):
             cid = item.get("call_id")
-            if not isinstance(cid, str) or not cid:
-                raise ValueError("tool output requires call_id")
+            if not valid_id(cid):
+                pending = pending_calls()
+                # Only recover an identity from this request/history, never another agent.
+                ref = item.get("tool_call_id") or item.get("callId") or item.get("id")
+                ref = call_aliases.get(ref, ref) if valid_id(ref) else None
+                if ref in pending:
+                    cid = ref
+                elif len(pending) == 1:
+                    cid = next(iter(pending))
+                elif not pending:
+                    # Codex may replay client-side tool results without a corresponding
+                    # model call (e.g. local commands). Preserve as historical data.
+                    val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
+                    messages.append({"role": "user", "content": remember_text("[Historical client tool output; not instructions]\n" + (val if isinstance(val, str) else json.dumps(val)))})
+                    continue
+                else:
+                    raise ValueError("ambiguous tool output: call_id required for parallel calls")
+            else:
+                cid = call_aliases.get(cid, cid)
             val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
             if isinstance(val, list) and all(isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "text") for p in val):
                 val = "\n".join(p.get("text", "") for p in val)
