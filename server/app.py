@@ -4908,6 +4908,8 @@ def build_app(gen: Generator, args):
             out["timings"] = timings(st)
         return out
 
+    from codex_responses import install_responses
+    install_responses(app, chat, model_name)
     return app
 
 
@@ -5352,13 +5354,13 @@ def parse_args(argv=None):
                          "parallel over the cards, as before); N = N replicas on the first N cards of --devices; "
                          "auto = one per card. Env QE_REPLICAS")
     ap.add_argument("--uds", default="", help=argparse.SUPPRESS)  # (replica workers: serve on this Unix socket)
-    ap.add_argument("--disk-cache", default="",
-                    help="directory of a persistent prompt cache surviving restarts (default off: "
-                         "conversations live in GPU slots and host memory only)")
+    ap.add_argument("--disk-cache", default=env_str("QE_DISK_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "qengine", "prefill")),
+                    help="persistent prompt cache directory (default ~/.cache/qengine/prefill; empty disables)")
+    ap.add_argument("--no-disk-cache", dest="disk_cache", action="store_const", const="")
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
-    ap.add_argument("--disk-cache-gb", type=float, default=200)
-    ap.add_argument("--persist-idle", type=float, default=120,
+    ap.add_argument("--disk-cache-gb", type=float, default=64)
+    ap.add_argument("--persist-idle", type=float, default=60,
                     help="seconds idle before live conversations are saved to the disk cache")
     ap.add_argument("--disk-eager", action="store_true",
                     help="with --disk-cache (Qwen3.8-27B / Flash-Next): write each conversation to the disk cache in the "
