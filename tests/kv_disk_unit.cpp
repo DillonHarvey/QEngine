@@ -322,6 +322,64 @@ int main() {
         EXPECT(exists(store.path(a)) && exists(store.path(different)) && !exists(store.path(c)));
         EXPECT(store.reclaim(candidates, {}) == a.size + different.size);
     }
+    {   // Integrated V4: two independent manifests share physical blocks, including after restart.
+        const std::string vdir = dir + "/v4";
+        EXPECT(mkdir(vdir.c_str(), 0700) == 0);
+        const std::string a = vdir + "/agent-a.qfk", b = vdir + "/agent-b.qfk";
+        Job one = make_job(a, d);
+        one.incremental = one.shared = true;
+        int err = 0;
+        EXPECT(write_file(one, nullptr, err));
+        EXPECT(one.written_bytes == data_bytes(one.m));
+        auto branch = d;
+        branch[2][0] ^= 3;
+        Job two = make_job(b, branch, 2);
+        two.incremental = two.shared = true;
+        EXPECT(write_file(two, nullptr, err));
+        EXPECT(two.reused_bytes == d[0].size() + d[1].size() + d[3].size());
+        EXPECT(two.written_bytes == d[2].size());
+        Meta ma, mb;
+        EXPECT(read_header(a, "fp-a", ma) == RD_OK && ma.shared);
+        EXPECT(read_header(b, "fp-a", mb) == RD_OK && mb.shared);
+        EXPECT(manifest_block(ma, 0, 0) == manifest_block(mb, 0, 0));
+        int fd = open(b.c_str(), O_RDONLY);
+        std::vector<char> got(d[0].size());
+        EXPECT(read_archive_blob(b, fd, mb, 0, 0, got.data()) && got == d[0]);
+        close(fd);
+        auto scan = scan_shared_blocks(vdir, true);
+        EXPECT(scan.complete && scan.bytes == data_bytes(one.m) + d[2].size() && scan.reclaimed == 0);
+        // An old generation still protects its block even after the latest manifest changes.
+        Job next = make_job(b, d, 2);
+        next.incremental = next.shared = true;
+        EXPECT(write_file(next, nullptr, err));
+        EXPECT(unlink(a.c_str()) == 0);
+        scan = scan_shared_blocks(vdir, true);
+        EXPECT(scan.complete && scan.reclaimed == 0);
+        patch(b, (long)kSlot0, 1); // recover generation 1, whose unique state must still exist
+        EXPECT(read_header(b, "fp-a", mb) == RD_OK && mb.generation == 1);
+        fd = open(b.c_str(), O_RDONLY);
+        got.resize(branch[2].size());
+        EXPECT(read_archive_blob(b, fd, mb, 1, 0, got.data()) && got == branch[2]);
+        close(fd);
+        EXPECT(unlink(b.c_str()) == 0);
+        scan = scan_shared_blocks(vdir, true);
+        EXPECT(scan.complete && scan.bytes == 0 && scan.reclaimed == data_bytes(one.m) + d[2].size());
+        // A corrupt shared block must cause a cache miss or an inline fallback, never a false hit.
+        Job c = make_job(a, d);
+        c.incremental = c.shared = true;
+        EXPECT(write_file(c, nullptr, err));
+        EXPECT(read_header(a, "fp-a", ma) == RD_OK);
+        SharedBlockStore store(vdir);
+        patch(store.path(manifest_block(ma, 0, 0)), 0, 1);
+        Job repair = make_job(b, d, 2);
+        repair.incremental = repair.shared = true;
+        EXPECT(write_file(repair, nullptr, err));
+        EXPECT(read_header(b, "fp-a", mb) == RD_OK && mb.blobs[0].offsets[0] != 0);
+        fd = open(b.c_str(), O_RDONLY);
+        got.resize(d[0].size());
+        EXPECT(read_archive_blob(b, fd, mb, 0, 0, got.data()) && got == d[0]);
+        close(fd);
+    }
     std::string rm = "rm -rf " + dir;
     EXPECT(system(rm.c_str()) == 0);
     printf(fails ? "kv_disk_unit: %d FAILED\n" : "kv_disk_unit: ok\n", fails);
