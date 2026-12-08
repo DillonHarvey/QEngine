@@ -226,3 +226,11 @@ Several conversations at once with 1.7.4 (thinking closes inside the batched ste
 ## Limits
 
 - The MTP head ships as in the original model (a fine-tuned head is not part of this release).
+
+## Codex branch: live hybrid KV pool
+
+On a dual-GPU Qwen4 server the Codex branch defaults to `--kv-mode hybrid --kv-ram-gb 64` unless an explicit KV mode is supplied. Unlike the idle archive and the RAM-only streamed mode, hybrid mode uses disjoint logical rows: the lower portion is physically backed by VRAM, and the upper portion by mapped host RAM. The attention kernels read VRAM rows directly and access overflow rows through the spill cache or mapped RAM. The full indexer remains on the GPU. A conversation can span both tiers; the scheduler's slot limits and per-conversation `--max-ctx` still apply.
+
+The 64 GB target is decimal GB across the engine's ranks, not per GPU. Host memory and WDDM mapping limits may lower it; replica workers divide the target. The direct VRAM capacity is fitted after weights, runtime reserves, the indexer, and spill-cache overhead. The separate idle archive has a reduced default (8 GB plus a 1 GB pinned-prefix budget before planning). CUDA/driver support determines whether host backing can be pinned lazily; Windows may reserve it at startup. This mode uses TP rather than D3/pipeline prefill. Native GPU validation is required before relying on it for production workloads.
+
+Inspect `GET /props`: `kv_cache`, `kv_pool_tokens` (startup live capacity), `kv_pool_max_tokens`, `kv_vram_tokens`, and `kv_ram_tokens`. Live occupancy appears in the dashboard's KV tiers. Explicit opt-out: `--kv-mode vram` (or `FLASH_KV=vram`); existing `--kv-mode ram` retains the RAM-backed mode.
