@@ -37,6 +37,7 @@ SIGS = {
     "qe_num_slots": (c_int, [c_void_p]),
     "qe_pool_tokens": (c_i64, [c_void_p]),
     "qe_kv_in_ram": (c_int, [c_void_p]),
+    "qe_kv_tier_info": (None, [c_void_p, P_i64]),
     "qe_host_mem_info": (c_int, [c_void_p, c_char_p, c_int]),
     "qe_graph_info": (c_int, [c_void_p, c_char_p, c_int]),
     "qe_can_admit": (c_int, [c_void_p, c_int]),
@@ -154,7 +155,7 @@ GROUPS = {
                  "qe_vocab"),
     "vision": ("qe_start_mm", "qe_start_begin"),
 }
-SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
+SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_kv_tier_info", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
           "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_force", "qe_cut_after",
           "qe_logits_batched", "qe_logits_top")
 
@@ -221,6 +222,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if 0 < self.pool_tokens < self.max_t:
             self.max_t = int(self.pool_tokens)
         self.kv_in_ram = bool(L.qe_kv_in_ram(self.h)) if "qe_kv_in_ram" in self.fns else False
+        self.kv_mode = "ram" if self.kv_in_ram else "vram"
+        self.kv_vram_tokens = 0 if self.kv_in_ram else self.pool_tokens
+        self.kv_ram_tokens = self.pool_tokens if self.kv_in_ram else 0
+        if "qe_kv_tier_info" in self.fns:
+            tiers = (ctypes.c_longlong * 3)()
+            L.qe_kv_tier_info(self.h, tiers)
+            self.kv_mode = {0: "vram", 1: "ram", 2: "hybrid"}.get(tiers[0], self.kv_mode)
+            self.kv_vram_tokens, self.kv_ram_tokens = int(tiers[1]), int(tiers[2])
+        self.kv_pool_max_tokens = self.kv_vram_tokens + self.kv_ram_tokens
         # parallel mode of the run (FLASH_PAR / the boot-time pick); PP x TP serves no images: those
         # requests are refused with a clear message instead of reaching the engine
         self.par = {"mode": "tp"}
@@ -718,7 +728,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 r = cb[6 * k:6 * k + 6]
                 cl.append({"id": r[0], "tokens": r[1], "where": "slot %d" % r[2] if r[2] >= 0 else "archive",
                               "idle_s": round(r[3] / 1000.0, 1) if r[3] >= 0 else None, "generating": bool(r[5])})
-        return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
+        resident = getattr(self, "kv_vram_tokens", 0 if self.kv_in_ram else self.pool_tokens)
+        overflow = getattr(self, "kv_ram_tokens", self.pool_tokens if self.kv_in_ram else 0)
+        vram_used = sum(max(0, min(s["pos"], resident - s["off"])) for s in slots if s["cap"] and not s["paused"])
+        ram_used = sum(max(0, s["pos"] - max(0, resident - s["off"])) for s in slots if s["cap"] and not s["paused"])
+        return {"pool_tokens": self.pool_now(), "max_context": self.max_t, "slots": slots, "conversations": cl,
+                "kv_tiers": {"mode": getattr(self, "kv_mode", "ram" if self.kv_in_ram else "vram"),
+                             "vram_tokens": resident, "ram_tokens": overflow,
+                             "vram_used_tokens": vram_used, "ram_used_tokens": ram_used,
+                             "max_tokens": resident + overflow},
                 "archives": {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
                              "pinned_bytes": a[4], "pinned_used": a[5]},
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},
