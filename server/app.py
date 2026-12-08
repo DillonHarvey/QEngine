@@ -4471,6 +4471,17 @@ def build_app(gen: Generator, args):
     async def steering():
         return gen.steer
 
+    @app.get("/v1/cache/tokens/stats")
+    async def token_cache_stats():
+        disk = getattr(gen, "disk_segments", None)
+        if disk is None:
+            return {"enabled": False}
+        with gen.seg_lock:
+            try:
+                return {"enabled": True, **disk.stats()}
+            except Exception as ex:
+                return {"enabled": True, "error": str(ex)}
+
     @app.get("/health")
     async def health():
         return {"status": "ok"}
