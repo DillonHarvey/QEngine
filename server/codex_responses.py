@@ -119,6 +119,24 @@ def translate(body, history=(), content_store=None):
         out["tool_choice"] = choice
     return out, custom
 
+def merge_call_delta(calls, delta):
+    """Accumulate chat tool-call fragments by index, preserving exact argument bytes."""
+    index = delta.get("index", 0)
+    if type(index) is not int or index < 0:
+        raise ValueError("invalid tool call index")
+    call = calls.setdefault(index, {"index": index, "type": "function", "function": {"name": "", "arguments": ""}})
+    if delta.get("id"):
+        if call.get("id") and call["id"] != delta["id"]:
+            raise ValueError("tool call ID changed during streaming")
+        call["id"] = delta["id"]
+    for key in ("name", "arguments"):
+        value = delta.get("function", {}).get(key)
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError("invalid tool call fragment")
+            call["function"][key] += value
+    return call
+
 def install_responses(app, chat, model_name, cache_dir=None):
     from codex_content_store import ContentStore
     try:
@@ -197,6 +215,8 @@ def install_responses(app, chat, model_name, cache_dir=None):
             item = {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": call["id"], "name": f["name"], "arguments": f["arguments"], "status": "completed"}
             if f["name"] in custom:
                 args = json.loads(f["arguments"])
+                if not isinstance(args, dict) or not isinstance(args.get("input"), str):
+                    raise ValueError("custom tool input must be text")
                 item.update(type="custom_tool_call", input=args["input"])
                 item.pop("arguments")
             return item
@@ -209,7 +229,11 @@ def install_responses(app, chat, model_name, cache_dir=None):
             return dict(base, status="incomplete" if truncated else "completed", output=output, usage=usage(u), incomplete_details={"reason": "max_output_tokens"} if truncated else None)
         if not isinstance(result, StreamingResponse):
             msg = result["choices"][0]["message"]
-            output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
+            try:
+                output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
+            except (ValueError, KeyError, TypeError) as ex:
+                log.warning("Invalid generated tool call: %s", ex)
+                return JSONResponse({"error": {"message": "invalid generated tool call", "type": "server_error"}}, status_code=502)
             response = terminal(output, result.get("usage", {}), result["choices"][0].get("finish_reason"))
             save(body, translated, response, msg)
             return response
@@ -222,7 +246,7 @@ def install_responses(app, chat, model_name, cache_dir=None):
                 return "event: " + kind + "\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
             yield event("response.created", response=base)
             yield event("response.in_progress", response=base)
-            output, text, calls, u = [], "", [], {}
+            output, text, calls, u = [], "", {}, {}
             mid = None
             finished = False
             finish = None
@@ -256,7 +280,8 @@ def install_responses(app, chat, model_name, cache_dir=None):
                                     yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
                                 text += delta["content"]
                                 yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=delta["content"])
-                            calls.extend(delta.get("tool_calls", []))
+                            for fragment in delta.get("tool_calls", []):
+                                merge_call_delta(calls, fragment)
                 if not finished:
                     raise RuntimeError("generation stream ended prematurely")
                 if mid is not None:
@@ -265,6 +290,7 @@ def install_responses(app, chat, model_name, cache_dir=None):
                     yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
                     yield event("response.output_item.done", output_index=0, item=mid)
                     output.append(mid)
+                calls = [calls[i] for i in sorted(calls)]
                 for call in calls:
                     item = call_item(call)
                     i = len(output)
@@ -284,7 +310,10 @@ def install_responses(app, chat, model_name, cache_dir=None):
                 save(body, translated, response, assistant)
                 yield event("response." + response["status"], response=response)
             except Exception as ex:
+                log.exception("Responses stream failed")
                 yield event("response.failed", response=dict(base, status="failed", error={"code": "server_error", "message": str(ex)}))
             finally:
-                await result.body_iterator.aclose()
+                close = getattr(result.body_iterator, "aclose", None)
+                if close is not None:
+                    await close()
         return StreamingResponse(events(), media_type="text/event-stream")
