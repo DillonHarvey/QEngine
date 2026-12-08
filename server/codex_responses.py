@@ -3,6 +3,10 @@ import json
 import time
 import uuid
 import copy
+import sqlite3
+import logging
+
+log = logging.getLogger(__name__)
 from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -11,6 +15,13 @@ def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
 
 def translate(body, history=(), content_store=None):
+    def remember_text(value):
+        if content_store is not None and body.get("store", True) is not False and isinstance(value, str) and len(value) >= 4096:
+            try:
+                content_store.put(value)
+            except (ValueError, OSError, sqlite3.Error):
+                log.debug("content cache write skipped", exc_info=True)
+        return value
     def resolve(ref):
         if content_store is None:
             raise ValueError("content references unavailable")
@@ -45,14 +56,16 @@ def translate(body, history=(), content_store=None):
             if not isinstance(cid, str) or not cid:
                 raise ValueError("tool output requires call_id")
             val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
-            messages.append({"role": "tool", "tool_call_id": cid, "content": val if isinstance(val, str) else json.dumps(val)})
+            if isinstance(val, list) and all(isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "text") for p in val):
+                val = "\n".join(p.get("text", "") for p in val)
+            messages.append({"role": "tool", "tool_call_id": cid, "content": remember_text(val if isinstance(val, str) else json.dumps(val))})
         elif kind == "message":
             content = item.get("content", "")
             if isinstance(content, list):
                 parts = []
                 for p in content:
                     if p.get("type") in ("input_text", "output_text", "text"):
-                        parts.append({"type": "text", "text": p.get("text", "")})
+                        parts.append({"type": "text", "text": remember_text(p.get("text", ""))})
                     elif p.get("type") == "input_text_ref":
                         parts.append({"type": "text", "text": resolve(p["content_id"])})
                     elif p.get("type") == "input_image":
@@ -60,12 +73,19 @@ def translate(body, history=(), content_store=None):
                     else:
                         raise ValueError("unsupported content type: " + str(p.get("type")))
                 content = parts
-            messages.append({"role": item.get("role", "user"), "content": content})
+            messages.append({"role": item.get("role", "user"), "content": remember_text(content)})
         else:
             raise ValueError("unsupported input item: " + str(kind))
     tools, custom = [], set()
+    names = set()
+    skipped = []
     for tool in body.get("tools", []):
         kind = tool.get("type")
+        if kind in ("function", "custom"):
+            name = tool.get("name")
+            if not isinstance(name, str) or not name or name in names:
+                raise ValueError("tool name missing or duplicated")
+            names.add(name)
         if kind == "function":
             tools.append({"type": "function", "function": {k: tool[k] for k in ("name", "description", "parameters") if k in tool}})
         elif kind == "custom":
@@ -73,7 +93,11 @@ def translate(body, history=(), content_store=None):
             custom.add(name)
             tools.append({"type": "function", "function": {"name": name, "description": tool.get("description", ""), "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}}})
         else:
-            raise ValueError("unsupported tool type: " + str(kind))
+            skipped.append(kind)
+    if skipped:
+        if body.get("tool_choice") == "required":
+            raise ValueError("required tool set includes unsupported types: " + str(skipped))
+        log.warning("Ignoring unsupported optional tools: %s", skipped)
     out = {"messages": messages, "tools": tools, "stream": bool(body.get("stream")), "model": body.get("model")}
     for k in ("temperature", "top_p", "metadata"):
         if k in body:
@@ -86,7 +110,11 @@ def translate(body, history=(), content_store=None):
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom"):
             raise ValueError("unsupported tool_choice")
+        if choice.get("name") not in names:
+            raise ValueError("selected tool is unavailable")
         choice = {"type": "function", "function": {"name": choice["name"]}}
+    if choice == "required" and not tools:
+        raise ValueError("required tool set is empty")
     if choice is not None:
         out["tool_choice"] = choice
     return out, custom
@@ -104,7 +132,7 @@ def install_responses(app, chat, model_name, cache_dir=None):
             body = await req.json()
             key = content_store.put(body["text"])
             return {"content_id": key, "bytes": len(body["text"].encode("utf-8"))}
-        except (ValueError, KeyError, TypeError) as ex:
+        except (ValueError, KeyError, TypeError, sqlite3.Error) as ex:
             return error(str(ex), "text")
 
     durable = None
