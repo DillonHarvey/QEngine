@@ -169,5 +169,65 @@ class CodexTests(unittest.TestCase):
             translate({"input": [{"type": "compaction", "encrypted_content": "invalid"}]}, content_store=c)
         c.close()
 
+    def test_reasoning_summary_nonstream(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        requests = []
+        async def chat(req):
+            body = await req.json()
+            requests.append(body)
+            if len(requests) == 1:
+                return {"choices": [{"message": {"content": "answer", "reasoning_content": "raw local reasoning"}, "finish_reason": "stop"}]}
+            self.assertFalse(body["enable_thinking"])
+            self.assertEqual(body["tool_choice"], "none")
+            return {"choices": [{"message": {"content": "Approach summary"}, "finish_reason": "stop"}]}
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            response = client.post("/v1/responses", json={"input": "question"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["output"][-1]["summary"][0]["text"], "Approach summary")
+            self.assertNotIn("raw local reasoning", response.text)
+            self.assertEqual(len(requests), 2)
+
+    def test_reasoning_summary_stream(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from fastapi.responses import StreamingResponse
+        import json
+        async def chat(req):
+            body = await req.json()
+            if not body["stream"]:
+                return {"choices": [{"message": {"content": "Summary"}, "finish_reason": "stop"}]}
+            async def chunks():
+                for delta, finish in [({"reasoning_content": "raw local reasoning"}, None), ({"content": "answer"}, None), ({}, "stop")]:
+                    yield "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(chunks())
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            response = client.post("/v1/responses", json={"input": "question", "stream": True})
+            events = [json.loads(l[6:]) for l in response.text.splitlines() if l.startswith("data: ")]
+            self.assertEqual(events[-1]["type"], "response.completed")
+            self.assertEqual(events[-1]["response"]["output"][-1]["summary"][0]["text"], "Summary")
+            self.assertTrue(any(e["type"] == "response.reasoning_summary_text.delta" for e in events))
+            self.assertNotIn("raw local reasoning", response.text)
+
+    def test_reasoning_summary_disabled(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        requests = []
+        async def chat(req):
+            requests.append(await req.json())
+            return {"choices": [{"message": {"content": "answer", "reasoning_content": "raw local reasoning"}, "finish_reason": "stop"}]}
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            response = client.post("/v1/responses", json={"input": "question", "reasoning": {"summary": "none"}})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(len(response.json()["output"]), 1)
+
 if __name__ == "__main__":
     unittest.main()
