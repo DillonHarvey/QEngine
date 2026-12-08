@@ -2,16 +2,19 @@
 import json
 import time
 import uuid
+import copy
+from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
 
-def translate(body):
+def translate(body, history=()):
     messages = []
     if body.get("instructions"):
         messages.append({"role": "system", "content": body["instructions"]})
+    messages.extend(copy.deepcopy(history))
     items = body.get("input", [])
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
@@ -22,7 +25,7 @@ def translate(body):
         if kind == "reasoning":
             continue
         if kind in ("function_call", "custom_tool_call"):
-            cid = item.get("call_id") or item.get("id")
+            cid = item.get("call_id")
             if not isinstance(cid, str) or not cid:
                 raise ValueError("function call requires call_id")
             args = item.get("arguments", json.dumps({"input": item.get("input", "")}))
@@ -81,21 +84,45 @@ def translate(body):
     return out, custom
 
 def install_responses(app, chat, model_name):
+    records = OrderedDict()
+    record_bytes = 0
+    def save(body, translated, response, assistant):
+        nonlocal record_bytes
+        if body.get("store", True) is False:
+            return
+        history = copy.deepcopy(translated["messages"])
+        if body.get("instructions") and history:
+            history.pop(0)
+        history.append(copy.deepcopy(assistant))
+        size = len(json.dumps([history, response]).encode("utf-8"))
+        if size > 128 * 1024 * 1024:
+            return
+        records[response["id"]] = (history, response, size)
+        record_bytes += size
+        while len(records) > 256 or record_bytes > 128 * 1024 * 1024:
+            _, (_, _, old_size) = records.popitem(last=False)
+            record_bytes -= old_size
+
+    @app.get("/v1/responses/{response_id}")
+    async def retrieve(response_id: str):
+        if response_id not in records:
+            return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error", "code": "response_not_found"}}, status_code=404)
+        return records[response_id][1]
+
     @app.post("/v1/responses")
     async def responses(req: Request):
         try:
             body = await req.json()
-            if body.get("previous_response_id"):
-                return error("previous_response_id is not implemented; replay input items", "previous_response_id")
-            translated, custom = translate(body)
+            previous = body.get("previous_response_id")
+            if previous and previous not in records:
+                return error("previous response not found; replay input items", "previous_response_id")
+            translated, custom = translate(body, records[previous][0] if previous else ())
         except (ValueError, KeyError, TypeError, AttributeError) as ex:
             return error(str(ex), "input")
-        payload = json.dumps(translated).encode()
-        async def receive():
-            return {"type": "http.request", "body": payload, "more_body": False}
-        proxy = Request(req.scope, receive)
-        proxy._json = translated
-        proxy._receive = req.receive
+        class TranslatedRequest(Request):
+            async def json(self):
+                return translated
+        proxy = TranslatedRequest(req.scope, req.receive)
         result = await chat(proxy)
         if isinstance(result, JSONResponse):
             return result
@@ -113,10 +140,15 @@ def install_responses(app, chat, model_name):
             return {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
         def message(content):
             return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
+        def terminal(output, u, finish):
+            truncated = finish == "length"
+            return dict(base, status="incomplete" if truncated else "completed", output=output, usage=usage(u), incomplete_details={"reason": "max_output_tokens"} if truncated else None)
         if not isinstance(result, StreamingResponse):
             msg = result["choices"][0]["message"]
             output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
-            return dict(base, status="completed", output=output, usage=usage(result.get("usage", {})))
+            response = terminal(output, result.get("usage", {}), result["choices"][0].get("finish_reason"))
+            save(body, translated, response, msg)
+            return response
         async def events():
             seq = 0
             def event(kind, **fields):
@@ -129,6 +161,8 @@ def install_responses(app, chat, model_name):
             output, text, calls, u = [], "", [], {}
             mid = None
             finished = False
+            finish = None
+            reasoning = ""
             try:
                 async for chunk in result.body_iterator:
                     if isinstance(chunk, bytes):
@@ -149,6 +183,8 @@ def install_responses(app, chat, model_name):
                         u = data.get("usage", u)
                         for c in data.get("choices", []):
                             delta = c.get("delta", {})
+                            finish = c.get("finish_reason") or finish
+                            reasoning += delta.get("reasoning_content") or ""
                             if delta.get("content"):
                                 if mid is None:
                                     mid = message("")
@@ -175,7 +211,14 @@ def install_responses(app, chat, model_name):
                     yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
                     yield event("response.output_item.done", output_index=i, item=item)
                     output.append(item)
-                yield event("response.completed", response=dict(base, status="completed", output=output, usage=usage(u)))
+                response = terminal(output, u, finish)
+                assistant = {"role": "assistant", "content": text}
+                if calls:
+                    assistant["tool_calls"] = [{k: v for k, v in call.items() if k != "index"} for call in calls]
+                if reasoning:
+                    assistant["reasoning_content"] = reasoning
+                save(body, translated, response, assistant)
+                yield event("response." + response["status"], response=response)
             except Exception as ex:
                 yield event("response.failed", response=dict(base, status="failed", error={"code": "server_error", "message": str(ex)}))
             finally:
