@@ -4,7 +4,8 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
-from codex_responses import translate
+from codex_responses import translate, merge_call_delta, install_responses
+from codex_content_store import ContentStore
 from codex_response_store import ResponseStore
 from codex_token_cache import TokenCache
 
@@ -67,6 +68,76 @@ class CodexTests(unittest.TestCase):
     def test_missing_call_id(self):
         with self.assertRaises(ValueError):
             translate({"input": [{"type": "function_call_output", "output": "ok"}]})
+
+    def test_fragmented_parallel_calls(self):
+        calls = {}
+        merge_call_delta(calls, {"index": 0, "id": "call_a", "function": {"name": "shell", "arguments": "{\"cmd\":"}})
+        merge_call_delta(calls, {"index": 1, "id": "call_b", "function": {"name": "read", "arguments": "{}"}})
+        merge_call_delta(calls, {"index": 0, "function": {"arguments": "\"echo hello\"}"}})
+        import json
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"cmd": "echo hello"})
+        self.assertEqual(calls[1]["id"], "call_b")
+        with self.assertRaises(ValueError):
+            merge_call_delta(calls, {"index": 0, "id": "different"})
+
+    def test_content_reference_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = ContentStore(d)
+            original = "file line\n" * 800
+            key = c.put(original)
+            self.assertEqual(key, c.put(original))
+            c.close()
+            c = ContentStore(d)
+            out, _ = translate({"input": [{"type": "function_call_output", "call_id": "call_1", "content_id": key}]}, content_store=c)
+            self.assertEqual(out["messages"][0]["content"], original)
+            with self.assertRaises(ValueError):
+                c.get("missing")
+            c.close()
+
+    def test_optional_tools(self):
+        b = {"input": "hello", "tools": [{"type": "web_search"}, {"type": "function", "name": "shell"}]}
+        out, _ = translate(b)
+        self.assertEqual(len(out["tools"]), 1)
+        with self.assertRaises(ValueError):
+            translate(dict(b, tool_choice="required"))
+        with self.assertRaises(ValueError):
+            translate(dict(b, tool_choice={"type": "function", "name": "missing"}))
+
+    def test_automatic_content_cache(self):
+        c = ContentStore()
+        text = "x" * 4096
+        import hashlib
+        key = "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+        translate({"input": text, "store": False}, content_store=c)
+        with self.assertRaises(ValueError):
+            c.get(key)
+        translate({"input": text}, content_store=c)
+        self.assertEqual(c.get(key), text)
+        c.close()
+
+    def test_streaming_response(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from fastapi.responses import StreamingResponse
+        import json
+        async def chat(req):
+            body = await req.json()
+            self.assertTrue(body["stream"])
+            async def chunks():
+                for delta, finish in [({"content": "hello"}, None), ({"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "shell", "arguments": "{}"}}]}, None), ({}, "tool_calls")]:
+                    yield "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(chunks(), media_type="text/event-stream")
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            response = client.post("/v1/responses", json={"input": "hello", "stream": True, "tools": [{"type": "function", "name": "shell"}]})
+            self.assertEqual(response.status_code, 200)
+            events = [json.loads(l[6:]) for l in response.text.splitlines() if l.startswith("data: ")]
+            self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
+            self.assertEqual(events[-1]["type"], "response.completed")
+            self.assertEqual(events[-1]["response"]["output"][1]["call_id"], "call_1")
+            self.assertEqual(client.get("/v1/responses/" + events[-1]["response"]["id"]).status_code, 200)
 
 if __name__ == "__main__":
     unittest.main()
