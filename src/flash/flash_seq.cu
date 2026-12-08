@@ -12,6 +12,7 @@
 #include <cstring>
 #include "../env.h"
 #include "flash.h"
+#include "kv_hybrid.h"
 #include "../kernels/watchdog.cuh"
 #include "../idle_probe.cuh"
 #include <map>
@@ -38,16 +39,30 @@ void Worker::kv_pieces_at(int base, int t0, int t1, std::vector<Piece>& out) {
     const int b0 = r0 / IDX_R, b1 = (r1 + IDX_R - 1) / IDX_R;
     const size_t row = (size_t)NKV * kv_hb(), srow = (size_t)NKV * kv_sf();  // K / V bytes, scale floats per row
     for (const KvBase& k : kvb_) {
-        // streaming: the K / V rows are the host rows (copies use cudaMemcpyDefault; writers call kv_inval)
-        uint8_t* kc = k.hm ? k.hm->hk : k.kc;
-        uint8_t* vc = k.hm ? k.hm->hv : k.vc;
-        float* ks = k.hm ? k.hm->hks : k.ks;
-        float* vs = k.hm ? k.hm->hvs : k.vs;
-        out.push_back({(char*)kc + (rb + r0) * row, (size_t)(r1 - r0) * row});
-        out.push_back({(char*)vc + (rb + r0) * row, (size_t)(r1 - r0) * row});
-        out.push_back({(char*)(ks + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
-        out.push_back({(char*)(vs + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
-        out.push_back({(char*)(k.ikb + (rb / IDX_R + b0) * IDX_HD), (size_t)(b1 - b0) * IDX_HD * 2});
+        // Preserve the original archive's logical K,V,KS,VS,indexer ordering.
+        // Hybrid arrays have two pieces per K/V array, including zero-length pieces.
+        // The stable shape lets partial restore use the correct offsets even at the spill boundary.
+        if (kvhybrid_) {
+            const auto span = qe_kvhybrid::split(rb + r0, (size_t)(r1 - r0), k.hm->resident_rows);
+            auto add = [&](char* gpu, char* host, size_t stride, int kind) {
+                out.push_back({span.gpu_rows ? gpu + span.gpu_offset * stride : nullptr, span.gpu_rows * stride, kind});
+                out.push_back({span.ram_rows ? host + span.ram_offset * stride : nullptr, span.ram_rows * stride, kind});
+            };
+            add((char*)k.hm->rk, (char*)k.hm->hk, row, 0);
+            add((char*)k.hm->rv, (char*)k.hm->hv, row, 1);
+            add((char*)k.hm->rks, (char*)k.hm->hks, srow * 4, 2);
+            add((char*)k.hm->rvs, (char*)k.hm->hvs, srow * 4, 3);
+        } else {
+            uint8_t* kc = k.hm ? k.hm->hk : k.kc;
+            uint8_t* vc = k.hm ? k.hm->hv : k.vc;
+            float* ks = k.hm ? k.hm->hks : k.ks;
+            float* vs = k.hm ? k.hm->hvs : k.vs;
+            out.push_back({(char*)kc + (rb + r0) * row, (size_t)(r1 - r0) * row, 0});
+            out.push_back({(char*)vc + (rb + r0) * row, (size_t)(r1 - r0) * row, 1});
+            out.push_back({(char*)(ks + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4, 2});
+            out.push_back({(char*)(vs + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4, 3});
+        }
+        out.push_back({(char*)(k.ikb + (rb / IDX_R + b0) * IDX_HD), (size_t)(b1 - b0) * IDX_HD * 2, 4});
     }
 }
 
@@ -776,12 +791,38 @@ void Worker::kv_move(int from, int to, int ntok) {
     std::vector<int> starts;
     for (int r = 0; r < nr; r += chunk) starts.push_back(r);
     if (to > from) std::reverse(starts.begin(), starts.end());  // moving up: highest chunk first
-    if (kvs_) CUDA_CHECK(cudaStreamSynchronize(st_));  // host rows written by queued kernels before the host moves them
+    if (kvs_) {
+        CUDA_CHECK(cudaStreamSynchronize(st_));  // host rows written by queued kernels before the host moves them
+        if (kvhybrid_) kv_host_ensure(std::max(from, to) + (nr + p_.own - 1) / p_.own, false);
+    }
     for (int r : starts) {
         const int n = std::min(chunk, nr - r);
         const int b0 = r / IDX_R, b1 = (r + n + IDX_R - 1) / IDX_R;
         for (const KvBase& k : kvb_) {
-            if (k.hm) {  // KV in RAM: host rows, moved on the host (a copy may span several pinned slabs)
+            if (kvhybrid_) {
+                // Source/destination may straddle the exclusive VRAM/RAM boundary.
+                // Each outer chunk is nonoverlapping (bounded by the displacement).
+                auto move = [&](char* gpu, char* host, size_t stride) {
+                    const size_t bound = k.hm->resident_rows;
+                    size_t a = fb + r, b = tb + r, left = (size_t)n;
+                    while (left) {
+                        const size_t take = std::min(qe_kvhybrid::next_span(a, left, bound),
+                                                     qe_kvhybrid::next_span(b, left, bound));
+                        const bool ah = a >= bound, bh = b >= bound;
+                        char* src = ah ? host + (a - bound) * stride : gpu + a * stride;
+                        char* dst = bh ? host + (b - bound) * stride : gpu + b * stride;
+                        if (ah && bh) {
+                            CUDA_CHECK(cudaStreamSynchronize(st_));
+                            memmove(dst, src, take * stride);
+                        } else CUDA_CHECK(cudaMemcpyAsync(dst, src, take * stride, cudaMemcpyDefault, st_));
+                        a += take; b += take; left -= take;
+                    }
+                };
+                move((char*)k.hm->rk, (char*)k.hm->hk, row);
+                move((char*)k.hm->rv, (char*)k.hm->hv, row);
+                move((char*)k.hm->rks, (char*)k.hm->hks, sr * 4);
+                move((char*)k.hm->rvs, (char*)k.hm->hvs, sr * 4);
+            } else if (k.hm) {  // KV in RAM: host rows, moved on the host (a copy may span several pinned slabs)
                 memmove(k.hm->hk + (tb + r) * row, k.hm->hk + (fb + r) * row, (size_t)n * row);
                 memmove(k.hm->hv + (tb + r) * row, k.hm->hv + (fb + r) * row, (size_t)n * row);
                 memmove(k.hm->hks + (tb + r) * sr, k.hm->hks + (fb + r) * sr, (size_t)n * sr * 4);
