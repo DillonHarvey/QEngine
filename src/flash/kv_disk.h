@@ -25,6 +25,8 @@
 #include <deque>
 #include <memory>
 #include <map>
+#include <set>
+#include <dirent.h>
 #include <tuple>
 #include <limits>
 #include <mutex>
@@ -36,6 +38,7 @@ namespace kvd {
 
 constexpr char kMagic[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '2'};
 constexpr char kMagic3[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '3'};
+constexpr char kMagic4[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '4'};
 constexpr uint64_t kSlot0 = 4096, kSlot1 = 8192, kDataStart = 12288;
 constexpr uint32_t kMaxHeader = 1u << 28;
 constexpr size_t kChunk = (size_t)64 << 20;
@@ -88,6 +91,7 @@ struct Meta {
     std::vector<BlobMeta> blobs;
     uint64_t data_off = 0, total = 0;  // V2 first blob offset, logical bytes of all blobs
     bool incremental = false;
+    bool shared = false; // V4: offset zero identifies a content-addressed external block
     uint64_t generation = 0, file_bytes = 0;  // V3 committed file end; V2 exact file length
 };
 inline uint64_t data_bytes(const Meta& m) {
@@ -123,7 +127,7 @@ inline std::vector<char> encode_header(Meta& m) {
     }
     const char* t = (const char*)m.toks.data();
     body.insert(body.end(), t, t + m.toks.size() * 4);
-    const char* magic = m.incremental ? kMagic3 : kMagic;
+    const char* magic = m.shared ? kMagic4 : m.incremental ? kMagic3 : kMagic;
     std::vector<char> out(magic, magic + 8);
     put(out, (uint32_t)body.size());
     out.insert(out.end(), body.begin(), body.end());
@@ -203,8 +207,9 @@ inline Read decode_header(int fd, uint64_t limit, uint64_t start, bool inc, cons
     if (start > limit || limit - start < 20) return bad("truncated header");
     char mg[8];
     uint32_t len = 0;
-    if (!read_all(fd, mg, 8, start) || memcmp(mg, inc ? kMagic3 : kMagic, 8) != 0)
-        return bad("invalid manifest magic");
+    if (!read_all(fd, mg, 8, start)) return bad("invalid manifest magic");
+    const bool shared = inc && memcmp(mg, kMagic4, 8) == 0;
+    if (!shared && memcmp(mg, inc ? kMagic3 : kMagic, 8) != 0) return bad("invalid manifest magic");
     if (!read_all(fd, &len, 4, start + 8) || len > kMaxHeader || (uint64_t)len + 20 > limit - start)
         return bad("truncated header");
     const uint64_t header_end = start + 20ull + len;
@@ -223,6 +228,7 @@ inline Read decode_header(int fd, uint64_t limit, uint64_t start, bool inc, cons
     };
     m = Meta{};
     m.incremental = inc;
+    m.shared = shared;
     uint32_t fl = 0, nb = 0;
     int32_t n = 0, kv = 0, ng = 0;
     if (!get(&fl, 4) || fl > len - off) return bad("header fields");
@@ -252,9 +258,11 @@ inline Read decode_header(int fd, uint64_t limit, uint64_t start, bool inc, cons
             if (!get(&b.size[r], 8) || !get(&b.hash[r], 8)) return bad("header fields");
             if (b.size[r] > std::numeric_limits<uint64_t>::max() - total) return bad("data size overflow");
             total += b.size[r];
-            if (inc && (!get(&b.offsets[r], 8) || b.offsets[r] < kDataStart ||
-                        b.offsets[r] > start || b.size[r] > start - b.offsets[r]))
-                return bad("invalid blob offset");
+            if (inc) {
+                if (!get(&b.offsets[r], 8)) return bad("invalid blob offset");
+                if (!(shared && b.offsets[r] == 0) && (b.offsets[r] < kDataStart ||
+                    b.offsets[r] > start || b.size[r] > start - b.offsets[r])) return bad("invalid blob offset");
+            }
         }
         if (b.kind < KV_SEG || b.kind > CK_STATE || b.a < 0) return bad("header fields");
         if (b.kind == KV_SEG ? b.b <= b.a || b.a >= n : b.a > n) return bad("header fields");
@@ -281,7 +289,8 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
     if (size < 8) return RD_NOT_OURS;
     if (!read_all(fd, mg, 8, 0)) return bad("cannot read");
     if (memcmp(mg, kMagic, 8) == 0) return decode_header(fd, size, 0, false, fp, m, why);
-    if (memcmp(mg, kMagic3, 8) != 0) return RD_NOT_OURS;
+    if (memcmp(mg, kMagic3, 8) != 0 && memcmp(mg, kMagic4, 8) != 0) return RD_NOT_OURS;
+    const bool shared = memcmp(mg, kMagic4, 8) == 0;
     if (size < kDataStart) return bad("truncated incremental archive");
     CommitRecord slots[2]{};
     const bool a = read_record(fd, kSlot0, size, slots[0]);
@@ -296,7 +305,7 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
         Meta next;
         const Read v = decode_header(fd, c.end, c.header, true, fp, next, why);
         if (v == RD_OTHER) return v;
-        if (v == RD_OK) {
+        if (v == RD_OK && next.shared == shared) {
             next.generation = c.generation;
             m = std::move(next);
             return RD_OK;
@@ -327,7 +336,8 @@ struct Job {
     Meta m;
     std::vector<std::vector<const char*>> ptr;
     std::vector<std::shared_ptr<const void>> hold;
-    bool incremental = false;  // engine enables V3; legacy fixture/reader remains supported
+    bool incremental = false;  // engine enables V3/V4; legacy fixture/reader remains supported
+    bool shared = false; // V4 shared block storage, only under exclusive directory lock
     uint64_t reused_bytes = 0, written_bytes = 0;
 };
 struct Done {
@@ -344,6 +354,7 @@ struct Done {
 inline bool write_full_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     Meta& m = j.m;
     m.incremental = false;
+    m.shared = false;
     for (size_t i = 0; i < m.blobs.size(); i++) {
         m.blobs[i].hash.resize(m.ng);
         for (int r = 0; r < m.ng; r++) {
@@ -383,6 +394,121 @@ inline bool same_payload(int fd, uint64_t off, const char* p, uint64_t n, std::v
     return true;
 }
 
+
+
+struct BlockRef {
+    uint64_t scope = 0, hash = 0, size = 0;
+    bool operator<(const BlockRef& b) const {
+        return std::tie(scope, hash, size) < std::tie(b.scope, b.hash, b.size);
+    }
+    bool operator==(const BlockRef& b) const {
+        return scope == b.scope && hash == b.hash && size == b.size;
+    }
+};
+
+inline uint64_t block_scope(const std::string& fingerprint, const std::string& steering, int card) {
+    std::vector<char> key;
+    put(key, (uint64_t)fingerprint.size());
+    key.insert(key.end(), fingerprint.begin(), fingerprint.end());
+    put(key, (uint64_t)steering.size());
+    key.insert(key.end(), steering.begin(), steering.end());
+    put(key, (int32_t)card);
+    return hash_bytes(key.data(), key.size());
+}
+
+enum class BlockPut { Stored, Reused, Conflict, Failed, Cancelled };
+
+class SharedBlockStore {
+public:
+    explicit SharedBlockStore(std::string directory) : dir_(std::move(directory)) {}
+
+    std::string path(const BlockRef& ref) const {
+        char name[96];
+        snprintf(name, sizeof name, "/%016llx_%016llx_%016llx.qkb",
+                 (unsigned long long)ref.scope, (unsigned long long)ref.hash,
+                 (unsigned long long)ref.size);
+        return dir_ + name;
+    }
+
+    // Single directory writer. Conflict means the caller must use inline data, never overwrite
+    // a block possibly referenced by another manifest. The directory must already exist.
+    BlockPut store(uint64_t scope, const char* data, size_t size, BlockRef& ref,
+                   const std::atomic<bool>* cancel = nullptr) {
+        if (cancel && cancel->load()) return BlockPut::Cancelled;
+        ref = BlockRef{scope, hash_bytes(data, size), (uint64_t)size};
+        const std::string target = path(ref);
+        const int existing = open(target.c_str(), O_RDONLY | O_CLOEXEC);
+        if (existing >= 0) {
+            struct stat st;
+            std::vector<char> scratch(1 << 20);
+            const bool match = fstat(existing, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size >= 0 && (uint64_t)st.st_size == ref.size &&
+                same_payload(existing, 0, data, size, scratch, cancel);
+            close(existing);
+            if (cancel && cancel->load()) return BlockPut::Cancelled;
+            return match ? BlockPut::Reused : BlockPut::Conflict;
+        }
+        if (errno != ENOENT) return BlockPut::Failed;
+        const std::string tmp = target + ".part";
+        const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return BlockPut::Failed;
+        bool ok = write_all(fd, data, size, cancel) && fdatasync(fd) == 0;
+        if (close(fd) != 0) ok = false;
+        if (cancel && cancel->load()) ok = false;
+        if (ok) ok = rename(tmp.c_str(), target.c_str()) == 0;
+        if (!ok) {
+            unlink(tmp.c_str());
+            return cancel && cancel->load() ? BlockPut::Cancelled : BlockPut::Failed;
+        }
+        return BlockPut::Stored;
+    }
+
+    bool read(const BlockRef& ref, uint64_t expected_scope, void* dst, size_t size) const {
+        if (ref.scope != expected_scope || ref.size != size) return false;
+        const int fd = open(path(ref).c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st;
+        const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+            (uint64_t)st.st_size == ref.size && read_all(fd, dst, size, 0) &&
+            hash_bytes(dst, size) == ref.hash;
+        close(fd);
+        return ok;
+    }
+
+    // ONLY call while readers/writers are quiescent and after collecting every
+    // live manifest's references, including any recoverable prior commit.
+    // Explicit candidate set avoids touching unrelated files or unknown formats.
+    uint64_t reclaim(const std::set<BlockRef>& candidates, const std::set<BlockRef>& reachable) const {
+        uint64_t removed = 0;
+        for (const auto& ref : candidates) {
+            if (reachable.count(ref)) continue;
+            if (unlink(path(ref).c_str()) == 0) removed += ref.size;
+        }
+        return removed;
+    }
+
+private:
+    std::string dir_;
+};
+
+
+// The manifest's verified fingerprint/steering/card determine the namespace. No path
+// or external reference supplied by the manifest can escape the cache directory.
+inline std::string archive_dir(const std::string& path) {
+    const auto slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? "." : path.substr(0, slash);
+}
+inline BlockRef manifest_block(const Meta& m, size_t i, int r) {
+    const auto& b = m.blobs[i];
+    return {block_scope(m.fp, m.steer, r), b.hash[r], b.size[r]};
+}
+inline bool read_archive_blob(const std::string& path, int fd, const Meta& m, size_t i, int r, void* dst) {
+    if (m.shared && m.blobs[i].offsets[r] == 0) {
+        const auto ref = manifest_block(m, i, r);
+        return SharedBlockStore(archive_dir(path)).read(ref, ref.scope, dst, ref.size);
+    }
+    return read_blob(fd, m, i, r, dst);
+}
 using BlobKey = std::tuple<int, int, int, int, int>;
 inline BlobKey blob_key(const BlobMeta& b) { return {b.kind, b.a, b.b, b.pend, b.st_kind}; }
 
@@ -392,15 +518,22 @@ inline BlobKey blob_key(const BlobMeta& b) { return {b.kind, b.a, b.b, b.pend, b
 inline bool write_incremental_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     Meta& m = j.m;
     m.incremental = true;
+    m.shared = j.shared;
+    SharedBlockStore store(archive_dir(j.path));
     j.reused_bytes = j.written_bytes = 0;
     Meta old;
     bool append = read_header(j.path, m.fp, old) == RD_OK && old.incremental &&
-                  old.steer == m.steer && old.ng == m.ng &&
+                  old.steer == m.steer && old.ng == m.ng && old.shared == m.shared &&
                   old.generation < std::numeric_limits<uint64_t>::max();
     size_t common = 0;
     if (append) {
         while (common < old.toks.size() && common < m.toks.size() && old.toks[common] == m.toks[common]) ++common;
-        const uint64_t logical = data_bytes(m);
+        uint64_t logical = data_bytes(m);
+        if (m.shared) {
+            logical = kDataStart;
+            for (const auto& b : old.blobs) for (int r = 0; r < old.ng; ++r)
+                if (b.offsets[r]) logical += b.size[r];
+        }
         // Bound retained obsolete history. A failed rewrite leaves the prior committed file.
         if (!common || (old.file_bytes > logical && old.file_bytes - logical > std::max<uint64_t>(logical / 2, 64ull << 20)))
             append = false;
@@ -417,7 +550,7 @@ inline bool write_incremental_file(Job& j, const std::atomic<bool>* cancel, int&
         ok = ftruncate(fd, (off_t)begin) == 0;
     } else {
         std::vector<char> super(kDataStart, 0);
-        memcpy(super.data(), kMagic3, 8);
+        memcpy(super.data(), m.shared ? kMagic4 : kMagic3, 8);
         ok = write_at(fd, super.data(), super.size(), 0, cancel);
     }
     std::multimap<BlobKey, size_t> previous;
@@ -435,10 +568,22 @@ inline bool write_incremental_file(Job& j, const std::atomic<bool>* cancel, int&
             const char* p = j.ptr[i][r];
             b.hash[r] = hash_bytes(p, n);
             bool reused = false;
+            if (m.shared) {
+                BlockRef ref;
+                const auto status = store.store(block_scope(m.fp, m.steer, r), p, n, ref, cancel);
+                if (status == BlockPut::Cancelled) { errno = ECANCELED; ok = false; break; }
+                if (status == BlockPut::Stored || status == BlockPut::Reused) {
+                    b.offsets[r] = 0;
+                    if (status == BlockPut::Stored) j.written_bytes += n;
+                    else j.reused_bytes += n;
+                    continue;
+                }
+                // Corrupt/colliding block or failed external write: use inline storage.
+            }
             if (append && prefix_ok) {
                 for (auto it = range.first; it != range.second; ++it) {
                     const auto& prior = old.blobs[it->second];
-                    if (prior.size[r] == n && prior.hash[r] == b.hash[r] &&
+                    if (prior.offsets[r] != 0 && prior.size[r] == n && prior.hash[r] == b.hash[r] &&
                         same_payload(fd, prior.offsets[r], p, n, scratch, cancel)) {
                         b.offsets[r] = prior.offsets[r];
                         j.reused_bytes += n;
