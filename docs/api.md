@@ -4,6 +4,51 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 
 ## API
 
+## Codex CLI / OpenAI Responses API (experimental)
+
+QEngine now offers `POST /v1/responses` as a compatibility adapter over the existing chat
+generation and KV prefix-cache engine. `GET /v1/models` lists the served model.
+
+Supported in this first version: text inputs, replayed assistant messages, `instructions`,
+`developer` messages, reasoning effort, `max_output_tokens`, function tool specifications,
+`function_call` and `function_call_output` history items (with string `call_id`), streamed
+Responses events (`response.created`, `response.in_progress`, output-item/text/function-call
+events, `response.completed` / `response.incomplete`), non-streamed responses, usage with
+cached-input token counts, image input when QEngine vision is enabled, and JSON text format.
+
+This is **stateless replay**, not a hosted OpenAI Responses backend: submit the complete prior
+assistant output items and function-call outputs in the next request. `previous_response_id`,
+server-side conversation objects, background execution, hosted `web_search` and other remote
+tools are explicitly rejected with HTTP 400. QEngine itself never executes a tool: Codex runs
+local tools and sends `function_call_output` results back. No encrypted reasoning replay or
+remote host integration is claimed. This compatibility mode is not yet a guarantee that every
+Codex CLI version or all optional Responses API fields work.
+
+Example smoke test (QEngine listening on port 8080):
+
+```powershell
+$body = '{"model":"qwen4-35b-a3b-qengine","input":"Reply with OK","stream":false}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/responses -ContentType application/json -Body $body
+```
+
+Check the served model ID using `Invoke-RestMethod http://127.0.0.1:8080/v1/models`
+and replace the example ID if necessary. For Codex, configure an OpenAI-compatible custom
+provider with `base_url = "http://127.0.0.1:8080/v1"` and
+`wire_api = "responses"`, using your installed CLI version's config schema.
+An API-key placeholder may be required by the client, but QEngine itself does not
+authenticate this endpoint unless you have installed a separate gateway.
+
+Run the CPU-only converter tests:
+
+```powershell
+python -m unittest discover -s tests -p test_responses_api.py -v
+```
+
+These tests do not exercise the GPU, API server, streamed generation with live model output,
+or a full Codex session. Validate those on the intended machine before treating the endpoint
+as production compatible.
+
+
 - **OpenAI**: `POST /v1/chat/completions` (streaming or not), `GET /v1/models`.
 - **Anthropic**: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 - `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`.
