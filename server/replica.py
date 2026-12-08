@@ -645,7 +645,7 @@ def build_router_app(rt: Router):
             return JSONResponse({"error": {"message": "no replica answered", "type": "server_error"}}, status_code=502)
         d = outs[0]
         tgt = d["data"][0] if path == "/v1/models" and d.get("data") else d
-        for k in ("max_num_seqs", "kv_pool_tokens", "total_slots"):
+        for k in ("max_num_seqs", "kv_pool_tokens", "kv_pool_max_tokens", "kv_vram_tokens", "kv_ram_tokens", "total_slots"):
             if k in tgt:
                 tgt[k] = sum(((o["data"][0] if path == "/v1/models" else o).get(k) or 0) for o in outs)
         tgt["replicas"] = rt.n
