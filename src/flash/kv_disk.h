@@ -1,6 +1,8 @@
 #pragma once
 // Flash-Next disk cache (--disk-cache): the file format and the background writer.
-// One file per conversation under the host-RAM archive: its KV segments and recurrent states, as the archive holds them.
+// One file per conversation under the host-RAM archive: its KV segments and recurrent states.
+// V2 is the original atomic full-file snapshot. V3 appends changed blobs and publishes a new manifest
+// through alternating checksummed commit records; previous committed data remains untouched.
 //
 // A file serves only the engine that wrote it, or one equal in everything that shapes its bytes (the fingerprint: build,
 // weights, layout, see FE::dk_fingerprint), and a damaged file is refused, never restored:
@@ -22,6 +24,9 @@
 #include <condition_variable>
 #include <deque>
 #include <memory>
+#include <map>
+#include <tuple>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,6 +35,8 @@
 namespace kvd {
 
 constexpr char kMagic[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '2'};
+constexpr char kMagic3[8] = {'Q', 'F', 'K', 'V', '0', '0', '0', '3'};
+constexpr uint64_t kSlot0 = 4096, kSlot1 = 8192, kDataStart = 12288;
 constexpr uint32_t kMaxHeader = 1u << 28;
 constexpr size_t kChunk = (size_t)64 << 20;
 
@@ -71,6 +78,7 @@ struct BlobMeta {
     int a = 0, b = 0;       // KV_SEG: positions [a, b). A state: position a, prev_m b
     int pend = 0, st_kind = 0;
     std::vector<uint64_t> size, hash;  // per card
+    std::vector<uint64_t> offsets;    // V3: absolute immutable blob offsets, per card
 };
 struct Meta {
     std::string fp;
@@ -78,7 +86,9 @@ struct Meta {
     std::vector<int> toks;
     int kv_n = 0, ng = 0;
     std::vector<BlobMeta> blobs;
-    uint64_t data_off = 0, total = 0;  // file offset of the first blob, bytes of all blobs
+    uint64_t data_off = 0, total = 0;  // V2 first blob offset, logical bytes of all blobs
+    bool incremental = false;
+    uint64_t generation = 0, file_bytes = 0;  // V3 committed file end; V2 exact file length
 };
 inline uint64_t data_bytes(const Meta& m) {
     uint64_t t = 0;
@@ -108,16 +118,19 @@ inline std::vector<char> encode_header(Meta& m) {
         for (int r = 0; r < m.ng; r++) {
             put(body, (uint64_t)b.size[r]);
             put(body, (uint64_t)b.hash[r]);
+            if (m.incremental) put(body, (uint64_t)b.offsets[r]);
         }
     }
     const char* t = (const char*)m.toks.data();
     body.insert(body.end(), t, t + m.toks.size() * 4);
-    std::vector<char> out(kMagic, kMagic + 8);
+    const char* magic = m.incremental ? kMagic3 : kMagic;
+    std::vector<char> out(magic, magic + 8);
     put(out, (uint32_t)body.size());
     out.insert(out.end(), body.begin(), body.end());
     put(out, hash_bytes(body.data(), body.size()));
-    m.data_off = out.size();
+    m.data_off = m.incremental ? kDataStart : out.size();
     m.total = data_bytes(m);
+    if (!m.incremental) m.file_bytes = m.data_off + m.total;
     return out;
 }
 
@@ -149,38 +162,67 @@ inline bool write_all(int fd, const void* src, size_t n, const std::atomic<bool>
     return true;
 }
 
+// Offset writes avoid disturbing a concurrent reader's position, and use the Windows POSIX shim.
+inline bool write_at(int fd, const void* src, size_t n, uint64_t off, const std::atomic<bool>* cancel = nullptr) {
+    const char* p = (const char*)src;
+    while (n) {
+        if (cancel && cancel->load()) { errno = ECANCELED; return false; }
+        const ssize_t w = pwrite(fd, p, std::min(n, kChunk), (off_t)off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { if (!w) errno = ENOSPC; return false; }
+        p += w; n -= (size_t)w; off += (uint64_t)w;
+    }
+    return true;
+}
+
+// The records are on separate 4 KiB pages. A torn newest record cannot invalidate its predecessor.
+struct CommitRecord { uint64_t generation, header, length, end, checksum; };
+static_assert(sizeof(CommitRecord) == 40, "KV commit record must be fixed size");
+inline uint64_t record_hash(const CommitRecord& c) {
+    return hash_bytes(&c, sizeof(c) - sizeof(c.checksum));
+}
+inline bool read_record(int fd, uint64_t offset, uint64_t size, CommitRecord& c) {
+    if (!read_all(fd, &c, sizeof(c), offset) || c.generation == 0 ||
+        c.checksum != record_hash(c) || c.header < kDataStart ||
+        c.length < 20 || c.length > (uint64_t)kMaxHeader + 20 ||
+        c.header > size || c.length > size - c.header ||
+        c.end != c.header + c.length) return false;
+    return (c.generation & 1) == (offset == kSlot1 ? 1u : 0u);
+}
+
 enum Read {
     RD_OK,
     RD_NOT_OURS,  // no magic: not touched
     RD_OTHER,     // a valid file of another engine or configuration (fingerprint): refused, not touched
     RD_BAD,       // truncated or damaged
 };
-// the header of a file; the file's length is checked too. A file of another fingerprint: only that verdict
-inline Read read_header(const std::string& path, const std::string& fp, Meta& m, const char** why = nullptr) {
+// Decode a legacy header at zero or a V3 manifest at its committed offset.
+inline Read decode_header(int fd, uint64_t limit, uint64_t start, bool inc, const std::string& fp,
+                          Meta& m, const char** why = nullptr) {
     auto bad = [&](const char* w) { if (why) *why = w; return RD_BAD; };
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return bad("cannot open");
-    struct Close { int fd; ~Close() { close(fd); } } cl{fd};
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return bad("not a regular file");
+    if (start > limit || limit - start < 20) return bad("truncated header");
     char mg[8];
     uint32_t len = 0;
-    if ((size_t)st.st_size < 8) return RD_NOT_OURS;
-    if (!read_all(fd, mg, 8, 0)) return bad("cannot read");
-    if (memcmp(mg, kMagic, 8) != 0) return RD_NOT_OURS;
-    if ((size_t)st.st_size < 12 || !read_all(fd, &len, 4, 8)) return bad("truncated header");
-    if (len > kMaxHeader || (uint64_t)st.st_size < 12ull + len + 8) return bad("truncated header");
+    if (!read_all(fd, mg, 8, start) || memcmp(mg, inc ? kMagic3 : kMagic, 8) != 0)
+        return bad("invalid manifest magic");
+    if (!read_all(fd, &len, 4, start + 8) || len > kMaxHeader || (uint64_t)len + 20 > limit - start)
+        return bad("truncated header");
+    const uint64_t header_end = start + 20ull + len;
+    if (inc && header_end != limit) return bad("manifest length");
     std::vector<char> body(len);
     uint64_t h = 0;
-    if (!read_all(fd, body.data(), len, 12) || !read_all(fd, &h, 8, 12ull + len)) return bad("cannot read the header");
+    if (!read_all(fd, body.data(), len, start + 12) || !read_all(fd, &h, 8, start + 12ull + len))
+        return bad("cannot read the header");
     if (h != hash_bytes(body.data(), len)) return bad("header checksum");
     size_t off = 0;
     auto get = [&](void* d, size_t n) {
-        if (off + n > len) return false;
-        memcpy(d, body.data() + off, n);
+        if (n > len - off) return false;
+        if (n) memcpy(d, body.data() + off, n);
         off += n;
         return true;
     };
+    m = Meta{};
+    m.incremental = inc;
     uint32_t fl = 0, nb = 0;
     int32_t n = 0, kv = 0, ng = 0;
     if (!get(&fl, 4) || fl > len - off) return bad("header fields");
@@ -193,30 +235,79 @@ inline Read read_header(const std::string& path, const std::string& fp, Meta& m,
     off += sl;
     if (!get(&n, 4) || !get(&kv, 4) || !get(&ng, 4) || !get(&nb, 4)) return bad("header fields");
     if (n <= 0 || kv < 0 || kv > n || ng <= 0 || ng > 64 || nb > 1u << 16) return bad("header fields");
+    const uint64_t blob_fields = (uint64_t)nb * (20 + (uint64_t)ng * (inc ? 24 : 16));
+    if (blob_fields + (uint64_t)n * 4 != len - off) return bad("header fields");
     m.kv_n = kv;
     m.ng = ng;
     m.blobs.resize(nb);
+    uint64_t total = 0;
     for (auto& b : m.blobs) {
         int32_t f[5];
         if (!get(f, sizeof f)) return bad("header fields");
         b.kind = f[0]; b.a = f[1]; b.b = f[2]; b.pend = f[3]; b.st_kind = f[4];
         b.size.resize(ng);
         b.hash.resize(ng);
-        for (int r = 0; r < ng; r++)
+        if (inc) b.offsets.resize(ng);
+        for (int r = 0; r < ng; r++) {
             if (!get(&b.size[r], 8) || !get(&b.hash[r], 8)) return bad("header fields");
+            if (b.size[r] > std::numeric_limits<uint64_t>::max() - total) return bad("data size overflow");
+            total += b.size[r];
+            if (inc && (!get(&b.offsets[r], 8) || b.offsets[r] < kDataStart ||
+                        b.offsets[r] > start || b.size[r] > start - b.offsets[r]))
+                return bad("invalid blob offset");
+        }
         if (b.kind < KV_SEG || b.kind > CK_STATE || b.a < 0) return bad("header fields");
         if (b.kind == KV_SEG ? b.b <= b.a || b.a >= n : b.a > n) return bad("header fields");
     }
     m.toks.resize(n);
     if (!get(m.toks.data(), (size_t)n * 4) || off != len) return bad("header fields");
-    m.data_off = 12ull + len + 8;
-    m.total = data_bytes(m);
-    if ((uint64_t)st.st_size != m.data_off + m.total) return bad("truncated data");
+    m.data_off = inc ? kDataStart : header_end;
+    m.total = total;
+    m.file_bytes = limit;
+    if (!inc && total != limit - header_end) return bad("truncated data");
     return RD_OK;
+}
+
+// V2 files remain readable. V3 tolerates an interrupted append and a torn newest commit record.
+inline Read read_header(const std::string& path, const std::string& fp, Meta& m, const char** why = nullptr) {
+    auto bad = [&](const char* w) { if (why) *why = w; return RD_BAD; };
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return bad("cannot open");
+    struct Close { int fd; ~Close() { close(fd); } } cl{fd};
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return bad("not a regular file");
+    const uint64_t size = (uint64_t)st.st_size;
+    char mg[8];
+    if (size < 8) return RD_NOT_OURS;
+    if (!read_all(fd, mg, 8, 0)) return bad("cannot read");
+    if (memcmp(mg, kMagic, 8) == 0) return decode_header(fd, size, 0, false, fp, m, why);
+    if (memcmp(mg, kMagic3, 8) != 0) return RD_NOT_OURS;
+    if (size < kDataStart) return bad("truncated incremental archive");
+    CommitRecord slots[2]{};
+    const bool a = read_record(fd, kSlot0, size, slots[0]);
+    const bool b = read_record(fd, kSlot1, size, slots[1]);
+    std::vector<CommitRecord> candidates;
+    if (a) candidates.push_back(slots[0]);
+    if (b) candidates.push_back(slots[1]);
+    std::sort(candidates.begin(), candidates.end(), [](const CommitRecord& x, const CommitRecord& y) {
+        return x.generation > y.generation;
+    });
+    for (const auto& c : candidates) {
+        Meta next;
+        const Read v = decode_header(fd, c.end, c.header, true, fp, next, why);
+        if (v == RD_OTHER) return v;
+        if (v == RD_OK) {
+            next.generation = c.generation;
+            m = std::move(next);
+            return RD_OK;
+        }
+    }
+    return bad("no valid incremental commit");
 }
 
 // offset of blob i, card r
 inline uint64_t blob_off(const Meta& m, size_t i, int r) {
+    if (m.incremental) return m.blobs[i].offsets[r];
     uint64_t o = m.data_off;
     for (size_t k = 0; k < i; k++)
         for (uint64_t s : m.blobs[k].size) o += s;
@@ -236,6 +327,8 @@ struct Job {
     Meta m;
     std::vector<std::vector<const char*>> ptr;
     std::vector<std::shared_ptr<const void>> hold;
+    bool incremental = false;  // engine enables V3; legacy fixture/reader remains supported
+    uint64_t reused_bytes = 0, written_bytes = 0;
 };
 struct Done {
     long long key = 0;
@@ -245,10 +338,12 @@ struct Done {
     bool ok = false, cancelled = false;
     int err = 0;
     double ms = 0;
+    uint64_t reused_bytes = 0, written_bytes = 0;
 };
 // The whole write: hashes, <path>.part, sync, rename. A cancel between chunks stops it. false: nothing stays behind
-inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
+inline bool write_full_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     Meta& m = j.m;
+    m.incremental = false;
     for (size_t i = 0; i < m.blobs.size(); i++) {
         m.blobs[i].hash.resize(m.ng);
         for (int r = 0; r < m.ng; r++) {
@@ -271,7 +366,120 @@ inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
     if (close(fd) != 0 && ok) { err = errno; ok = false; }
     if (ok && rename(tmp.c_str(), j.path.c_str()) != 0) { err = errno; ok = false; }
     if (!ok) unlink(tmp.c_str());
+    if (ok) j.written_bytes = m.total;
     return ok;
+}
+
+// Compare candidate bytes before referencing them in a new manifest. The hash is an index,
+// not a proof of equality; a collision or damaged old payload is rewritten from current RAM.
+inline bool same_payload(int fd, uint64_t off, const char* p, uint64_t n, std::vector<char>& scratch,
+                         const std::atomic<bool>* cancel) {
+    while (n) {
+        if (cancel && cancel->load()) return false;
+        const size_t k = (size_t)std::min<uint64_t>(n, scratch.size());
+        if (!read_all(fd, scratch.data(), k, off) || memcmp(scratch.data(), p, k)) return false;
+        n -= k; off += k; p += k;
+    }
+    return true;
+}
+
+using BlobKey = std::tuple<int, int, int, int, int>;
+inline BlobKey blob_key(const BlobMeta& b) { return {b.kind, b.a, b.b, b.pend, b.st_kind}; }
+
+// Append only new/changed blobs and a new manifest. The old commit remains recoverable
+// until the new data and manifest have been synced and the alternate record is published.
+// Periodic atomic full rewrites reclaim obsolete checkpoints/manifests.
+inline bool write_incremental_file(Job& j, const std::atomic<bool>* cancel, int& err) {
+    Meta& m = j.m;
+    m.incremental = true;
+    j.reused_bytes = j.written_bytes = 0;
+    Meta old;
+    bool append = read_header(j.path, m.fp, old) == RD_OK && old.incremental &&
+                  old.steer == m.steer && old.ng == m.ng &&
+                  old.generation < std::numeric_limits<uint64_t>::max();
+    size_t common = 0;
+    if (append) {
+        while (common < old.toks.size() && common < m.toks.size() && old.toks[common] == m.toks[common]) ++common;
+        const uint64_t logical = data_bytes(m);
+        // Bound retained obsolete history. A failed rewrite leaves the prior committed file.
+        if (!common || (old.file_bytes > logical && old.file_bytes - logical > std::max<uint64_t>(logical / 2, 64ull << 20)))
+            append = false;
+    }
+    const std::string tmp = j.path + ".part";
+    int fd = open((append ? j.path : tmp).c_str(), append ? (O_RDWR | O_CLOEXEC) :
+                  (O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC), 0644);
+    if (fd < 0) { err = errno; return false; }
+    const uint64_t begin = append ? old.file_bytes : kDataStart;
+    uint64_t cursor = begin;
+    bool ok = true;
+    if (append) {
+        // Discard any bytes left by a crash before publication; committed blobs are untouched.
+        ok = ftruncate(fd, (off_t)begin) == 0;
+    } else {
+        std::vector<char> super(kDataStart, 0);
+        memcpy(super.data(), kMagic3, 8);
+        ok = write_at(fd, super.data(), super.size(), 0, cancel);
+    }
+    std::multimap<BlobKey, size_t> previous;
+    if (append) for (size_t i = 0; i < old.blobs.size(); ++i) previous.emplace(blob_key(old.blobs[i]), i);
+    std::vector<char> scratch(1 << 20);
+    for (size_t i = 0; ok && i < m.blobs.size(); ++i) {
+        auto& b = m.blobs[i];
+        b.hash.resize(m.ng);
+        b.offsets.resize(m.ng);
+        const auto range = previous.equal_range(blob_key(b));
+        const bool prefix_ok = (size_t)(b.kind == KV_SEG ? b.b : b.a) <= common;
+        for (int r = 0; ok && r < m.ng; ++r) {
+            if (cancel && cancel->load()) { errno = ECANCELED; ok = false; break; }
+            const uint64_t n = b.size[r];
+            const char* p = j.ptr[i][r];
+            b.hash[r] = hash_bytes(p, n);
+            bool reused = false;
+            if (append && prefix_ok) {
+                for (auto it = range.first; it != range.second; ++it) {
+                    const auto& prior = old.blobs[it->second];
+                    if (prior.size[r] == n && prior.hash[r] == b.hash[r] &&
+                        same_payload(fd, prior.offsets[r], p, n, scratch, cancel)) {
+                        b.offsets[r] = prior.offsets[r];
+                        j.reused_bytes += n;
+                        reused = true;
+                        break;
+                    }
+                }
+            }
+            if (!reused) {
+                b.offsets[r] = cursor;
+                ok = write_at(fd, p, n, cursor, cancel);
+                if (ok) { cursor += n; j.written_bytes += n; }
+            }
+        }
+    }
+    if (ok) {
+        const auto h = encode_header(m);
+        m.generation = append ? old.generation + 1 : 1;
+        m.file_bytes = cursor + h.size();
+        CommitRecord rec{m.generation, cursor, h.size(), m.file_bytes, 0};
+        rec.checksum = record_hash(rec);
+        ok = write_at(fd, h.data(), h.size(), cursor, cancel) && fdatasync(fd) == 0;
+        if (ok && cancel && cancel->load()) { errno = ECANCELED; ok = false; }
+        if (ok) ok = write_at(fd, &rec, sizeof(rec), (rec.generation & 1) ? kSlot1 : kSlot0) &&
+                     fdatasync(fd) == 0;
+    }
+    if (!ok) {
+        err = errno;
+        // Even if a partially written new record exists, truncating its manifest makes it invalid.
+        if (append) { ftruncate(fd, (off_t)begin); fdatasync(fd); }
+    }
+    if (close(fd) != 0 && ok) { err = errno; ok = false; }
+    if (!append) {
+        if (ok && rename(tmp.c_str(), j.path.c_str()) != 0) { err = errno; ok = false; }
+        if (!ok) unlink(tmp.c_str());
+    }
+    return ok;
+}
+
+inline bool write_file(Job& j, const std::atomic<bool>* cancel, int& err) {
+    return j.incremental ? write_incremental_file(j, cancel, err) : write_full_file(j, cancel, err);
 }
 
 // One background thread; the caller's thread pushes jobs and collects results, the writer touches nothing else.
@@ -302,6 +510,21 @@ public:
     std::string running_path(long long key) const {
         std::lock_guard<std::mutex> l(mu_);
         return busy_ && cur_key_ == key ? cur_path_ : std::string();
+    }
+    // Keep a stable file name across eager writes, including queued jobs not yet collected.
+    std::string pending_path(long long key) const {
+        std::lock_guard<std::mutex> l(mu_);
+        for (auto it = q_.rbegin(); it != q_.rend(); ++it) if (it->j.key == key) return it->j.path;
+        if (busy_ && cur_key_ == key) return cur_path_;
+        for (auto it = done_.rbegin(); it != done_.rend(); ++it) if (it->key == key && it->ok) return it->path;
+        return {};
+    }
+    bool protects(const std::string& path, long long except_key = 0) const {
+        std::lock_guard<std::mutex> l(mu_);
+        if (busy_ && cur_key_ != except_key && cur_path_ == path) return true;
+        for (const auto& it : q_) if (it.j.key != except_key && it.j.path == path) return true;
+        for (const auto& it : done_) if (it.ok && it.key != except_key && it.path == path) return true;
+        return false;
     }
     // blobs held by queued and running jobs: an eviction of their conversation frees nothing until they are written
     void held(std::vector<const void*>& out) const {
@@ -343,6 +566,8 @@ private:
         d.cancelled = cancelled;
         d.err = err;
         d.ms = ms;
+        d.reused_bytes = j.reused_bytes;
+        d.written_bytes = j.written_bytes;
         done_.push_back(std::move(d));
     }
     void loop() {
