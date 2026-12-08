@@ -139,5 +139,35 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(events[-1]["response"]["output"][1]["call_id"], "call_1")
             self.assertEqual(client.get("/v1/responses/" + events[-1]["response"]["id"]).status_code, 200)
 
+    def test_compaction_roundtrip(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        async def chat(req):
+            body = await req.json()
+            self.assertFalse(body["stream"])
+            self.assertIn("original project", body["messages"][-1]["content"])
+            return {"choices": [{"message": {"content": "Project handover"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}}
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            response = client.post("/v1/responses/compact", json={"input": "original project"})
+            self.assertEqual(response.status_code, 200)
+            item = response.json()["output"][0]
+            self.assertEqual(item["type"], "compaction")
+            self.assertTrue(item["encrypted_content"].startswith("qe_compact_v1:"))
+            self.assertEqual(response.json()["usage"]["total_tokens"], 15)
+
+    def test_compaction_replay(self):
+        c = ContentStore()
+        ref = c.put("Project handover")
+        out, _ = translate({"input": [{"type": "compaction", "encrypted_content": "qe_compact_v1:" + ref},
+                                     {"role": "user", "content": "Continue"}]}, content_store=c)
+        self.assertIn("Project handover", out["messages"][0]["content"])
+        self.assertEqual(out["messages"][-1]["content"], "Continue")
+        with self.assertRaises(ValueError):
+            translate({"input": [{"type": "compaction", "encrypted_content": "invalid"}]}, content_store=c)
+        c.close()
+
 if __name__ == "__main__":
     unittest.main()
