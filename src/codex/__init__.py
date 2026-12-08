@@ -1,0 +1,1 @@
+"""Codex client compatibility package."""

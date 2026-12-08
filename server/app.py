@@ -4560,12 +4560,20 @@ def build_app(gen: Generator, args):
             raw = PARSER is DsmlParser
             content = parts["content"] if raw else parts["content"].strip()
             log_stats("responses", stats)
-            return ra.finish(response, stats, ra.output_items(content, calls))
+            try:
+                items = ra.output_items(content, calls, body["_codex_tool_registry"])
+            except ra.ToolOutputError as ex:
+                return err(None, str(ex), 500)
+            return ra.finish(response, stats, items)
 
         async def sse():
             # Streaming output is item-oriented, as required by Codex's Responses consumer.
+            sequence = 0
+
             def emit(kind, **data):
-                return ra.event(kind, data)
+                nonlocal sequence
+                sequence += 1
+                return ra.event(kind, dict(data, sequence_number=sequence))
 
             yield emit("response.created", response=dict(response))
             yield emit("response.in_progress", response=dict(response))
@@ -4625,15 +4633,16 @@ def build_app(gen: Generator, args):
                         text_item = dict(text_item, status="completed", content=[part])
                         output.append(text_item)
                         yield emit("response.output_item.done", output_index=0, item=text_item)
-                    for call in ra.output_items("", calls):
-                        ix = len(output)
-                        yield emit("response.output_item.added", output_index=ix,
-                                   item=dict(call, status="in_progress", arguments=""))
-                        yield emit("response.function_call_arguments.delta", item_id=call["id"],
-                                   output_index=ix, delta=call["arguments"])
-                        yield emit("response.function_call_arguments.done", item_id=call["id"],
-                                   output_index=ix, arguments=call["arguments"])
-                        yield emit("response.output_item.done", output_index=ix, item=call)
+                    try:
+                        wire_calls = ra.output_items("", calls, body["_codex_tool_registry"])
+                    except ra.ToolOutputError as ex:
+                        failed = dict(response, status="failed", output=output,
+                                      error={"code": "server_error", "message": str(ex)})
+                        yield emit("response.failed", response=failed)
+                        return
+                    for call in wire_calls:
+                        for kind, data in ra.tool_item_events(call, len(output)):
+                            yield emit(kind, **data)
                         output.append(call)
                     final = ra.finish(response, stats, output)
                     yield emit("response.incomplete" if final["status"] == "incomplete"

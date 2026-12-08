@@ -91,6 +91,7 @@ RUN if [ "$VISION" = "1" ]; then \
 
 WORKDIR /app
 COPY server ./server
+COPY src/codex ./src/codex
 COPY --from=build /src/build/libqengine.so ./build/libqengine.so
 # Qwen3.8-Flash-Next engine: picked by the server when QE_MODEL points to a Flash-Next directory
 COPY --from=build /src/build/libqflash.so ./build/libqflash.so
