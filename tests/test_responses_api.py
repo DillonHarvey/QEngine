@@ -70,8 +70,8 @@ class ResponsesTests(unittest.TestCase):
 
     def test_stream_format(self):
         wire = api.event("response.completed", {"response": {"status": "completed"}})
-        self.assertTrue(wire.startswith("event: response.completed\\ndata: "))
-        self.assertEqual(wire.count("\\n\\n"), 1)
+        self.assertTrue(wire.startswith("event: response.completed\ndata: "))
+        self.assertEqual(wire.count("\n\n"), 1)
 
     def test_bad_max(self):
         for value in (0, -2, "100", True):
