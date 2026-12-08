@@ -599,11 +599,11 @@ struct FE {
     std::mutex press_mu;
     std::string press_json = "{}";  // (qe_host_mem_info: written by mem_pressure, read by the server's stats thread)
     // the archive / prefix budgets in GB: the env expression itself while the plan keeps the set value (bit-identical
-    // budgets to 1.3.3 when nothing is reduced), the plan's default while it keeps that (48 + 8, / N in replica mode:
+    // budgets to 1.3.3 when nothing is reduced), the plan's default while it keeps that (64 + 8, / N in replica mode:
     // issue #72, the pool took the full default while the plan printed 1/N), else the plan's bytes
     double arch_gb() const {
         const bool u = hb_in.arch_user >= 0;
-        if (hb.archive == (u ? hb_in.arch_user : hb_in.arch_def)) return u ? env_double("FLASH_KV_ARCHIVE_GB", 48.0) : hb_in.arch_def / 1e9;
+        if (hb.archive == (u ? hb_in.arch_user : hb_in.arch_def)) return u ? env_double("FLASH_KV_ARCHIVE_GB", 64.0) : hb_in.arch_def / 1e9;
         return hb.archive / 1e9;
     }
     double pref_gb() const {
@@ -4488,9 +4488,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         in.ngram = (double)(hi - lo);
         in.ngram_user = env_set("FLASH_NGRAM_PIN") ? (env_int("FLASH_NGRAM_PIN", 1) ? 1 : 0) : -1;
         in.ngram_can_map = ng8 || env_int("FLASH_NGRAM_HMM", 0);  // (staged rows need the INT8 table; BF16 only through HMM)
-        in.arch_def = 48e9;
+        in.arch_def = 64e9;
         in.pref_def = 8e9;
-        if (env_set("FLASH_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("FLASH_KV_ARCHIVE_GB", 48.0)) * 1e9;
+        if (env_set("FLASH_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("FLASH_KV_ARCHIVE_GB", 64.0)) * 1e9;
         if (env_set("FLASH_PREFIX_GB")) in.pref_user = std::max(0.0, env_double("FLASH_PREFIX_GB", 8.0)) * 1e9;
         in.arch_env = "FLASH_KV_ARCHIVE_GB";
         in.pref_env = "FLASH_PREFIX_GB";
@@ -5342,7 +5342,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             fprintf(stderr, "%s\n", ln.c_str());
             e->hb_json = hb::json(e->hb_in, e->hb, xb);
         }
-        const double gb = e->arch_gb();  // (host-RAM plan; default 48, FLASH_KV_ARCHIVE_GB wins)
+        const double gb = e->arch_gb();  // (host-RAM plan; default 64, FLASH_KV_ARCHIVE_GB wins)
         e->budget = gb > 0 ? (size_t)(gb * 1e9) : 0;
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
