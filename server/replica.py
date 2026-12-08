@@ -68,11 +68,14 @@ def _canon(x):
 
 def prefix_chain(body):
     """[(hash, chars)] of the request's growing message prefixes (tools + system as the head)."""
-    head = _canon({"tools": body.get("tools"), "system": body.get("system")})
+    head = _canon({"tools": body.get("tools"), "system": body.get("system"), "instructions": body.get("instructions")})
     h = hashlib.blake2b(head.encode(), digest_size=16)
     chars = len(head)
     out = []
-    for m in body.get("messages") or []:
+    items = body.get("messages") or body.get("input") or []
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    for m in items:
         s = _canon(m)
         h.update(b"\x1e" + s.encode())
         chars += len(s)
@@ -575,6 +578,43 @@ def build_router_app(rt: Router):
             print(f"[replica] {path} -> r{r}: {why}; in flight {rt.load}", flush=True)
         rt.remember(chain, r)
         return await proxy(req, r, body, path)
+
+    async def response_owner(response_id):
+        for i in range(rt.n):
+            if not rt.up[i]:
+                continue
+            try:
+                check = await rt.clients[i].get("/v1/responses/" + response_id, timeout=5.0)
+                if check.status_code == 200:
+                    return i
+            except httpx.HTTPError:
+                continue
+        return None
+
+    @app.post("/v1/responses")
+    async def responses(req: Request):
+        body = await req.body()
+        try:
+            previous = json.loads(body).get("previous_response_id")
+        except (ValueError, AttributeError):
+            previous = None
+        if previous:
+            if not isinstance(previous, str) or not previous.startswith("resp_") or not previous[5:].isalnum():
+                return JSONResponse({"error": {"message": "invalid previous_response_id", "type": "invalid_request_error"}}, status_code=400)
+            owner = await response_owner(previous)
+            if owner is None:
+                return JSONResponse({"error": {"message": "previous response unavailable; replay input", "type": "invalid_request_error"}}, status_code=404)
+            return await proxy(req, owner, body, "/v1/responses")
+        return await routed(req, "/v1/responses")
+
+    @app.get("/v1/responses/{response_id}")
+    async def retrieve_response(req: Request, response_id: str):
+        if not response_id.startswith("resp_") or not response_id[5:].isalnum():
+            return JSONResponse({"error": {"message": "invalid response ID", "type": "invalid_request_error"}}, status_code=400)
+        owner = await response_owner(response_id)
+        if owner is None:
+            return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error"}}, status_code=404)
+        return await proxy(req, owner, await req.body(), "/v1/responses/" + response_id)
 
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
