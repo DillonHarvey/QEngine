@@ -4502,8 +4502,11 @@ def build_app(gen: Generator, args):
                 "max_num_seqs": len(e.slots),               # conversations served at once: sequence slots (vLLM)
                 "max_prompt_tokens": max(e.slots) - gen.args.mtp_k - 2,  # longer prompts: 400 context_length_exceeded
                 "max_output_tokens": None,                  # no server cap: a reply may fill the rest of the context
-                "kv_pool_tokens": e.pool_tokens,            # KV pool of all slots together
-                "kv_cache": "ram" if e.kv_in_ram else "vram"}
+                "kv_pool_tokens": e.pool_tokens,            # live pool of all slots together at startup
+                "kv_pool_max_tokens": getattr(e, "kv_pool_max_tokens", e.pool_tokens),
+                "kv_vram_tokens": getattr(e, "kv_vram_tokens", 0 if e.kv_in_ram else e.pool_tokens),
+                "kv_ram_tokens": getattr(e, "kv_ram_tokens", e.pool_tokens if e.kv_in_ram else 0),
+                "kv_cache": getattr(e, "kv_mode", "ram" if e.kv_in_ram else "vram")}
 
     @app.get("/v1/models")
     async def models():
@@ -5379,6 +5382,10 @@ def parse_args(argv=None):
     ap.add_argument("--no-disk-cache", dest="disk_cache", action="store_const", const="")
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
+    ap.add_argument("--kv-mode", choices=("vram", "ram", "hybrid"), default=None,
+                    help="Flash live KV placement; dual-GPU Qwen4 defaults to hybrid (VRAM first, RAM overflow)")
+    ap.add_argument("--kv-ram-gb", type=float, default=None,
+                    help="hybrid live RAM overflow target in decimal GB (default 64, reduced to fit memory)")
     ap.add_argument("--disk-cache-gb", type=float, default=64)
     ap.add_argument("--persist-idle", type=float, default=60,
                     help="seconds idle before live conversations are saved to the disk cache")
@@ -5410,6 +5417,22 @@ def parse_args(argv=None):
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
         print("[sched] --main-bonus is ignored: no main-thread priority since 2026-11-12 (every conversation alike)", flush=True)
     resolve_model_args(args)
+    if args.profile.is_flash:
+        device_count = len([d for d in args.devices.split(",") if d.strip()])
+        if args.kv_mode:
+            os.environ["FLASH_KV"] = args.kv_mode
+        elif not os.environ.get("FLASH_KV") and not os.environ.get("FLASH_KV_STREAM"):
+            if getattr(args.profile, "q35", False) and (device_count == 2 or env_int("QE_REPLICA_SHARE", 1) > 1):
+                os.environ["FLASH_KV"] = "hybrid"
+        if os.environ.get("FLASH_KV") == "hybrid":
+            if args.kv_ram_gb is not None:
+                if not math.isfinite(args.kv_ram_gb) or args.kv_ram_gb < 0:
+                    ap.error("--kv-ram-gb must be finite and nonnegative")
+                os.environ["FLASH_KV_SPILL_GB"] = str(args.kv_ram_gb)
+            elif not os.environ.get("FLASH_KV_SPILL_GB"):
+                os.environ["FLASH_KV_SPILL_GB"] = "64"
+    elif args.kv_mode or args.kv_ram_gb is not None:
+        ap.error("--kv-mode and --kv-ram-gb currently support Flash-family engines only")
     # [feature-matrix] flags / variables that have no effect for this model: logged by main() after the log starts
     args.ignored_start = ignored_settings(args.profile.family, args.given, env0, args=args) + getattr(args, "ink_lines", [])
     args.env0 = env0
