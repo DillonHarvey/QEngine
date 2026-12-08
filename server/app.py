@@ -4487,6 +4487,177 @@ def build_app(gen: Generator, args):
                 "modalities": {"vision": gen.vision is not None},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off
 
+    # ---------------- OpenAI Responses API (Codex CLI) ----------------
+    @app.post("/v1/responses")
+    async def responses(req: Request):
+        import responses_api as ra
+
+        def err(param, message, status=400):
+            return JSONResponse({"error": {"message": message,
+                                            "type": "invalid_request_error" if status == 400 else "server_error",
+                                            "param": param, "code": None}}, status_code=status)
+
+        try:
+            body = ra.convert_request(await req.json())
+        except ra.ResponseInputError as ex:
+            return err(ex.param, str(ex))
+        if not isinstance(body.get("stream", False), bool):
+            return err("stream", "stream must be a boolean")
+        if not isinstance(body.get("tools"), list):
+            return err("tools", "tools must be a list")
+        bad = request_shape_error(body)
+        if bad:
+            return err(*bad)
+        bad = bad_param(body, "stop", ("max_tokens", "temperature", "top_p", "top_k",
+                                       "min_p", "seed", "presence_penalty", "frequency_penalty"))
+        if bad:
+            return err(*bad)
+        if body.get("max_tokens") is not None and body["max_tokens"] <= 0:
+            return err("max_output_tokens", "max_output_tokens must be positive")
+        tools = body.get("tools")
+        kw = gen.effort_rules.client_effort(template_kwargs(
+            body, args.think, args.reasoning_effort, off=gen.effort_rules.off))
+        try:
+            budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
+            grammar = structured(gen, body, kw)
+            tchoice = tool_choice_of(gen, body, tools, grammar)
+            steer = resolve_steering(gen.steer, body)
+        except (BudgetError, GrammarError, tool_choice.ToolChoiceError, ValueError) as ex:
+            return err("reasoning" if isinstance(ex, BudgetError) else
+                       "text.format" if isinstance(ex, GrammarError) else
+                       "tool_choice" if isinstance(ex, tool_choice.ToolChoiceError) else "steering", str(ex))
+        try:
+            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw,
+                                  body.get("metadata"), track=True,
+                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+        except InputError as ex:
+            return err("input", str(ex))
+        if gen.too_long(ids):
+            cap = max(gen.engine.slots) - gen.args.mtp_k - 2
+            return JSONResponse({"error": {"message": f"This model's maximum context length is {cap} tokens. "
+                                                     f"Your input resulted in {len(ids)} tokens.",
+                                            "type": "invalid_request_error", "code": "context_length_exceeded"}},
+                                status_code=400)
+        budget, budget_src = guard_budget(ids, budget, budget_src)
+        thinking = reply_thinking(gen, ids, kw)
+        params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
+                  "top_k": body.get("top_k"), "min_p": body.get("min_p"), "seed": body.get("seed"),
+                  "max_tokens": body.get("max_tokens"), "stop": None, "ignore_eos": False,
+                  "grammar": grammar, "tool_choice": tchoice, "steering_sel": steer,
+                  "think_budget": budget, "think_budget_src": budget_src,
+                  "presence_penalty": body.get("presence_penalty"),
+                  "frequency_penalty": body.get("frequency_penalty"), "thinking": thinking,
+                  "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(tools)}
+        response = ra.new_response(model_name)
+
+        if not body.get("stream", False):
+            r = await complete(gen, ids, params, aff, thinking, tools, tchoice, req)
+            if isinstance(r, Cancelled):
+                return err(None, str(r), 499)
+            if isinstance(r, SequenceFault):
+                return err(None, str(r), 400 if bad_input(r) else 500)
+            parser, parts, stats, calls = r
+            raw = PARSER is DsmlParser
+            content = parts["content"] if raw else parts["content"].strip()
+            log_stats("responses", stats)
+            return ra.finish(response, stats, ra.output_items(content, calls))
+
+        async def sse():
+            # Streaming output is item-oriented, as required by Codex's Responses consumer.
+            def emit(kind, **data):
+                return ra.event(kind, data)
+
+            yield emit("response.created", response=dict(response))
+            yield emit("response.in_progress", response=dict(response))
+            parser = PARSER(thinking)
+            content = ""
+            calls = []
+            text_item = None
+            text_index = None
+            async for item in fault_events(stream_bridge(gen, ids, params, aff, req, SSE_KEEPALIVE_S)):
+                if item is KEEPALIVE:
+                    yield ": keep-alive\n\n"
+                    continue
+                if isinstance(item, SequenceFault):
+                    failed = dict(response, status="failed", error={
+                        "code": "invalid_request_error" if bad_input(item) else "server_error",
+                        "message": str(item)})
+                    yield emit("response.failed", response=failed)
+                    return
+                if isinstance(item, dict):
+                    stats = item
+                    for kind, value in parser.feed("", final=True, promote=stats.get("promote_call", False)):
+                        if kind == "content":
+                            if text_item is None:
+                                text_item = {"id": "msg_" + uuid.uuid4().hex, "type": "message",
+                                             "status": "in_progress", "role": "assistant", "content": []}
+                                text_index = 0
+                                yield emit("response.output_item.added", output_index=text_index,
+                                           item=dict(text_item))
+                                yield emit("response.content_part.added", item_id=text_item["id"],
+                                           output_index=text_index, content_index=0,
+                                           part={"type": "output_text", "text": "", "annotations": []})
+                            content += value
+                            yield emit("response.output_text.delta", item_id=text_item["id"],
+                                       output_index=text_index, content_index=0, delta=value)
+                    calls, extra = tool_calls_or_text(
+                        parser, tools, tchoice,
+                        tchoice is not None and tchoice["mode"] == tool_choice.NONE)
+                    if extra:
+                        if text_item is None:
+                            text_item = {"id": "msg_" + uuid.uuid4().hex, "type": "message",
+                                         "status": "in_progress", "role": "assistant", "content": []}
+                            text_index = 0
+                            yield emit("response.output_item.added", output_index=0, item=dict(text_item))
+                            yield emit("response.content_part.added", item_id=text_item["id"],
+                                       output_index=0, content_index=0,
+                                       part={"type": "output_text", "text": "", "annotations": []})
+                        content += extra
+                        yield emit("response.output_text.delta", item_id=text_item["id"],
+                                   output_index=0, content_index=0, delta=extra)
+                    output = []
+                    if text_item is not None:
+                        part = {"type": "output_text", "text": content, "annotations": []}
+                        yield emit("response.output_text.done", item_id=text_item["id"], output_index=0,
+                                   content_index=0, text=content)
+                        yield emit("response.content_part.done", item_id=text_item["id"], output_index=0,
+                                   content_index=0, part=part)
+                        text_item = dict(text_item, status="completed", content=[part])
+                        output.append(text_item)
+                        yield emit("response.output_item.done", output_index=0, item=text_item)
+                    for call in ra.output_items("", calls):
+                        ix = len(output)
+                        yield emit("response.output_item.added", output_index=ix,
+                                   item=dict(call, status="in_progress", arguments=""))
+                        yield emit("response.function_call_arguments.delta", item_id=call["id"],
+                                   output_index=ix, delta=call["arguments"])
+                        yield emit("response.function_call_arguments.done", item_id=call["id"],
+                                   output_index=ix, arguments=call["arguments"])
+                        yield emit("response.output_item.done", output_index=ix, item=call)
+                        output.append(call)
+                    final = ra.finish(response, stats, output)
+                    yield emit("response.incomplete" if final["status"] == "incomplete"
+                               else "response.completed", response=final)
+                    log_stats("responses", stats)
+                    return
+                for kind, value in parser.feed(item):
+                    if kind != "content" or not value:
+                        continue
+                    if text_item is None:
+                        text_item = {"id": "msg_" + uuid.uuid4().hex, "type": "message",
+                                     "status": "in_progress", "role": "assistant", "content": []}
+                        text_index = 0
+                        yield emit("response.output_item.added", output_index=0,
+                                   item=dict(text_item))
+                        yield emit("response.content_part.added", item_id=text_item["id"],
+                                   output_index=0, content_index=0,
+                                   part={"type": "output_text", "text": "", "annotations": []})
+                    content += value
+                    yield emit("response.output_text.delta", item_id=text_item["id"],
+                               output_index=0, content_index=0, delta=value)
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
     # ---------------- OpenAI chat completions ----------------
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
