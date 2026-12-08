@@ -120,6 +120,7 @@ td.num, th.num { text-align: right; }
     <div id="poolbar"></div>
     <div class="legend" id="poollegend"></div>
     <div class="note" id="poolnote"></div>
+    <div class="note" id="live-kv-tiers"></div>
     <h2 style="margin-top:1.2rem">Persistent token cache</h2>
     <div class="legend" id="token-cache-stats" aria-live="off">Loading token cache statistics…</div>
     <div style="height:7px;border-radius:4px;background:#64748b33;overflow:hidden;margin-top:8px" role="progressbar" aria-label="Token cache payload utilisation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="token-cache-meter"><div id="token-cache-fill" style="height:100%;width:0;background:#22c55e"></div></div>
@@ -239,6 +240,8 @@ function render(s) {
   $("k-step").textContent = fmt(r.step_ms, 1);
   $("k-pow").textContent = fmt(s.gpus.reduce((a, g) => a + g.power, 0));
   drawChart(s.history);
+  const kt = en.kv_tiers;
+  $("live-kv-tiers").textContent = kt ? `Live KV (${kt.mode}) · VRAM ${big(kt.vram_used_tokens)} / ${big(kt.vram_tokens)} tokens · RAM overflow ${big(kt.ram_used_tokens)} / ${big(kt.ram_tokens)} tokens · total capacity ${big(kt.max_tokens)}` : "";
   const tc = s.token_cache || {};
   const hitRate = 100 * (tc.hits || 0) / Math.max(1, (tc.hits || 0) + (tc.misses || 0));
   const usedPct = Math.min(100, Math.max(0, 100 * (tc.payload_bytes || 0) / Math.max(1, tc.budget_bytes || 0)));
