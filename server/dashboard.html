@@ -120,6 +120,10 @@ td.num, th.num { text-align: right; }
     <div id="poolbar"></div>
     <div class="legend" id="poollegend"></div>
     <div class="note" id="poolnote"></div>
+    <h2 style="margin-top:1.2rem">Persistent token cache</h2>
+    <div class="legend" id="token-cache-stats" aria-live="off">Loading token cache statistics…</div>
+    <div style="height:7px;border-radius:4px;background:#64748b33;overflow:hidden;margin-top:8px" role="progressbar" aria-label="Token cache payload utilisation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="token-cache-meter"><div id="token-cache-fill" style="height:100%;width:0;background:#22c55e"></div></div>
+    <div class="note" id="token-cache-note">Tokenisation reuse only — GPU KV reuse is reported above.</div>
   </section>
 
 
@@ -235,6 +239,13 @@ function render(s) {
   $("k-step").textContent = fmt(r.step_ms, 1);
   $("k-pow").textContent = fmt(s.gpus.reduce((a, g) => a + g.power, 0));
   drawChart(s.history);
+  const tc = s.token_cache || {};
+  const hitRate = 100 * (tc.hits || 0) / Math.max(1, (tc.hits || 0) + (tc.misses || 0));
+  const usedPct = Math.min(100, Math.max(0, 100 * (tc.payload_bytes || 0) / Math.max(1, tc.budget_bytes || 0)));
+  $("token-cache-stats").textContent = tc.enabled && !tc.error ? `Hits ${big(tc.hits || 0)} · Misses ${big(tc.misses || 0)} · Hit rate ${fmt(hitRate, 1)}% · Tokens reused ${big(tc.tokens_reused || 0)} · Segments ${big(tc.entries || 0)} · Writes ${big(tc.writes || 0)}` : tc.error ? "Cache statistics unavailable" : "Persistent token cache disabled or unavailable";
+  $("token-cache-fill").style.width = usedPct + "%";
+  $("token-cache-meter").setAttribute("aria-valuenow", String(Math.round(usedPct)));
+  $("token-cache-note").textContent = tc.enabled && !tc.error ? `${fmt((tc.payload_bytes || 0) / 2**20, 1)} / ${fmt((tc.budget_bytes || 0) / 2**20, 1)} MiB payload · Tokenisation reuse only; GPU KV reuse is separate. Counters since server start.` : "Tokenisation reuse only — GPU KV reuse is reported above.";
 
   // agents
   const order = {decode: 0, prefill: 1, queued: 2};
