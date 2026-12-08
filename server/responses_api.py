@@ -114,7 +114,8 @@ def convert_request(body):
             role = "system" if role == "developer" else role
             messages.append({"role": role, "content": _msg_content(item.get("content"), field + ".content")})
         elif kind == "reasoning":
-            # Reasoning item summaries are not model-visible conversation messages.
+            # A reasoning item represents a preceding assistant turn, but its plaintext
+            # is deliberately not replayed as an untrusted reasoning transcript.
             continue
         else:
             _error(field + ".type", "unsupported input item type: " + str(kind))
