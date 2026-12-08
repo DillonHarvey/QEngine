@@ -186,6 +186,11 @@ struct KvMap {
     const int* pt = nullptr;
     uint8_t *hk = nullptr, *hv = nullptr;
     float *hks = nullptr, *hvs = nullptr;
+    // Hybrid: rows [0,resident_rows) live exclusively in these device arrays;
+    // the host arrays are indexed relative to resident_rows, never mirror the prefix.
+    uint8_t *rk = nullptr, *rv = nullptr;
+    float *rks = nullptr, *rvs = nullptr;
+    int resident_rows = 0;
 };
 // a layer's block cache (VRAM) and its residency state
 struct KvPool {
@@ -199,7 +204,8 @@ struct KvPool {
     int k4 = 0;  // rows in the 4-bit format (kv4_mode)
 };
 constexpr bool kKvRamDefault = false;  // FLASH_KV default (ram | vram)
-bool kv_ram_mode();          // FLASH_KV / FLASH_KV_STREAM
+bool kv_ram_mode();          // FLASH_KV=ram|hybrid / FLASH_KV_STREAM
+bool kv_hybrid_mode();       // FLASH_KV=hybrid: VRAM first, RAM overflow
 long long kv_ram_tokens();   // FLASH_KV_RAM_TOKENS
 // KV cache format (FLASH_KV_BITS, resolved once, flash.cu): FP8 (default) or 4-bit ([qfn-kv4-real]). FP8: K / V rows of
 // 256 e4m3 bytes per (row, kv head), one float scale each. 4-bit: 128 bytes of nibbles per (row, kv head) (byte i = code
@@ -1008,7 +1014,7 @@ public:
 
     // ---- sequence state (flash_seq.cu): slot switching, host-RAM archive, prefix reuse. Device ranges in a fixed
     // order; the caller copies them on stream() (cudaMemcpyAsync) and synchronizes.
-    struct Piece { char* p; size_t n; };
+    struct Piece { char* p; size_t n; int kv_kind = -1; }; // K,V,KS,VS,indexer; split pieces retain kind
     int kv_rows(int ntok) const;  // owned KV rows of the positions [0, ntok) on this card
     // KV of the positions [t0, t1) (trunk QSA layers + MTP: fp8 K/V rows, their scales, pooled indexer keys)
     void kv_pieces(int t0, int t1, std::vector<Piece>& out);
@@ -1199,6 +1205,11 @@ public:
     void selwin_report();  // FLASH_SELWIN: selected blocks vs recent-position windows / a recency cache (stderr)
     void kvs_report();  // KV streaming: block cache hits / misses / host fallbacks (stderr)
     bool kv_stream() const { return kvs_; }
+    bool kv_hybrid() const { return kvhybrid_; }
+    int kv_resident_periods() const { return kvhybrid_ ? kvresident_rows_ / p_.own : kvs_ ? 0 : periods(); }
+    long long kv_resident_positions() const { return (long long)kv_resident_periods() * p_.period; }
+    long long kv_host_positions() const { return kvs_ ? (long long)(rows_ - kvresident_rows_) / p_.own * p_.period : 0; }
+    size_t kv_host_capacity_bytes() const { return (size_t)(rows_ - kvresident_rows_) * (size_t)kv_ram_tok_bytes(); }
     long long kv_pool_positions() const { return kvs_ ? (long long)rows_ / p_.own * p_.period : 0; }  // FLASH_KV=ram: the pool
     bool ec_enabled() const { return ec_on_; }  // dynamic expert cache on (cold groups exist, FLASH_EC != 0)
     // the expert cache learns nothing while frozen (decode calibration: its dummy steps must not change which groups are
@@ -1890,6 +1901,9 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     // rows of one sequence of max_ctx (selection buffers, device K / V arrays: block cache + expert-cache tail),
     // kvs_P_ = cache blocks per layer, kvs_pe_ = blocks the cache may use now (the rest lent to the expert cache)
     bool kvs_ = false;
+    bool kvhybrid_ = false;
+    int kvresident_rows_ = 0; // direct device rows; never lent to the expert cache
+    int kvspill_rows_ = 0;    // separately allocated host rows
     bool kv4_ = false;  // 4-bit K / V rows (kv4_mode(), fixed for the process)
     // 4-bit: k_qsa_pfsel's fp16 Q.K chains (FLASH_QPF_H bit 1) hold raw partial logits; allowed only where the q / k
     // norm weights bound them below fp16's range (alloc_state, kv4_qkh_bound)
