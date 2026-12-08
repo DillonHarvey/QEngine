@@ -5419,8 +5419,10 @@ def parse_args(argv=None):
     resolve_model_args(args)
     if args.profile.is_flash:
         device_count = len([d for d in args.devices.split(",") if d.strip()])
-        if args.kv_mode:
-            os.environ["FLASH_KV"] = args.kv_mode
+        if args.kv_ram_gb is not None and args.kv_mode not in (None, "hybrid"):
+            ap.error("--kv-ram-gb is a hybrid live overflow budget; use --kv-mode hybrid")
+        if args.kv_mode or args.kv_ram_gb is not None:
+            os.environ["FLASH_KV"] = args.kv_mode or "hybrid"
         elif not os.environ.get("FLASH_KV") and not os.environ.get("FLASH_KV_STREAM"):
             if getattr(args.profile, "q35", False) and (device_count == 2 or env_int("QE_REPLICA_SHARE", 1) > 1):
                 os.environ["FLASH_KV"] = "hybrid"
