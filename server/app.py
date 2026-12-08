@@ -4909,7 +4909,7 @@ def build_app(gen: Generator, args):
         return out
 
     from codex_responses import install_responses
-    install_responses(app, chat, model_name)
+    install_responses(app, chat, model_name, getattr(args, 'disk_cache', None))
     return app
 
 
