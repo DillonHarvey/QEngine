@@ -6311,12 +6311,22 @@ int qe_start_finish_slot(void* p, int slot) {
                 FE::now_ms() - pf.t_begin, pf.ms_pool, pf.ms_restore, e->cs, q.base, q.base + q.cap, q.conv->id, e->convs.size(),
                 e->hpool.used() / 1e9);
     const int nxt = pf.nxt;
+    // Optional eager prefill durability. Only a completed, finite text prompt on the ordinary
+    // TP path may be archived here. Reuse the normal immutable disk writer and never evict an
+    // existing host archive merely to save this prompt. The copy may add TTFT, so opt in.
+    static const int save_pf_min = std::max(0, env_int("FLASH_DISK_PREFILL_MIN_TOKENS", 0));
+    const int pf_slot = pf.slot;
+    const bool save_pf = save_pf_min > 0 && n - pf.reused >= save_pf_min && !pf.img_n;
     e->last_pf_slot = pf.slot;  // qe_last_slot / qe_last_reused / source after a finish: that prompt's
     e->last_reused = pf.reused;
     e->last_copied = pf.copied;
     e->last_from_archive = pf.from_archive;
     for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
         if (&*it == pp) { e->pfs.erase(it); break; }
+    if (save_pf && e->dk && n >= e->dk_min && !e->ppb && !e->pph && e->pfs.empty()
+            && e->dk->queued() < 8 && !qe_hostmem::deficit() && !qe_memp::holding()
+            && e->sync(pf_slot, n, true, FE::ROOM_NONE) && q.synced && !q.fault && q.conv)
+        e->dk_enqueue(*q.conv, false, true);
     // an idle conversation that must leave VRAM for this reply leaves here, before its first token: at the first decode
     // step the move would stall the reply (20-26 ms after a 90K prompt)
     if (!e->ppb) e->reclaim_idle();
@@ -8049,6 +8059,12 @@ int qe_probe_cached(void* p, const int* ids, int n) {
     FE* e = (FE*)p;
     FE::Src s = e->best(ids, n, false);
     if (!e->budget && s.c && !s.live) return 0;
+    // The scheduler should estimate the same compatible disk checkpoint a start can load.
+    // This is metadata only: no read, allocation, or change to the native cache index.
+    if (e->dk && e->budget) {
+        const auto pl = e->dk_plan(ids, n);
+        if (pl.e && pl.L >= s.L + e->ckpt_min) return pl.L;
+    }
     return s.L;
 }
 void qe_set_prio(void* p, int slot, int prio) {

@@ -98,6 +98,8 @@ def worker_argv(argv, i, sock, args, n):
     out += ["--stats-file", (st[:-5] if st.endswith(".json") else st) + f".r{i}.json"]
     if args.disk_cache:
         out += ["--disk-cache", os.path.join(args.disk_cache, f"r{i}")]
+        if getattr(args, "token_cache", "auto") == "auto":
+            out += ["--token-cache", os.path.join(args.disk_cache, "token-cache")]
     return out
 
 

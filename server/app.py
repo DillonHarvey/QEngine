@@ -45,6 +45,7 @@ from qe_env import env_float, env_int, env_str, set_env
 import loop_guard
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
+from persistent_tokens import PersistentTokenCache, namespace as token_cache_namespace, pack_ids, shared_prefix_target
 import engine_stats
 from steering import DEFAULT as STEER_DEFAULT, resolve_steering
 from grammar import Constraint, GrammarError, Grammars, TokenLookup, schema_of
@@ -1010,6 +1011,10 @@ class Admission:
         self.multi = gen.engine.can_prefill_multi() if hasattr(gen.engine, "can_prefill_multi") else False
         # passes bound by the PCIe copies of the host-backed experts (2 cards): the large batch also while requests wait
         self.pass_bound = self.multi and gen.engine.prefill_pass_bound()
+        # Only the Flash/Qwen4 backend has been audited here for active-slot checkpoint reuse.
+        family = getattr(getattr(gen, "profile", None), "family", None)
+        self.shared_wait = max(0., getattr(a, "shared_prefill_wait", 0.)) if family == "qwen38-flash-next" else 0.
+        self.shared_min = max(256, getattr(a, "shared_prefill_min", 1024))
         # shared batches: cut-ins at any time, the longest prompt in flight keeps this share of the rows (0: the old
         # cut-in rounds with the preempt_min gap). Default (None): 0.5 where passes are copy-bound (measured there,
         #), else 0; an explicit value applies on any Flash-Next server
@@ -1256,6 +1261,28 @@ class Admission:
         if p < 0 or p >= len(self.long_job.ids):  # (it ended in this batch: not kept referenced until the next one)
             self.long_job, self.credit = None, 0.0
 
+    def wait_for_shared_prefix(self, j, now, prefills):
+        if not self.shared_wait or not prefills or getattr(j.ids, "mm", None) or j.p.get("cache_prompt") is False:
+            return False
+        started = getattr(j, "shared_wait_started", None)
+        if started is not None and now - started >= self.shared_wait:
+            return False
+        cached = max(0, len(j.ids) - j.est)
+        for donor in prefills:
+            if (getattr(donor.ids, "mm", None) or donor.p.get("cache_prompt") is False
+                    or donor.p.get("steering_sel", STEER_DEFAULT) != j.p.get("steering_sel", STEER_DEFAULT)):
+                continue
+            pos = self.e.prefill_pos(donor.slot)
+            if pos < 0:
+                continue
+            if shared_prefix_target(j.ids, donor.ids, cached, pos, self.shared_min,
+                                    getattr(donor.ids, "hint", 0)):
+                if started is None:
+                    j.shared_wait_started = now
+                    self.g.sched["shared_prefill_waits"] = self.g.sched.get("shared_prefill_waits", 0) + 1
+                return True
+        return False
+
     def admit_next(self, now, prefills):
         """Index of the queued request to start now, or None. The best candidate that fits the pool
         goes; one that does not fit lets the next ones that fit start before it (backfill) until it
@@ -1269,6 +1296,9 @@ class Admission:
         blocked = None
         for i in self.pick_next(now, prefills):
             j = g.queue[i]
+            # Let the existing donor advance; unrelated requests can still use spare capacity.
+            if self.wait_for_shared_prefix(j, now, prefills):
+                continue
             if blocked is not None and now - blocked.t_enq > self.backfill_wait:
                 continue  # starvation guard: nothing passes it any more
             need = len(j.ids) + self.k + 2
@@ -1327,6 +1357,18 @@ class Generator:
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
         self.seg_cache = collections.OrderedDict()
         self.seg_tokens = 0
+        self.token_cache = None
+        tc_dir = getattr(args, "token_cache", "auto")
+        if tc_dir == "auto":
+            tc_dir = os.path.join(args.disk_cache, "token-cache") if getattr(args, "disk_cache", "") else ""
+        if tc_dir and tc_dir != "off" and getattr(args, "token_cache_mb", 256) > 0:
+            import tokenizers
+            with open(os.path.join(os.path.dirname(__file__), "content_markers.py"), "rb") as f:
+                marker_source = f.read()
+            scope = token_cache_namespace(tok_json, self.seg_mark, tokenizers.__version__, marker_source,
+                                          os.path.realpath(args.model))
+            self.token_cache = PersistentTokenCache(tc_dir, scope, self.tok.get_vocab_size(), args.token_cache_mb)
+            print(f"[token-cache] {self.token_cache.path} ({args.token_cache_mb} MiB)", flush=True)
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.gen_turn_tokens = 0
@@ -1513,7 +1555,8 @@ class Generator:
                          host_memory=host_mem() if host_mem else {},
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
-                         steering=self.steer_stats(), version=version, build=build)
+                         steering=self.steer_stats(), version=version, build=build,
+                         token_cache=self.token_cache.snapshot() if self.token_cache else {"enabled": False})
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -1973,6 +2016,10 @@ class Generator:
         content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
         ids = Ids()
         mk = getattr(self, "marks", None)
+        disk = getattr(self, "token_cache", None)
+        if disk is not None and disk.db is None:
+            disk = None
+        prefix = hashlib.sha256() if disk is not None else None
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
             for i, part in enumerate(text.split(sm)):
@@ -1981,6 +2028,12 @@ class Generator:
                     continue
                 t = self.seg_cache.get(seg)
                 prot = mk is not None and SENT in seg
+                # The persisted generated-token mapping is exact and bound to all preceding IDs.
+                # Never install a context-bound replay in the global segment LRU.
+                replayed = False
+                if t is None and disk is not None and not prot and seg.startswith("<|im_start|>assistant"):
+                    t = disk.get(disk.key(seg, "replay", prefix.digest()), replay=True)
+                    replayed = t is not None
                 if t is None and seg.startswith("<|im_start|>assistant"):
                     t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
                     if t is not None:
@@ -1989,14 +2042,21 @@ class Generator:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
                 if t is None:
-                    t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                    key = disk.key(seg) if disk is not None and len(seg) >= 128 else None
+                    t = disk.get(key) if key is not None else None
+                    if t is None:
+                        t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                        if key is not None:
+                            disk.put(key, t)
                     self.seg_cache[seg] = t
                     self.seg_tokens += len(t)
-                    while self.seg_tokens > 2_000_000 and self.seg_cache:
-                        _, old = self.seg_cache.popitem(last=False)
-                        self.seg_tokens -= len(old)
-                else:
+                elif not replayed:
                     self.seg_cache.move_to_end(seg)
+                while self.seg_tokens > 2_000_000 and self.seg_cache:
+                    _, old = self.seg_cache.popitem(last=False)
+                    self.seg_tokens -= len(old)
+                if prefix is not None:
+                    prefix.update(pack_ids(t))
                 # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
                 if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
                     ids.hint = len(ids)
@@ -2058,8 +2118,25 @@ class Generator:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
         t = array.array("i", list(head) + list(out))
-        k = turn_key(self.tok.decode(list(t), skip_special_tokens=False) + "<|im_end|>")
+        decoded = self.tok.decode(list(t), skip_special_tokens=False)
+        k = turn_key(decoded + "<|im_end|>")
         with self.seg_lock:
+            disk = getattr(self, "token_cache", None)
+            mk = getattr(self, "marks", None)
+            if disk is not None and disk.db is not None and mk is not None:
+                rendered = decoded + "<|im_end|>\n"
+                full = list(t) + self.im_end_nl
+                # Protected or ambiguous control-marker text must be re-encoded normally.
+                # Do not persist the historical whitespace-normalized replay key.
+                if (rendered.startswith("<|im_start|>assistant") and SENT not in rendered
+                        and "\ufffd" not in rendered and rendered.count("<|im_start|>") == 1
+                        and rendered.count("<|im_end|>") == 1
+                        and self.tok.decode(full, skip_special_tokens=False) == rendered):
+                    atoms = set(mk.atom_id.values())
+                    expected = [mk.atom_id[x] for x in mk.atoms_rx.split(rendered)[1::2]]
+                    if [x for x in full if x in atoms] == expected:
+                        ctx = hashlib.sha256(pack_ids(prompt[:-len(head)])).digest()
+                        disk.put(disk.key(rendered, "replay", ctx), full, replay=True)
             old = self.gen_turns.pop(k, None)
             n = getattr(self, "gen_turn_tokens", 0) - (len(old) if old is not None else 0) + len(t)
             self.gen_turns[k] = t
@@ -5526,6 +5603,16 @@ def parse_args(argv=None):
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
     ap.add_argument("--disk-cache-gb", type=float, default=200)
+    ap.add_argument("--token-cache", default="auto",
+                    help="persistent exact token IDs: auto under --disk-cache; explicit directory or off")
+    ap.add_argument("--token-cache-mb", type=int, default=256,
+                    help="SQLite token cache page budget in MiB (0 disables)")
+    ap.add_argument("--shared-prefill-wait", type=float, default=8.0,
+                    help="Qwen4/Flash: max seconds to wait for an in-flight matching prefix (0 disables)")
+    ap.add_argument("--shared-prefill-min", type=int, default=1024,
+                    help="minimum additional matching rows worth waiting for")
+    ap.add_argument("--persist-prefill-min", type=int, default=env_int("FLASH_DISK_PREFILL_MIN_TOKENS", 0),
+                    help="Qwen4/Flash TP: optionally save completed large prefills before decode; 0 disables")
     ap.add_argument("--persist-idle", type=float, default=120,
                     help="seconds idle before live conversations are saved to the disk cache")
     ap.add_argument("--disk-eager", action="store_true",
@@ -5620,6 +5707,7 @@ def parse_args(argv=None):
     if args.disk_cache and args.disk_eager and not args.profile.is_flash:  # (27B: engine.cpp disk_eager_)
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
+        os.environ["FLASH_DISK_PREFILL_MIN_TOKENS"] = str(max(0, args.persist_prefill_min))
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache
         os.environ["FLASH_DISK_CACHE_GB"] = str(args.disk_cache_gb)
         if args.disk_eager:
@@ -5776,6 +5864,8 @@ def main():
         if not flushed:
             print(f"shutdown: disk cache writes still running after {DISK_FLUSH_S:.0f}s, not waiting (the unfinished file is dropped at the next start)", flush=True)
         print(f"shutdown: slots saved in {time.time() - t0:.1f}s", flush=True)
+    if gen.token_cache is not None:
+        gen.token_cache.close()
     gen.engine.set_exit_hook(None)
     # end here, as the re-raised signal did before: no interpreter / CUDA teardown while engine threads still run
     sys.stdout.flush()
