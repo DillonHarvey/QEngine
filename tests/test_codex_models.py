@@ -1,0 +1,113 @@
+"""CPU-only Codex model discovery, preset routing and profile installation."""
+import json
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+
+from codex_models import model_catalog, route_model, openai_list, merge_replica_catalogs
+from codex_profile import install_profile, local_base
+from think_budget import QWEN4_RULES, QWEN_RULES
+from codex_responses import install_responses
+
+class CatalogTests(unittest.TestCase):
+    def test_qwen4_catalog(self):
+        c, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        self.assertEqual([m["slug"] for m in c["models"]],
+                         ["qwen4", "qwen4-off", "qwen4-low", "qwen4-high", "qwen4-xhigh"])
+        self.assertEqual(c["models"][0]["default_reasoning_level"], "xhigh")
+        self.assertEqual([x["effort"] for x in c["models"][0]["supported_reasoning_levels"]],
+                         ["none", "low", "high", "xhigh"])
+        self.assertTrue(all(m["max_context_window"] == 1048576 for m in c["models"]))
+        self.assertTrue(all(m["auto_compact_token_limit"] < 1048576 for m in c["models"]))
+        self.assertEqual(aliases["qwen4-off"], "none")
+        self.assertFalse(c["models"][0]["supports_reasoning_effort_updates"])
+
+    def test_qwen38_and_openai_list(self):
+        c, aliases = model_catalog("qwen38", QWEN_RULES, 262144)
+        self.assertIn("qwen38-medium", aliases)
+        self.assertNotIn("qwen38-high", aliases)
+        result = openai_list(c, {"max_model_len": 262144, "kv_pool_tokens": 900000})
+        self.assertEqual(result["object"], "list")
+        self.assertEqual(len(result["data"]), len(c["models"]))
+        self.assertTrue(all(m["max_model_len"] == 262144 for m in result["data"]))
+
+    def test_fixed_alias_precedence(self):
+        _, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        body = {"model": "qwen4-low", "reasoning_effort": "xhigh",
+                "reasoning": {"effort": "xhigh", "summary": "auto"}}
+        routed = route_model(body, aliases)
+        self.assertEqual(routed["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertEqual(routed["reasoning"]["effort"], "low")
+        self.assertEqual(body["reasoning"]["effort"], "xhigh")
+        off = route_model(dict(body, model="qwen4-off"), aliases)
+        self.assertFalse(off["enable_thinking"])
+        base = dict(body, model="qwen4")
+        self.assertIs(route_model(base, aliases), base)
+
+    def test_replicas_use_smallest_window(self):
+        a, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        b, _ = model_catalog("qwen4", QWEN4_RULES, 655360)
+        b["models"].pop()
+        merged = merge_replica_catalogs([a, b])
+        self.assertEqual(len(merged["models"]), 4)
+        self.assertTrue(all(m["context_window"] == 655360 for m in merged["models"]))
+        self.assertEqual(a["models"][0]["context_window"], 1048576)
+
+    def test_profile_migration_and_refresh(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / "config.toml").write_text('profile = "qwen"\nmodel = "other"\n[profiles.qwen]\napproval_policy = "on-request"\n[profiles.other]\nmodel = "other"\n[mcp_servers.example]\ncommand = "example"\n', encoding="utf-8")
+            c, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+            main, path = install_profile(c, home)
+            config = tomllib.loads(path.read_text())
+            self.assertEqual(config["model"], "qwen4")
+            self.assertEqual(config["model_reasoning_effort"], "xhigh")
+            self.assertEqual(config["model_reasoning_summary"], "auto")
+            self.assertEqual(config["model_context_window"], 1048576)
+            self.assertEqual(config["approval_policy"], "on-request")
+            self.assertEqual(config["model_providers"]["qengine_local"]["wire_api"], "responses")
+            self.assertFalse(config["model_providers"]["qengine_local"]["requires_openai_auth"])
+            self.assertEqual(json.loads(Path(config["model_catalog_json"]).read_text())["models"], c["models"])
+            root = tomllib.loads((home / "config.toml").read_text())
+            self.assertNotIn("profile", root)
+            self.assertNotIn("qwen", root["profiles"])
+            self.assertIn("other", root["profiles"])
+            self.assertIn("example", root["mcp_servers"])
+            self.assertTrue(list(home.glob("config.toml.qengine-*.bak")))
+            path.write_text(path.read_text() + '\n[some_user_preferences]\nvalue = "preserve"\n')
+            smaller, _ = model_catalog("qwen4", QWEN4_RULES, 655360)
+            install_profile(smaller, home)
+            refreshed = tomllib.loads(path.read_text())
+            self.assertEqual(refreshed["model_context_window"], 655360)
+            self.assertEqual(refreshed["some_user_preferences"]["value"], "preserve")
+            self.assertTrue(list(home.glob("qwen.config.toml.qengine-*.bak")))
+
+    def test_profile_rejects_bad_catalog_and_remote_url(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                install_profile({"models": []}, d)
+            self.assertFalse((Path(d) / "qwen.config.toml").exists())
+        with self.assertRaises(ValueError):
+            local_base("https://example.com/v1")
+
+    def test_responses_model_not_found(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        async def chat(req):
+            return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        app = FastAPI()
+        install_responses(app, chat, "qwen4", models={"qwen4", "qwen4-low"})
+        with TestClient(app) as client:
+            for path in ("/v1/responses", "/v1/responses/compact"):
+                result = client.post(path, json={"model": "not-loaded", "input": "hi"})
+                self.assertEqual(result.status_code, 404)
+                self.assertEqual(result.json()["error"]["code"], "model_not_found")
+            result = client.post("/v1/responses", json={"model": "qwen4-low", "input": "hi"})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["model"], "qwen4-low")
+
+if __name__ == "__main__":
+    unittest.main()
