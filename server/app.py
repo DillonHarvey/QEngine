@@ -1515,12 +1515,21 @@ class Generator:
         graph_info = getattr(self.engine, "graph_info", None)  # cached CUDA graphs per card (FLASH_GRAPH_MB)
         def wrapped():
             base = snap()
+            disk = getattr(self, 'disk_segments', None)
+            token_cache = {'enabled': False}
+            if disk is not None:
+                try:
+                    with self.seg_lock:
+                        token_cache = {'enabled': True, **disk.stats()}
+                except Exception as ex:
+                    token_cache = {'enabled': True, 'error': str(ex)}
             extra = dict(agents=self.agents.stats(), sched=dict(self.sched), loop_guard=self.guard_stats(),
                          parallel=par_info() if par_info else {"mode": "tp"},
                          host_memory=host_mem() if host_mem else {},
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
-                         steering=self.steer_stats(), version=version, build=build)
+                         steering=self.steer_stats(), version=version, build=build,
+                         token_cache=token_cache)
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
