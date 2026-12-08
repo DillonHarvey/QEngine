@@ -1585,6 +1585,17 @@ __device__ __forceinline__ int own_row(const Plan& p, int pos) {  // -1: not own
 // no streaming (device rows = logical rows, as before).
 // K / V row pointers and scales of the sequence row r (region start rb) for kv head kvh. K4 (4-bit rows, kv4_mode):
 // 128 bytes of nibbles per (row, kv head), the scale pointer at its 8 fp16 group scales (4 floats)
+// Resolve the exclusive backing store for a logical row, bypassing the spill cache.
+// A negative resolved block in psel also uses this path; resident rows never have host shadows.
+__device__ __forceinline__ void kv_backing(const KvMap& km, size_t g,
+                                           const uint8_t*& kc, const uint8_t*& vc,
+                                           const float*& ks, const float*& vs, size_t& row) {
+    if (g < (size_t)km.resident_rows) {
+        kc = km.rk; vc = km.rv; ks = km.rks; vs = km.rvs; row = g;
+    } else {
+        kc = km.hk; vc = km.hv; ks = km.hks; vs = km.hvs; row = g - km.resident_rows;
+    }
+}
 template <bool K4 = false>
 __device__ __forceinline__ void kv_rowp(const KvMap& km, const uint8_t* kc, const uint8_t* vc, const float* ks,
                                         const float* vs, size_t rb, int r, int kvh, const uint8_t*& kp,
@@ -1595,7 +1606,7 @@ __device__ __forceinline__ void kv_rowp(const KvMap& km, const uint8_t* kc, cons
         const size_t g = rb + (size_t)r;
         const int b = km.pt[g >> 2];
         if (b >= 0) row = (size_t)b * 4 + (g & 3);
-        else { kc = km.hk; vc = km.hv; ks = km.hks; vs = km.hvs; row = g; }
+        else kv_backing(km, g, kc, vc, ks, vs, row);
     }
     kp = kc + (row * NKV + kvh) * HB;
     vp = vc + (row * NKV + kvh) * HB;
@@ -1807,8 +1818,14 @@ __global__ void k_qsa_prep(const float* __restrict__ proj, int ld, const bf16* _
             const bool wb = !(d & 1), ws = (d & 31) == 0;
             if (km.pt) {  // streaming: the host row always (write-through), the cached block's row when it is resident
                 const size_t g = rb0 + (size_t)row;
-                if (wb) __stwt((isk ? km.hk : km.hv) + (g * NKV + kvh) * (HD / 2) + (d >> 1), byte);
-                if (ws) __stwt(reinterpret_cast<unsigned short*>(isk ? km.hks : km.hvs) + (g * NKV + kvh) * 8 + (d >> 5), sb);
+                if (g < (size_t)km.resident_rows) {
+                    if (wb) (isk ? km.rk : km.rv)[(g * NKV + kvh) * (HD / 2) + (d >> 1)] = byte;
+                    if (ws) reinterpret_cast<unsigned short*>(isk ? km.rks : km.rvs)[(g * NKV + kvh) * 8 + (d >> 5)] = sb;
+                    return;
+                }
+                const size_t hrow = g - km.resident_rows;
+                if (wb) __stwt((isk ? km.hk : km.hv) + (hrow * NKV + kvh) * (HD / 2) + (d >> 1), byte);
+                if (ws) __stwt(reinterpret_cast<unsigned short*>(isk ? km.hks : km.hvs) + (hrow * NKV + kvh) * 8 + (d >> 5), sb);
                 const int b = km.pt[g >> 2];
                 if (b < 0) return;
                 const size_t pr = (size_t)b * 4 + (g & 3);
@@ -1831,8 +1848,14 @@ __global__ void k_qsa_prep(const float* __restrict__ proj, int ld, const bf16* _
         const uint8_t q8b = *reinterpret_cast<uint8_t*>(&q8);
         if (km.pt) {  // streaming: the host row always (write-through), the cached block's row when it is resident
             const size_t g = rb0 + (size_t)row;
-            __stwt((isk ? km.hk : km.hv) + (g * NKV + kvh) * HD + d, q8b);
-            if (d == 0) __stwt((isk ? km.hks : km.hvs) + g * NKV + kvh, sc);
+            if (g < (size_t)km.resident_rows) {
+                (isk ? km.rk : km.rv)[(g * NKV + kvh) * HD + d] = q8b;
+                if (d == 0) (isk ? km.rks : km.rvs)[g * NKV + kvh] = sc;
+                return;
+            }
+            const size_t hrow = g - km.resident_rows;
+            __stwt((isk ? km.hk : km.hv) + (hrow * NKV + kvh) * HD + d, q8b);
+            if (d == 0) __stwt((isk ? km.hks : km.hvs) + hrow * NKV + kvh, sc);
             const int b = km.pt[g >> 2];
             if (b < 0) return;
             const size_t pr = (size_t)b * 4 + (g & 3);
@@ -2462,6 +2485,11 @@ __device__ __forceinline__ void kv_need_ents(const KvPool& kp, unsigned id, size
     const int ne = ns + (tb1 - tb0);
     for (int e = warp0; e < ne; e += nw) {
         const int b = (int)(rb / IDX_R) + (e < ns ? sel[e] : tb0 + (e - ns));  // logical block
+        // The VRAM prefix is authoritative, never occupies an associative spill-cache entry.
+        if ((size_t)b * IDX_R < (size_t)kp.m.resident_rows) {
+            if (lane == 0 && pout) pout[e] = -(b + 1);
+            continue;
+        }
         int phys = -1, res = -(b + 1);
         bool load = false;
         if (lane == 0) {
@@ -2500,7 +2528,7 @@ __device__ __forceinline__ void kv_need_ents(const KvPool& kp, unsigned id, size
         load = __shfl_sync(0xffffffffu, load, 0);
         phys = __shfl_sync(0xffffffffu, phys, 0);
         if (!load) continue;
-        const size_t g0 = (size_t)b * IDX_R, d0 = (size_t)phys * IDX_R;
+        const size_t g0 = (size_t)b * IDX_R - kp.m.resident_rows, d0 = (size_t)phys * IDX_R;
         if (kp.k4) {  // 4-bit: 4 rows = K 1024 B, V 1024 B (64 uint4 each), scales 32 + 32 floats
             const uint4* sk = reinterpret_cast<const uint4*>(kp.m.hk + g0 * NKV * (HD / 2));
             const uint4* sv = reinterpret_cast<const uint4*>(kp.m.hv + g0 * NKV * (HD / 2));
@@ -4476,13 +4504,19 @@ __global__ void __launch_bounds__(128) k_qsa_dec(const float* __restrict__ qb, c
             if (psel) {  // KV streaming, blocks resolved by the residency pass: entry it / 4 (selection, then the tail)
                 constexpr size_t HB = K4 ? HD / 2 : HD, SF = K4 ? 4 : 1;
                 const int bl = ok ? psel[(size_t)(sel ? t : 0) * lbmax + (it >> 2)] : 0;
-                const size_t row = bl >= 0 ? (size_t)bl * 4 + (it & 3) : (size_t)(-bl - 1) * 4 + (it & 3);
-                const uint8_t* kb_ = bl >= 0 ? kc : km.hk;
-                const uint8_t* vb_ = bl >= 0 ? vc : km.hv;
+                size_t row = bl >= 0 ? (size_t)bl * 4 + (it & 3) : (size_t)(-bl - 1) * 4 + (it & 3);
+                const uint8_t* kb_ = kc;
+                const uint8_t* vb_ = vc;
+                const float* ks_ = ks;
+                const float* vs_ = vs;
+                if (bl < 0) {
+                    const size_t g = row;
+                    kv_backing(km, g, kb_, vb_, ks_, vs_, row);
+                }
                 kr8 = kb_ + (row * NKV + kvh) * HB;
                 vr8 = vb_ + (row * NKV + kvh) * HB;
-                ksr = (bl >= 0 ? ks : km.hks) + (row * NKV + kvh) * SF;
-                vsr = (bl >= 0 ? vs : km.hvs) + (row * NKV + kvh) * SF;
+                ksr = ks_ + (row * NKV + kvh) * SF;
+                vsr = vs_ + (row * NKV + kvh) * SF;
             } else
             kv_rowp<K4>(km, kc, vc, ks, vs, rb0, r, kvh, kr8, vr8, ksr, vsr);
             if constexpr (K4) {  // half row hf: dims 128 hf .. + 127 = groups 4 hf .. 4 hf + 3 (16 nibble bytes each)
