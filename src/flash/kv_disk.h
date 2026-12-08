@@ -234,7 +234,7 @@ inline Read decode_header(int fd, uint64_t limit, uint64_t start, bool inc, cons
     if (!get(&fl, 4) || fl > len - off) return bad("header fields");
     m.fp.assign(body.data() + off, fl);
     off += fl;
-    if (m.fp != fp) return RD_OTHER;
+    if (!fp.empty() && m.fp != fp) return RD_OTHER; // empty fingerprint is reserved for directory GC
     uint32_t sl = 0;
     if (!get(&sl, 4) || sl > len - off) return bad("header fields");
     m.steer.assign(body.data() + off, sl);
@@ -456,6 +456,13 @@ public:
         if (close(fd) != 0) ok = false;
         if (cancel && cancel->load()) ok = false;
         if (ok) ok = rename(tmp.c_str(), target.c_str()) == 0;
+#ifndef _WIN32
+        if (ok) {
+            const int parent = open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (parent < 0) ok = false;
+            else { ok = fsync(parent) == 0; close(parent); }
+        }
+#endif
         if (!ok) {
             unlink(tmp.c_str());
             return cancel && cancel->load() ? BlockPut::Cancelled : BlockPut::Failed;
@@ -502,6 +509,84 @@ inline BlockRef manifest_block(const Meta& m, size_t i, int r) {
     const auto& b = m.blobs[i];
     return {block_scope(m.fp, m.steer, r), b.hash[r], b.size[r]};
 }
+// A cache directory is exclusively locked by the engine. Reclaim only with all
+// readers/writers quiescent. Inspect BOTH recoverable manifests, including other
+// model fingerprints. If a manifest cannot be examined, keep all blocks.
+struct SharedScan {
+    uint64_t bytes = 0, reclaimed = 0;
+    bool complete = true;
+};
+inline bool shared_refs(const std::string& path, std::set<BlockRef>& live) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct Close { int fd; ~Close() { close(fd); } } cl{fd};
+    struct stat st;
+    char magic[8];
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 8 ||
+        !read_all(fd, magic, 8, 0)) return false;
+    if (!memcmp(magic, kMagic, 8) || !memcmp(magic, kMagic3, 8)) return true;
+    if (memcmp(magic, kMagic4, 8) || (uint64_t)st.st_size < kDataStart) return false;
+    bool found = false;
+    for (uint64_t offset : {kSlot0, kSlot1}) {
+        CommitRecord c{};
+        if (!read_record(fd, offset, (uint64_t)st.st_size, c)) continue;
+        Meta m;
+        if (decode_header(fd, c.end, c.header, true, "", m) != RD_OK || !m.shared) return false;
+        found = true;
+        for (size_t i = 0; i < m.blobs.size(); ++i)
+            for (int r = 0; r < m.ng; ++r)
+                if (m.blobs[i].offsets[r] == 0) live.insert(manifest_block(m, i, r));
+    }
+    return found;
+}
+
+inline SharedScan scan_shared_blocks(const std::string& dir, bool reclaim) {
+    SharedScan result;
+    SharedBlockStore store(dir);
+    std::set<BlockRef> live;
+    std::map<BlockRef, uint64_t> candidates;
+    DIR* d = opendir(dir.c_str());
+    if (!d) { result.complete = false; return result; }
+    auto ends = [](const std::string& n, const char* suffix) {
+        const size_t k = strlen(suffix);
+        return n.size() > k && n.compare(n.size() - k, k, suffix) == 0;
+    };
+    while (dirent* entry = readdir(d)) {
+        const std::string n = entry->d_name, path = dir + "/" + n;
+        if (reclaim && ends(n, ".qfk") && !shared_refs(path, live)) result.complete = false;
+        if (reclaim && ends(n, ".qkb.part")) {
+            // Only clean partial files bearing exactly our canonical block name.
+            unsigned long long scope = 0, hash = 0, size = 0;
+            if (sscanf(n.c_str(), "%16llx_%16llx_%16llx.qkb.part", &scope, &hash, &size) == 3 &&
+                store.path({scope, hash, size}) + ".part" == path) unlink(path.c_str());
+            continue;
+        }
+        if (!ends(n, ".qkb")) continue;
+        struct stat st;
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+            result.complete = false;
+            continue;
+        }
+        result.bytes += (uint64_t)st.st_size;
+        unsigned long long scope = 0, hash = 0, size = 0;
+        if (sscanf(n.c_str(), "%16llx_%16llx_%16llx.qkb", &scope, &hash, &size) == 3) {
+            BlockRef ref{scope, hash, size};
+            if (store.path(ref) == path) candidates[ref] = (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    if (reclaim && result.complete) {
+        for (const auto& entry : candidates) {
+            if (live.count(entry.first)) continue;
+            if (unlink(store.path(entry.first).c_str()) == 0) {
+                result.reclaimed += entry.second;
+                result.bytes -= entry.second;
+            }
+        }
+    }
+    return result;
+}
+
 inline bool read_archive_blob(const std::string& path, int fd, const Meta& m, size_t i, int r, void* dst) {
     if (m.shared && m.blobs[i].offsets[r] == 0) {
         const auto ref = manifest_block(m, i, r);
