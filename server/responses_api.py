@@ -115,6 +115,8 @@ def convert_request(body):
         else:
             _error(field + ".type", "unsupported input item type: " + str(kind))
     tools = []
+    if body.get("tools") is not None and not isinstance(body["tools"], list):
+        _error("tools", "tools must be an array")
     for i, item in enumerate(body.get("tools") or []):
         if not isinstance(item, dict):
             _error(f"tools[{i}]", "tool must be an object")
@@ -130,7 +132,13 @@ def convert_request(body):
         tools.append({"type": "function", "function": {
             "name": name, "description": item.get("description") or "", "parameters": parameters}})
     result = dict(body, messages=messages, tools=tools)
+    # Codex transports tool names in Responses form; the model template sees Chat form.
+    # Reject unknown generated-tool kinds instead of silently claiming to execute them.
     result["max_tokens"] = body.get("max_output_tokens")
+    if result["max_tokens"] is not None and (type(result["max_tokens"]) is not int or result["max_tokens"] <= 0):
+        _error("max_output_tokens", "max_output_tokens must be a positive integer")
+    if "stream" in body and not isinstance(body["stream"], bool):
+        _error("stream", "stream must be a boolean")
     formatting = body.get("text")
     if formatting is not None:
         if not isinstance(formatting, dict):
