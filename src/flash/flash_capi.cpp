@@ -2402,9 +2402,12 @@ struct FE {
         dk_n = n;
         dk_b = b;
     }
+    bool dk_protected(const std::string& path) const {
+        return (dk && dk->protects(path)) || (dk_load && dk_load->path == path);
+    }
     void dk_drop(const std::string& path) {
-        // A V3 writer appends in place: do not unlink its committed base while a job is queued, running or unreaped.
-        if (dk && dk->protects(path)) return;
+        // Do not unlink a committed archive while its manifest is being published or read.
+        if (dk_protected(path)) return;
         for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
             if (it->path == path) {
                 dk_used -= std::min(dk_used, it->bytes);
@@ -2415,7 +2418,8 @@ struct FE {
     }
     // room for `need` more bytes in the budget and on the disk (the LRU file goes first, also another configuration's), false
     // without deleting anything when even that would not make room
-    bool dk_room(uint64_t need) {
+    bool dk_room(uint64_t need, const std::string& keep_path = {}) {
+        auto evictable = [&](const std::string& path) { return path != keep_path && !dk_protected(path); };
         if (need > dk_budget) return false;
         auto disk_short = [&](uint64_t extra) {
             struct statvfs v;
@@ -2423,12 +2427,12 @@ struct FE {
             return (uint64_t)v.f_bavail * v.f_frsize + extra < need + dk_inflight + dk_reserve;
         };
         uint64_t files = 0;
-        for (auto& x : dk_idx) if (!dk || !dk->protects(x.path)) files += x.bytes;
+        for (auto& x : dk_idx) if (evictable(x.path)) files += x.bytes;
         if (disk_short(files) || (dk_used + need > dk_budget && dk_used + need - dk_budget > files)) return false;
         while (dk_used + need > dk_budget || disk_short(0)) {
             auto lru = dk_idx.end();
             for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
-                if ((!dk || !dk->protects(it->path)) && (lru == dk_idx.end() || it->last_s < lru->last_s)) lru = it;
+                if (evictable(it->path) && (lru == dk_idx.end() || it->last_s < lru->last_s)) lru = it;
             if (lru == dk_idx.end()) return false;
             fprintf(stderr, "[qflash] disk cache: removed %s (%.2f GB, least recently used)\n", lru->path.c_str(), lru->bytes / 1e9);
             const std::string p = lru->path;
@@ -2494,14 +2498,6 @@ struct FE {
         const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 +
             j.m.blobs.size() * (uint64_t)(20 + (j.incremental ? 24 : 16) * ng) +
             dk_fp.size() + j.m.steer.size() + 64 + (j.incremental ? kvd::kDataStart : 0);
-        if (!dk_room(need)) {
-            if (t - dk_room_log > 60000) {
-                dk_room_log = t;
-                fprintf(stderr, "[qflash] disk cache: no room for conversation %d (%d tokens, %.2f GB; budget %.0f GB, %.2f GB used): it stays in memory only\n",
-                        c.id, n, need / 1e9, dk_budget / (double)(1ull << 30), dk_used / 1e9);
-            }
-            return;
-        }
         char name[128];
         // Fingerprint + tokens identify a legacy snapshot; V3 additionally uses a unique stable archive name
         // so independent conversations with a shared prefix never append into each other's files.
@@ -2514,7 +2510,8 @@ struct FE {
         if (j.incremental) {
             const std::string pending = dk->pending_path(c.id);
             if (!pending.empty()) j.old_path = pending;
-            bool shared = j.old_path.empty() || dk->protects(j.old_path, c.id);
+            bool shared = j.old_path.empty() || dk->protects(j.old_path, c.id) ||
+                          (dk_load && dk_load->path == j.old_path);
             for (const auto& x : convs)
                 if (x.id != c.id && !j.old_path.empty() && x.dk_path == j.old_path) shared = true;
             if (!shared) {
@@ -2529,6 +2526,14 @@ struct FE {
             // Legacy eager writer: a newer job replaces the file of a running job as well.
             std::string rp = dk->running_path(c.id);
             if (!rp.empty()) j.old_path = rp;
+        }
+        if (!dk_room(need, j.incremental ? j.path : std::string())) {
+            if (t - dk_room_log > 60000) {
+                dk_room_log = t;
+                fprintf(stderr, "[qflash] disk cache: no room for conversation %d (%d tokens, %.2f GB; budget %.0f GB, %.2f GB used): it stays in memory only\n",
+                        c.id, n, need / 1e9, dk_budget / (double)(1ull << 30), dk_used / 1e9);
+            }
+            return;
         }
         c.dk_sig = sig;
         c.dk_ms = t;
@@ -2608,7 +2613,8 @@ struct FE {
         const double t = now_ms();
         const std::string want = dk_steer_id(steer_key());
         for (auto& x : dk_idx) {
-            if (!x.own || t - x.fail_ms < 600000 || x.m.steer != want) continue;
+            // The index describes the last reaped manifest, not a replacement being published.
+            if (!x.own || t - x.fail_ms < 600000 || x.m.steer != want || (dk && dk->protects(x.path))) continue;
             const std::vector<int>& k = x.m.toks;
             int M = 0;
             const int lim = std::min<int>(k.size(), n);
