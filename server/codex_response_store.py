@@ -10,7 +10,7 @@ class ResponseStore:
         os.makedirs(directory, exist_ok=True)
         self.budget, self.limit = budget, limit
         self.namespace = hashlib.sha256(model.encode()).hexdigest()
-        self.db = sqlite3.connect(os.path.join(directory, "responses.sqlite3"), timeout=1)
+        self.db = sqlite3.connect(os.path.join(directory, "responses.sqlite3"), timeout=1, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, model TEXT NOT NULL, payload BLOB NOT NULL, touched INTEGER NOT NULL)")
         self.db.commit()
