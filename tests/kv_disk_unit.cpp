@@ -1,6 +1,7 @@
 // CPU test of the Flash-Next disk cache file format and writer (src/flash/kv_disk.h): round trip, every refusal, write failures,
 // replaced and cancelled jobs. No GPU. A file that fails any of these must never reach a restore.
 #include "flash/kv_disk.h"
+#include "flash/kv_shared_store.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -286,6 +287,40 @@ int main() {
         upgraded.incremental = true;
         EXPECT(write_file(upgraded, nullptr, err));
         EXPECT(read_header(legacy, "fp-a", recovered) == RD_OK && recovered.incremental && recovered.generation == 1);
+    }
+    {   // Two separate conversations can reference the same immutable block.
+        SharedBlockStore store(dir);
+        const auto scope = block_scope("fp-a", "", 0);
+        const auto other_scope = block_scope("fp-a", "", 1);
+        BlockRef a, b, c, different;
+        EXPECT(store.store(scope, d[0].data(), d[0].size(), a) == BlockPut::Stored);
+        EXPECT(store.store(scope, d[0].data(), d[0].size(), b) == BlockPut::Reused);
+        EXPECT(a == b && store.path(a) == store.path(b));
+        EXPECT(store.store(other_scope, d[0].data(), d[0].size(), c) == BlockPut::Stored);
+        EXPECT(!(a == c));
+        std::vector<char> got(d[0].size());
+        EXPECT(store.read(a, scope, got.data(), got.size()) && got == d[0]);
+        EXPECT(!store.read(a, other_scope, got.data(), got.size()));
+        EXPECT(!store.read(a, scope, got.data(), got.size() - 1));
+        auto changed = d[0];
+        changed[0] ^= 1;
+        EXPECT(store.store(scope, changed.data(), changed.size(), different) == BlockPut::Stored);
+        EXPECT(!(a == different));
+        // A corrupted immutable file must not be overwritten under an existing reference.
+        patch(store.path(a), 0, 1);
+        EXPECT(!store.read(a, scope, got.data(), got.size()));
+        EXPECT(store.store(scope, d[0].data(), d[0].size(), b) == BlockPut::Conflict);
+        // Reopen the store: references do not depend on in-process state.
+        SharedBlockStore reopened(dir);
+        EXPECT(reopened.read(different, scope, got.data(), got.size()) && got == changed);
+        std::atomic<bool> stop{true};
+        BlockRef ignored;
+        EXPECT(store.store(scope, d[1].data(), d[1].size(), ignored, &stop) == BlockPut::Cancelled);
+        // Shared references remain reachable until every owning manifest is removed.
+        std::set<BlockRef> candidates{a, c, different};
+        EXPECT(store.reclaim(candidates, {a, different}) == c.size);
+        EXPECT(exists(store.path(a)) && exists(store.path(different)) && !exists(store.path(c)));
+        EXPECT(store.reclaim(candidates, {}) == a.size + different.size);
     }
     std::string rm = "rm -rf " + dir;
     EXPECT(system(rm.c_str()) == 0);
