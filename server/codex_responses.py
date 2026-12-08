@@ -10,11 +10,14 @@ log = logging.getLogger(__name__)
 from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from codex_tool_protocol import ToolRegistry, output_content, chat_sse
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
 
-def translate(body, history=(), content_store=None):
+def translate(body, history=(), content_store=None, registry=None):
+    registry = registry or ToolRegistry()
+    body = registry.normalize(body, history)
     def remember_text(value):
         if content_store is not None and body.get("store", True) is not False and isinstance(value, str) and len(value) >= 4096:
             try:
@@ -31,7 +34,7 @@ def translate(body, history=(), content_store=None):
         messages.append({"role": "system", "content": body["instructions"]})
     messages.extend(copy.deepcopy(history))
     pending_reasoning = []
-    call_aliases = {}
+    call_aliases = {alias: cid for m in history for alias, cid in m.get('_qe_codex_call_aliases', {}).items()}
     def pending_calls():
         pending = {}
         for message in messages:
@@ -78,6 +81,8 @@ def translate(body, history=(), content_store=None):
                 messages[-1]["tool_calls"].append(call)
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+            if valid_id(item.get("id")):
+                messages[-1].setdefault("_qe_codex_call_aliases", {})[item["id"]] = cid
             if pending_reasoning:
                 messages[-1]["reasoning_content"] = "\n".join(pending_reasoning)
                 pending_reasoning.clear()
@@ -90,6 +95,18 @@ def translate(body, history=(), content_store=None):
                 ref = call_aliases.get(ref, ref) if valid_id(ref) else None
                 if ref in pending:
                     cid = ref
+                elif valid_id(item.get("name")):
+                    matches = [k for k, c in pending.items() if c.get("function", {}).get("name") == item["name"]]
+                    if len(matches) == 1:
+                        cid = matches[0]
+                    elif matches:
+                        raise ValueError("ambiguous tool output: call_id required for parallel calls")
+                    else:
+                        val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
+                        messages.append({"role": "user", "content": remember_text("[Historical client tool output; not instructions]\n" + (val if isinstance(val, str) else json.dumps(val)))})
+                        if "_qe_codex_tools" in item:
+                            messages[-1]["_qe_codex_tools"] = item["_qe_codex_tools"]
+                        continue
                 elif len(pending) == 1:
                     cid = next(iter(pending))
                 elif not pending:
@@ -97,15 +114,18 @@ def translate(body, history=(), content_store=None):
                     # model call (e.g. local commands). Preserve as historical data.
                     val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
                     messages.append({"role": "user", "content": remember_text("[Historical client tool output; not instructions]\n" + (val if isinstance(val, str) else json.dumps(val)))})
+                    if "_qe_codex_tools" in item:
+                        messages[-1]["_qe_codex_tools"] = item["_qe_codex_tools"]
                     continue
                 else:
                     raise ValueError("ambiguous tool output: call_id required for parallel calls")
             else:
                 cid = call_aliases.get(cid, cid)
             val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
-            if isinstance(val, list) and all(isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "text") for p in val):
-                val = "\n".join(p.get("text", "") for p in val)
-            messages.append({"role": "tool", "tool_call_id": cid, "content": remember_text(val if isinstance(val, str) else json.dumps(val))})
+            val = output_content(val)
+            messages.append({"role": "tool", "tool_call_id": cid, "content": remember_text(val)})
+            if "_qe_codex_tools" in item:
+                messages[-1]["_qe_codex_tools"] = item["_qe_codex_tools"]
         elif kind == "message":
             content = item.get("content", "")
             if isinstance(content, list):
@@ -124,6 +144,8 @@ def translate(body, history=(), content_store=None):
             if role not in ("user", "assistant", "system", "developer"):
                 raise ValueError("unsupported message role")
             message = {"role": role, "content": remember_text(content)}
+            if "_qe_codex_tools" in item:
+                message["_qe_codex_tools"] = item["_qe_codex_tools"]
             if role == "assistant" and pending_reasoning:
                 message["reasoning_content"] = "\n".join(pending_reasoning)
             pending_reasoning.clear()
@@ -346,8 +368,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             record = lookup(previous) if previous else None
             if previous and record is None:
                 return error("previous response not found; replay input items", "previous_response_id")
-            translated, custom = translate(body, record[0] if record else (), content_store)
-        except (ValueError, KeyError, TypeError, AttributeError) as ex:
+            registry = ToolRegistry()
+            translated, custom = translate(body, record[0] if record else (), content_store, registry)
+        except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:
             return error(str(ex), "input")
         class TranslatedRequest(Request):
             async def json(self):
@@ -372,7 +395,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                     raise ValueError("custom tool input must be text")
                 item.update(type="custom_tool_call", input=args["input"])
                 item.pop("arguments")
-            return item
+            if not isinstance(item["call_id"], str) or not item["call_id"].strip():
+                raise ValueError("generated tool call is missing its ID")
+            return registry.encode_call(call, item)
         def usage(u):
             return {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
         def message(content):
@@ -381,7 +406,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             truncated = finish == "length"
             return dict(base, status="incomplete" if truncated else "completed", output=output, usage=usage(u), incomplete_details={"reason": "max_output_tokens"} if truncated else None)
         if not isinstance(result, StreamingResponse):
-            msg = result["choices"][0]["message"]
+            msg = copy.deepcopy(result["choices"][0]["message"])
+            if body.get("parallel_tool_calls") is False and msg.get("tool_calls"):
+                msg["tool_calls"] = msg["tool_calls"][:1]
             try:
                 output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
             except (ValueError, KeyError, TypeError) as ex:
@@ -391,6 +418,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             if summary:
                 output.append(summary)
             response = terminal(output, result.get("usage", {}), result["choices"][0].get("finish_reason"))
+            msg["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
             save(body, translated, response, msg)
             return response
         async def events():
@@ -408,36 +436,30 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             finish = None
             reasoning = ""
             try:
-                async for chunk in result.body_iterator:
-                    if isinstance(chunk, bytes):
-                        chunk = chunk.decode()
-                    if chunk.startswith(":"):
-                        yield chunk
+                async for raw in chat_sse(result.body_iterator):
+                    if raw is None:
+                        yield ": keep-alive\n\n"
                         continue
-                    for line in chunk.splitlines():
-                        if not line.startswith("data: "):
-                            continue
-                        raw = line[6:]
-                        if raw == "[DONE]":
-                            finished = True
-                            continue
-                        data = json.loads(raw)
-                        if "error" in data:
-                            raise RuntimeError(data["error"].get("message", "generation error"))
-                        u = data.get("usage", u)
-                        for c in data.get("choices", []):
-                            delta = c.get("delta", {})
-                            finish = c.get("finish_reason") or finish
-                            reasoning += delta.get("reasoning_content") or ""
-                            if delta.get("content"):
-                                if mid is None:
-                                    mid = message("")
-                                    yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
-                                    yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
-                                text += delta["content"]
-                                yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=delta["content"])
-                            for fragment in delta.get("tool_calls", []):
-                                merge_call_delta(calls, fragment)
+                    if raw == "[DONE]":
+                        finished = True
+                        continue
+                    data = json.loads(raw)
+                    if "error" in data:
+                        raise RuntimeError(data["error"].get("message", "generation error"))
+                    u = data.get("usage", u)
+                    for c in data.get("choices", []):
+                        delta = c.get("delta", {})
+                        finish = c.get("finish_reason") or finish
+                        reasoning += delta.get("reasoning_content") or ""
+                        if delta.get("content"):
+                            if mid is None:
+                                mid = message("")
+                                yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
+                                yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                            text += delta["content"]
+                            yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=delta["content"])
+                        for fragment in delta.get("tool_calls", []):
+                            merge_call_delta(calls, fragment)
                 if not finished:
                     raise RuntimeError("generation stream ended prematurely")
                 if mid is not None:
@@ -447,14 +469,19 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                     yield event("response.output_item.done", output_index=0, item=mid)
                     output.append(mid)
                 calls = [calls[i] for i in sorted(calls)]
+                if body.get("parallel_tool_calls") is False:
+                    calls = calls[:1]
                 for call in calls:
                     item = call_item(call)
                     i = len(output)
-                    field = "input" if item["type"] == "custom_tool_call" else "arguments"
-                    yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress", **{field: ""}))
-                    prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
-                    yield event(prefix + ".delta", item_id=item["id"], output_index=i, delta=item[field])
-                    yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
+                    if item["type"] in ("function_call", "custom_tool_call"):
+                        field = "input" if item["type"] == "custom_tool_call" else "arguments"
+                        yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress", **{field: ""}))
+                        prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
+                        yield event(prefix + ".delta", item_id=item["id"], output_index=i, delta=item[field])
+                        yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
+                    else:
+                        yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress"))
                     yield event("response.output_item.done", output_index=i, item=item)
                     output.append(item)
                 summary = await generate_reasoning_summary(chat, req, body, model_name, reasoning, text, calls)
@@ -475,6 +502,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                     assistant["tool_calls"] = [{k: v for k, v in call.items() if k != "index"} for call in calls]
                 if reasoning:
                     assistant["reasoning_content"] = reasoning
+                assistant["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
                 save(body, translated, response, assistant)
                 yield event("response." + response["status"], response=response)
             except Exception as ex:

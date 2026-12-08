@@ -20,6 +20,7 @@ jobs:
       - run: python -m compileall -q server
       - run: python tests/test_codex_adapter.py -v
       - run: python tests/test_codex_models.py -v
+      - run: python tests/test_codex_tool_protocol.py -v
       - name: Compile and test native KV disk archive
         if: runner.os == 'Linux'
         run: |
