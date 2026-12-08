@@ -8,9 +8,9 @@ MODEL = os.path.join(os.path.realpath(os.path.join(os.path.expanduser("~"), "GIT
 
 def prompt():
     from tokenizers import Tokenizer
-    import transformers
+    from prompt_fixture import generation_source
     tok = Tokenizer.from_file(os.path.join(MODEL, "tokenizer.json"))
-    txt = open(os.path.join(os.path.dirname(transformers.__file__), "generation", "utils.py")).read()[:20000]
+    txt = generation_source("utils.py")[:20000]
     return tok.encode("<|im_start|>user\nSummarize:\n" + txt + "<|im_end|>\n<|im_start|>assistant\n").ids
 
 

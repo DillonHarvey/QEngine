@@ -18,9 +18,8 @@ if sys.argv[1] == "compare":
 import common as T
 from tokenizers import Tokenizer
 tok = Tokenizer.from_file(os.path.join(T.ROOT, "models/Qwen3.8-27B-INT4/tokenizer.json"))
-import transformers  # fixed text (not this repo's sources, which change between versions)
-src = "".join(open(os.path.join(os.path.dirname(transformers.__file__), "generation", f)).read()
-              for f in ("utils.py", "logits_process.py"))
+from prompt_fixture import generation_source
+src = "".join(generation_source(f) for f in ("utils.py", "logits_process.py"))
 e = T.lib.qe_create(os.path.join(T.ROOT, "models/Qwen3.8-27B-INT4").encode(), b"0,1,2", 32768, b"")
 res = {}
 for n in (1500, 6000):

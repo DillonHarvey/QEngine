@@ -20,10 +20,9 @@ N = 60
 
 def prompts():
     from tokenizers import Tokenizer
-    import transformers
+    from prompt_fixture import generation_source
     tok = Tokenizer.from_file(os.path.join(MODEL, "tokenizer.json"))
-    gdir = os.path.join(os.path.dirname(transformers.__file__), "generation")
-    sys_txt = open(os.path.join(gdir, "utils.py")).read()[:30000]
+    sys_txt = generation_source("utils.py")[:30000]
     system = tok.encode("<|im_start|>system\nYou are a code assistant. Reference:\n" + sys_txt + "<|im_end|>\n").ids
     turn = lambda q: tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n").ids
     return tok, system, turn

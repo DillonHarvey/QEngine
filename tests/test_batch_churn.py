@@ -27,7 +27,7 @@ jobs = []  # (ids, tokens to generate): different lengths, so they end at differ
 for r in range(ROUNDS):
     for i, p in enumerate(prompts):
         ids = tok.apply_chat_template([{"role": "user", "content": f"[{r}] {p}"}],
-                                      add_generation_prompt=True, enable_thinking=False)
+                                      add_generation_prompt=True, tokenize=True, return_dict=False, enable_thinking=False)
         jobs.append((ids, 60 + 37 * ((i * 5 + r * 3) % 8)))
 e = Engine(MODEL)
 e.set_sampling(0)

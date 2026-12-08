@@ -1332,7 +1332,10 @@ The tests in `tests/` check invariants of the engines (cached, batched, speculat
 fresh computation; sampling keeps its distribution; kernels match torch). CPU-only examples:
 
 ```bash
+python3 -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu132
 python3 -m pip install -r requirements-dev.txt
+python3 -m pip check
+python3 tests/prompt_fixture.py  # cache the hash-verified historical source-text fixture
 python3 tests/test_server_mock.py && python3 tests/test_think_budget.py   # server end to end on a mock engine
 python3 tests/test_grammar.py && python3 tests/test_toolcall_parse.py
 ```

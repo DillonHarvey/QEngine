@@ -4,11 +4,10 @@ import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 from engine import Engine
 from tokenizers import Tokenizer
-import transformers
+from prompt_fixture import generation_source
 MODEL = os.path.join(os.path.dirname(__file__), "..", "models", "Qwen3.8-27B-INT4")
 tok = Tokenizer.from_file(os.path.join(MODEL, "tokenizer.json"))
-gdir = os.path.join(os.path.dirname(transformers.__file__), "generation")
-src = [open(os.path.join(gdir, f)).read() for f in ("logits_process.py", "utils.py", "stopping_criteria.py", "streamers.py")]
+src = [generation_source(f) for f in ("logits_process.py", "utils.py", "stopping_criteria.py", "streamers.py")]
 def conv(i, n, q):
     return tok.encode("<|im_start|>user\n" + src[i][:n] + "\n" + q + "<|im_end|>\n<|im_start|>assistant\n").ids
 A = conv(0, 9000, "Summarize the first class.")

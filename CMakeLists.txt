@@ -1,9 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-# nvcc 13.1 rejects the system GCC 16; GCC 15 works
-if(NOT CMAKE_CXX_COMPILER AND EXISTS /usr/bin/g++-15)
-  set(CMAKE_CXX_COMPILER /usr/bin/g++-15)
-  set(CMAKE_CUDA_HOST_COMPILER /usr/bin/g++-15)
-endif()
+# CUDA 13.4+ supports GCC 16. Honor user toolchain selection; CUDA 13.1 users
+# with GCC 16 should select GCC 15 explicitly (CXX / CUDAHOSTCXX or CMake flags).
 # GPU targets: when the user gave none (-DCMAKE_CUDA_ARCHITECTURES="86;120" or CUDAARCHS win), the GPUs of this
 # machine (nvidia-smi compute capabilities, as CMake's "native"; 86 = RTX 3090 tuned, 89 = RTX 4090, 120 = RTX 5090),
 # so a source build runs native code on every card instead of JIT-compiled compute_86 PTX on a newer one; without a
@@ -40,6 +37,8 @@ project(qengine LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()

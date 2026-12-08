@@ -1,0 +1,3 @@
+# Optional pinned build tools (native Windows/Linux or Docker).
+cmake==4.5.1
+ninja==1.13.2

@@ -30,7 +30,7 @@ base = [
     "Summarize the plot of Hamlet act by act in a numbered list.",
 ]
 prompts = [base[i % 12] + (f" (variant {i // 12})" if i >= 12 else "") for i in range(BIG)]
-ids = [tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+ids = [tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True, tokenize=True, return_dict=False,
                                enable_thinking=False) for p in prompts]
 e = Engine(MODEL)
 e.set_sampling(0)

@@ -5,10 +5,10 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 from engine import Engine
 from tokenizers import Tokenizer
-import transformers
+from prompt_fixture import generation_source
 MODEL = os.path.join(os.path.dirname(__file__), "..", "models", "Qwen3.8-27B-INT4")
 tok = Tokenizer.from_file(os.path.join(MODEL, "tokenizer.json"))
-sysp = open(os.path.join(os.path.dirname(transformers.__file__), "generation", "logits_process.py")).read()
+sysp = generation_source("logits_process.py")
 pre = tok.encode("<|im_start|>system\n" + sysp[:20000] + "<|im_end|>\n").ids
 A = pre + tok.encode("<|im_start|>user\nSummarize the first class.<|im_end|>\n<|im_start|>assistant\n").ids
 B = pre + tok.encode("<|im_start|>user\nWhat does TopK warper do?<|im_end|>\n<|im_start|>assistant\n").ids

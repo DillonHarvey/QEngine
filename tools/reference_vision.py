@@ -13,7 +13,7 @@ out = sys.argv[2] if len(sys.argv) > 2 else "refs/vision_ref.pt"
 Q = "What does this screenshot show? List the error, the warning and the three resource percentages."
 proc = AutoProcessor.from_pretrained(MODEL)
 msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": Q}]}]
-text = proc.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False)
+text = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
 inp = proc(text=[text], images=[img], return_tensors="pt")
 print({k: tuple(v.shape) for k, v in inp.items()})
 model = AutoModelForImageTextToText.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cpu").eval()

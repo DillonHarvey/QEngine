@@ -53,8 +53,8 @@ The current release is 1.7.4 (`latest`). What changed in it and in every earlier
 ## Quick start
 
 You need Linux, RTX 3000, 4000 or 5000 series cards (how many depends on the model: the cards column of the
-[model table](#models); see [Hardware](#hardware-and-interconnect)), an NVIDIA driver with CUDA 13.1
-support, and enough host RAM (Flash-Next: about 140 GB for the full defaults; with less, the start-up sizes its host
+[model table](#models); see [Hardware](#hardware-and-interconnect)), an NVIDIA driver compatible with your selected CUDA toolkit
+(the current Docker default is CUDA 13.5.0), and enough host RAM (Flash-Next: about 140 GB for the full defaults; with less, the start-up sizes its host
 memory to the machine, and it starts with about 28 GB free; see [Host memory](docs/hardware.md#host-memory-flash-next)).
 
 ### 1. Get a model
@@ -122,14 +122,17 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 
 ### 2b. Or build from source
 
-Requirements: CUDA Toolkit **13.1**, CMake ≥ 3.24 and Ninja (or Make), a host compiler nvcc 13.1 accepts (it
-rejects GCC 16; `CMakeLists.txt` uses `/usr/bin/g++-15` when present, otherwise pass e.g.
-`-DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14`), Python 3.12.
+Recommended toolchain: CUDA Toolkit **13.5.1** (Docker uses published 13.5.0 images), CMake **4.5.1**, Ninja **1.13.2**, a host compiler supported by nvcc, and Python 3.12 or newer (3.14 supported by the selected PyTorch wheels; verify other wheels before upgrading Python). CMake retains its 3.24 minimum. CUDA 13.4+ supports GCC 16; when using CUDA 13.1 with GCC 16, explicitly select GCC 15 with `-DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=g++-15`. The engine retains C++20 and sm_86 support.
+
+Release pins reviewed 2026-12-09; native and GPU validation is required after changing toolkit versions.
 
 ```bash
+python3 -m pip install -r requirements-build.txt
 cmake -B build -G Ninja
 cmake --build build                          # -> build/libqengine.so (27B), build/libqflash.so + build/flash_run (Flash-Next)
-python3 -m pip install -r requirements.txt   # torch: install the CUDA build matching your driver (see the file)
+python3 -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
+python3 -m pip install -r requirements.txt
+python3 -m pip check
 ```
 
 A source build contains code for the GPUs of the machine it is configured on (their compute capabilities from

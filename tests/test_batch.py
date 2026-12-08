@@ -27,7 +27,7 @@ prompts = [
 ]
 # more than 12 sequences (QE_MAX_SEQS >= NS): the prompts again with a variant suffix
 prompts = [prompts[i % 12] + (f" (variant {i // 12})" if i >= 12 else "") for i in range(NS)]
-ids = [tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+ids = [tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True, tokenize=True, return_dict=False,
                                enable_thinking=False) for p in prompts]
 e = Engine(MODEL, devices=os.environ.get("QE_DEVS", "0,1,2"))  # QE_DEVS: other cards (e.g. 0: one card)
 e.set_sampling(0)

@@ -173,7 +173,7 @@ class VisionEncoder:
         """PIL image -> (patches [N, 3*2*16*16] float32, grid (t, h, w)) as Qwen2VLImageProcessor."""
         img = img.convert("RGB")
         H, W = self.smart_resize(img.height, img.width)
-        img = img.resize((W, H), Image.BICUBIC)
+        img = img.resize((W, H), Image.Resampling.BICUBIC)
         x = (np.asarray(img, np.float32) / 255.0 - self.mean) / self.std  # [H, W, 3]
         x = x.transpose(2, 0, 1)[None].repeat(self.tps, 0)  # [T=2, 3, H, W]
         p, m = self.patch, self.merge

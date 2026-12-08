@@ -7,6 +7,8 @@ services:
       context: .
       args:
         VISION: "${QE_VISION_BUILD:-1}"
+        CUDA_VERSION: "${QE_CUDA_VERSION:-13.5.0}"
+        TORCH_INDEX: "${QE_TORCH_INDEX:-https://download.pytorch.org/whl/cu132}"
         REVISION: "${QE_REVISION:-unknown}"  # QE_REVISION=$(git rev-parse HEAD): the build hash in the monitoring headers
     image: qengine:latest
     container_name: qengine

@@ -10,7 +10,7 @@
 #   docker build -t qengine --build-arg VISION=0 .  # text only, no torch
 #   docker build -t qengine --build-arg CUDA_ARCHS=86 .  # RTX 3090 code only (faster build)
 
-ARG CUDA_VERSION=13.1.1
+ARG CUDA_VERSION=13.5.0
 ARG UBUNTU=ubuntu24.04
 
 # ---------------------------------------------------------------- build: libqengine.so
@@ -20,13 +20,17 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
 ARG CUDA_ARCHS="86;89;120"
 # the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
 ARG REVISION=unknown
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+RUN apt-get update && apt-get install -y --no-install-recommends g++ python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
+COPY requirements-build.txt /tmp/requirements-build.txt
+RUN python3 -m venv /opt/build-tools \
+    && /opt/build-tools/bin/python -m pip install --no-cache-dir -r /tmp/requirements-build.txt
+ENV PATH=/opt/build-tools/bin:$PATH
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 # same flags as CMakeLists (Release) plus the GPU list above; g++-15 is not in Ubuntu 24.04, so the distro
-# GCC 13 (supported by nvcc 13.1) is used
+# GCC 13 (supported by nvcc 13.5) is used
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
       "-DQE_GIT_HASH=${REVISION}" \
     && cmake --build build
@@ -70,7 +74,7 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 # base = CUDA runtime (libcudart) only; libcuda comes from the host driver (nvidia-container-toolkit)
 FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS runtime
 ARG VISION=1
-ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu132
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
@@ -82,7 +86,8 @@ RUN grep -vE '^(torch|pillow|safetensors)==' /tmp/requirements.txt > /tmp/req-co
 RUN if [ "$VISION" = "1" ]; then \
       pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
       && pip install $(grep -E '^(pillow|safetensors)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
-    fi
+    fi \
+    && python -m pip check
 
 WORKDIR /app
 COPY server ./server
