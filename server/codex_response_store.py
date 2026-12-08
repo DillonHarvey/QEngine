@@ -1,0 +1,45 @@
+"""Bounded durable response replay, isolated by served model."""
+import hashlib
+import json
+import os
+import sqlite3
+import time
+
+class ResponseStore:
+    def __init__(self, directory, model, budget=128 << 20, limit=256):
+        os.makedirs(directory, exist_ok=True)
+        self.budget, self.limit = budget, limit
+        self.namespace = hashlib.sha256(model.encode()).hexdigest()
+        self.db = sqlite3.connect(os.path.join(directory, "responses.sqlite3"), timeout=1)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, model TEXT NOT NULL, payload BLOB NOT NULL, touched INTEGER NOT NULL)")
+        self.db.commit()
+
+    def get(self, rid):
+        try:
+            row = self.db.execute("SELECT payload FROM responses WHERE id=? AND model=?", (rid, self.namespace)).fetchone()
+            if row is not None:
+                history, response = json.loads(row[0])
+                return history, response, len(row[0])
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
+        return None
+
+    def put(self, rid, history, response):
+        try:
+            payload = json.dumps([history, response], ensure_ascii=False).encode()
+            if len(payload) > self.budget:
+                return
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO responses VALUES (?,?,?,?)", (rid, self.namespace, payload, time.time_ns()))
+                rows = self.db.execute("SELECT id,length(payload) FROM responses ORDER BY touched DESC").fetchall()
+                used = 0
+                for i, (key, size) in enumerate(rows):
+                    used += size
+                    if i >= self.limit or used > self.budget:
+                        self.db.execute("DELETE FROM responses WHERE id=?", (key,))
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
+
+    def close(self):
+        self.db.close()
