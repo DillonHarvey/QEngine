@@ -630,29 +630,57 @@ def build_router_app(rt: Router):
         alive = [x for x in range(rt.n) if rt.up[x]] or [0]
         return await proxy(req, min(alive, key=lambda x: rt.load[x]), body, "/v1/messages/count_tokens")
 
-    async def summed(req: Request, path):  # review L14: what the server serves as a whole
+    async def read_replicas(path):
         alive = [x for x in range(rt.n) if rt.up[x]]
-        if not alive:
-            return JSONResponse({"status": "loading"}, status_code=503)
-        outs = []
-        for x in alive:
+        if not alive or not rt.ready:
+            return []
+        async def fetch(i):
             try:
-                r = await rt.clients[x].get(path, timeout=10.0)
-                outs.append(r.json())
-            except Exception:
-                pass
+                r = await rt.clients[i].get(path, timeout=10.0)
+                r.raise_for_status()
+                return r.json()
+            except (httpx.HTTPError, ValueError):
+                return None
+        return [d for d in await asyncio.gather(*(fetch(i) for i in alive)) if isinstance(d, dict)]
+
+    async def summed(req: Request, path):
+        outs = await read_replicas(path)
         if not outs:
-            return JSONResponse({"error": {"message": "no replica answered", "type": "server_error"}}, status_code=502)
-        d = outs[0]
-        tgt = d["data"][0] if path == "/v1/models" and d.get("data") else d
-        for k in ("max_num_seqs", "kv_pool_tokens", "kv_pool_max_tokens", "kv_vram_tokens", "kv_ram_tokens", "total_slots"):
-            if k in tgt:
-                tgt[k] = sum(((o["data"][0] if path == "/v1/models" else o).get(k) or 0) for o in outs)
-        tgt["replicas"] = rt.n
-        return d
+            return JSONResponse({"status": "loading"}, status_code=503)
+        counters = ("max_num_seqs", "kv_pool_tokens", "kv_pool_max_tokens", "kv_vram_tokens", "kv_ram_tokens", "total_slots")
+        def combine(rows):
+            tgt = dict(rows[0])
+            for key in counters:
+                if key in tgt:
+                    tgt[key] = sum((o.get(key) or 0) for o in rows)
+            for key in ("max_model_len", "max_prompt_tokens"):
+                if key in tgt:
+                    tgt[key] = min(o[key] for o in rows if key in o)
+            tgt["replicas"] = len(rows)
+            return tgt
+        if path == "/v1/models":
+            lookup = [{m["id"]: m for m in o.get("data", [])} for o in outs]
+            rows = [combine([m[item["id"]] for m in lookup]) for item in outs[0].get("data", [])
+                    if all(item["id"] in m for m in lookup)]
+            return {"object": "list", "data": rows}
+        result = combine(outs)
+        if isinstance(result.get("default_generation_settings"), dict):
+            result["default_generation_settings"] = dict(result["default_generation_settings"], n_ctx=result["max_model_len"])
+        return result
+
+    @app.get("/v1/codex/models")
+    async def codex_models():
+        from codex_models import merge_replica_catalogs
+        outs = await read_replicas("/v1/codex/models")
+        try:
+            return merge_replica_catalogs(outs)
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"error": {"message": "No common ready replica model catalog", "type": "server_error"}}, status_code=503)
 
     @app.get("/v1/models")
     async def models(req: Request):
+        if "client_version" in req.query_params:
+            return await codex_models()
         return await summed(req, "/v1/models")
 
     @app.get("/props")
