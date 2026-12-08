@@ -10,7 +10,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
 
-def translate(body, history=()):
+def translate(body, history=(), content_store=None):
+    def resolve(ref):
+        if content_store is None:
+            raise ValueError("content references unavailable")
+        return content_store.get(ref)
     messages = []
     if body.get("instructions"):
         messages.append({"role": "system", "content": body["instructions"]})
@@ -29,6 +33,8 @@ def translate(body, history=()):
             if not isinstance(cid, str) or not cid:
                 raise ValueError("function call requires call_id")
             args = item.get("arguments", json.dumps({"input": item.get("input", "")}))
+            if not isinstance(args, str):
+                raise ValueError("tool arguments must be a string")
             call = {"id": cid, "type": "function", "function": {"name": item["name"], "arguments": args}}
             if messages and messages[-1].get("tool_calls"):
                 messages[-1]["tool_calls"].append(call)
@@ -38,7 +44,7 @@ def translate(body, history=()):
             cid = item.get("call_id")
             if not isinstance(cid, str) or not cid:
                 raise ValueError("tool output requires call_id")
-            val = item.get("output", "")
+            val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
             messages.append({"role": "tool", "tool_call_id": cid, "content": val if isinstance(val, str) else json.dumps(val)})
         elif kind == "message":
             content = item.get("content", "")
@@ -47,6 +53,8 @@ def translate(body, history=()):
                 for p in content:
                     if p.get("type") in ("input_text", "output_text", "text"):
                         parts.append({"type": "text", "text": p.get("text", "")})
+                    elif p.get("type") == "input_text_ref":
+                        parts.append({"type": "text", "text": resolve(p["content_id"])})
                     elif p.get("type") == "input_image":
                         parts.append({"type": "image_url", "image_url": {"url": p["image_url"]}})
                     else:
@@ -84,6 +92,21 @@ def translate(body, history=()):
     return out, custom
 
 def install_responses(app, chat, model_name, cache_dir=None):
+    from codex_content_store import ContentStore
+    try:
+        content_store = ContentStore(cache_dir)
+    except (OSError, __import__("sqlite3").Error):
+        content_store = ContentStore()
+
+    @app.post("/v1/cache/content")
+    async def register_content(req: Request):
+        try:
+            body = await req.json()
+            key = content_store.put(body["text"])
+            return {"content_id": key, "bytes": len(body["text"].encode("utf-8"))}
+        except (ValueError, KeyError, TypeError) as ex:
+            return error(str(ex), "text")
+
     durable = None
     if cache_dir:
         try:
@@ -129,7 +152,7 @@ def install_responses(app, chat, model_name, cache_dir=None):
             record = lookup(previous) if previous else None
             if previous and record is None:
                 return error("previous response not found; replay input items", "previous_response_id")
-            translated, custom = translate(body, record[0] if record else ())
+            translated, custom = translate(body, record[0] if record else (), content_store)
         except (ValueError, KeyError, TypeError, AttributeError) as ex:
             return error(str(ex), "input")
         class TranslatedRequest(Request):
