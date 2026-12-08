@@ -6,6 +6,7 @@
 #include "../drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
+#include "kv_hybrid.h"
 #include "pp_plan.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -2440,11 +2441,15 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
 
 // FLASH_KV=ram (KV of the QSA layers in pinned host RAM, VRAM block cache) | vram (the pool in VRAM, as before);
 // FLASH_KV_STREAM=0/1 is the older spelling
+bool kv_hybrid_mode() {
+    const char* v = env_str("FLASH_KV");
+    return v && !strcmp(v, "hybrid");
+}
 bool kv_ram_mode() {
     if (const char* v = env_str("FLASH_KV")) {
-        if (!strcmp(v, "ram")) return true;
+        if (!strcmp(v, "ram") || !strcmp(v, "hybrid")) return true;
         if (!strcmp(v, "vram")) return false;
-        fprintf(stderr, "[flash] FLASH_KV=%s: expected ram or vram (default used)\n", v);
+        fprintf(stderr, "[flash] FLASH_KV=%s: expected hybrid, ram or vram (default used)\n", v);
     }
     if (env_set("FLASH_KV_STREAM")) return env_int("FLASH_KV_STREAM", kKvRamDefault) != 0;
     return kKvRamDefault;
@@ -2499,19 +2504,25 @@ long long kv_ram_tokens() {
     };
     const char* name = env_set("FLASH_KV_RAM_TOKENS") ? "FLASH_KV_RAM_TOKENS" : "FLASH_KV_STREAM_CTX";
     const char* v = env_str(name);
+    if (kv_hybrid_mode() && (!v || env_set("FLASH_KV_SPILL_GB"))) {
+        const double gb = std::clamp(env_double("FLASH_KV_SPILL_GB", 64.0), 0.0, 4096.0);
+        return (long long)(gb * 1e9 / kv_ram_tok_bytes() / std::max(1, env_int("QE_REPLICA_SHARE", 1)));
+    }
     if (!v) return kKvRamDefaultTokens;
     double x = 0;
     if (!num(v, &x)) {
         qe_env_detail::warn(name, v, "a token count (10000000, 10M, 1.5M, 500k)");
         return kKvRamDefaultTokens;
     }
-    return std::max(0LL, (long long)x);
+    if (!std::isfinite(x) || x < 0 || x > 1e9) return kKvRamDefaultTokens;
+    return (long long)x;
 }
 
 void Worker::alloc_full(Layer& L) {
     if (kvs_) {  // KV streaming: device K / V = block cache (P blocks) + expert-cache tail, host rows of the whole pool
-        L.kc = (uint8_t*)dalloc((size_t)srows_ * NKV * kv_hb());
-        L.vc = (uint8_t*)dalloc((size_t)srows_ * NKV * kv_hb());
+        const int cache_rows = kvhybrid_ ? kvs_P_ * IDX_R : srows_;
+        L.kc = (uint8_t*)dalloc((size_t)cache_rows * NKV * kv_hb());
+        L.vc = (uint8_t*)dalloc((size_t)cache_rows * NKV * kv_hb());
         lend_own_.push_back({(uintptr_t)L.kc, 0});
         lend_own_.push_back({(uintptr_t)L.vc, 0});
         L.ks = (float*)dalloc((size_t)kvs_P_ * IDX_R * NKV * 4 * kv_sf());
@@ -2520,8 +2531,16 @@ void Worker::alloc_full(Layer& L) {
         lend_own_.push_back({(uintptr_t)L.ikb, 0});
         L.ik_tail = (float*)dalloc(IDX_TAIL * IDX_HD * 4);
         KvPool& k = L.kvp;
-        auto hal = [&](size_t row) {
-            const size_t n = (size_t)rows_ * row;
+        k.m.resident_rows = kvresident_rows_;
+        if (kvresident_rows_) {
+            k.m.rk = (uint8_t*)dalloc((size_t)kvresident_rows_ * NKV * kv_hb());
+            k.m.rv = (uint8_t*)dalloc((size_t)kvresident_rows_ * NKV * kv_hb());
+            k.m.rks = (float*)dalloc((size_t)kvresident_rows_ * NKV * 4 * kv_sf());
+            k.m.rvs = (float*)dalloc((size_t)kvresident_rows_ * NKV * 4 * kv_sf());
+        }
+        auto hal = [&](size_t row) -> void* {
+            const size_t n = (size_t)kvspill_rows_ * row;
+            if (!n) return nullptr;
             if (kvh_lazy_) {  // address space only; pinned slab by slab (kv_host_ensure)
                 void* h = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 CHECK(h != MAP_FAILED, "flash: KV in RAM: cannot reserve %.1f GB of address space", n / 1e9);
@@ -2787,6 +2806,8 @@ void Worker::alloc_state() {
     // KV streaming (FLASH_KV_STREAM=1): the pool of FLASH_KV_STREAM_CTX positions (default 1M) lives in host memory,
     // VRAM keeps the indexer keys of the pool + a block cache of FLASH_KV_CACHE_BLOCKS blocks of 4 rows per layer
     kvs_ = kv_ram_mode();
+    kvhybrid_ = kv_hybrid_mode();
+    kvresident_rows_ = kvspill_rows_ = 0;
     // (the RAM pool's lazy pinning, block cache and expert-cache tails are sized per card for all 13 KV layers; a stage
     // holds a few of them: not validated yet)
     CHECK(!(kvs_ && p_.pp()), "flash: FLASH_KV=ram is not supported with pipeline stages (FLASH_PAR=pp / pp_prefill) yet; use FLASH_KV=vram");
@@ -2794,35 +2815,61 @@ void Worker::alloc_state() {
         // the pool (all conversations together) in host RAM: FLASH_KV_RAM_TOKENS (e.g. 10M) as the host-RAM plan fits it
         // (host_budget.h: next to the experts and the n-gram table, within MemAvailable - margin at start), and as a last
         // guard at most what the host can pin next to the margin now (host_mem.h; shared by the cards, 3/4 of the headroom)
-        const long long asked = std::max<long long>(max_ctx_, kv_ram_tokens());
-        const long long want = g_kv_ram_plan >= 0 ? std::max<long long>(max_ctx_, std::min(asked, g_kv_ram_plan)) : asked;
-        if (want < asked && p_.rank == 0)
-            plog_add(plog, "[flash] KV in RAM: %.2fM tokens asked, %.2fM tokens planned (host RAM plan: next to the experts and the "
-                    "n-gram table within MemAvailable - margin)\n", asked / 1e6, want / 1e6);
-        const double per_tok = kv_ram_tok_bytes() * p_.own / p_.period;  // host bytes per position on a card
-        // (less what the other load threads' pins in flight have not touched yet: MemAvailable does not lack it yet)
+        const long long asked = kvhybrid_ ? kv_ram_tokens() : std::max<long long>(max_ctx_, kv_ram_tokens());
+        const long long want = g_kv_ram_plan >= 0 ? std::min(asked, g_kv_ram_plan) : asked;
+        const double per_tok = kv_ram_tok_bytes() * p_.own / p_.period;
         static const long long cap_tok = (long long)(0.75 * std::max(0.0, (double)qe_hostmem::headroom(true) -
                                                                        (double)qe_hostmem::pin_untouched().load()) / p_.ngpu / per_tok);
-        long long pc = std::max<long long>(max_ctx_, std::min(want, cap_tok));
-        // 16384 (was 8192): a lone 262K prompt on 2 GPUs 111-139 s -> 57 s (VRAM mode 58 s); entries beyond the active
-        // contexts stay with the expert cache (set_kv_active), so the size costs VRAM only while long contexts run
-        kvs_P_ = std::min(srows_ / IDX_R, env_int("FLASH_KV_CACHE_BLOCKS", 16384));
-        if (pc < want && p_.rank == 0)
-            plog_add(plog, "[flash] KV in RAM: %.2fM tokens (%.1f GB) requested, %.2fM tokens (%.1f GB) fit the host (MemAvailable %.1f GB, margin %.1f GB): pool capped\n",
-                    want / 1e6, want * kv_ram_tok_bytes() / 1e9, pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, qe_hostmem::available() / 1e9, qe_hostmem::margin() / 1e9);
-        if (p_.rank == 0)
-            plog_add(plog, "[flash] KV in RAM: %.2fM tokens = ~%.1f GB pinned (all conversations together), max %d per conversation; "
-                    "VRAM: %.0f MB indexer keys + %.0f MB block cache per card\n",
-                    pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, max_ctx_, pc * (double)KV_LAYERS * IDX_HD * 2 / IDX_R * p_.own / p_.period / 1e6,
-                    kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6);
-        if (pc > 2000000000LL / p_.own * p_.period / 4) pc = 2000000000LL / p_.own * p_.period / 4;  // int rows / blocks
-        rows_ = (int)((pc + p_.period - 1) / p_.period) * p_.own;
+        kvs_P_ = std::max(1, std::min(srows_ / IDX_R, env_int("FLASH_KV_CACHE_BLOCKS", 16384)));
+        if (kvhybrid_) {
+            // Allocate resident rows only after reserving the deferred model weights, runtime state,
+            // overflow indexer keys (which remain on-device), and the small associative spill cache.
+            const int period_limit = (8 << 20) / p_.period;
+            int spill_periods = qe_kvhybrid::periods((double)std::max(0LL, std::min(want, cap_tok)),
+                                                    (double)p_.period, period_limit);
+            long long groups = 0;
+            if (!ec_defer_l_.empty())
+                for (int k = 0; k < (NE + 1) * NGRP; ++k) groups += p_.gcard[k] == p_.rank;
+            const double exp_b = (double)groups * ec_defer_l_.size() * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
+            const double resv = (std::max(4096.0, env_double("FLASH_KV_AUTO_RESERVE_MB", 4096.0)) +
+                                 load_margin().total_mb) * 1048576.0;
+            const double ix = (double)KV_LAYERS * IDX_HD * 2 / IDX_R;
+            const double per_period = (kv_ram_tok_bytes() + ix) * p_.own + (double)KV_LAYERS * p_.own;
+            const double cache_bytes = (double)kvs_P_ * IDX_R * kv_ram_tok_bytes() +
+                                       (double)KV_LAYERS * kvs_P_ * 8;
+            const double free = std::max(0.0, ((double)free_bytes() - exp_b - resv - cache_bytes) * card_share_);
+            const double spill_index_per = (ix + KV_LAYERS) * p_.own;
+            // Do not consume the entire remaining VRAM on overflow indexer keys alone.
+            spill_periods = std::min(spill_periods, qe_kvhybrid::periods(free * 0.5, spill_index_per, period_limit));
+            int resident_periods = qe_kvhybrid::periods(free - spill_periods * spill_index_per, per_period,
+                                                       period_limit - spill_periods);
+            if (env_set("FLASH_KV_VRAM_TOKENS"))
+                resident_periods = (int)std::min<long long>(resident_periods,
+                    std::max(0LL, env_ll("FLASH_KV_VRAM_TOKENS", 0)) / p_.period);
+            CHECK(resident_periods + spill_periods >= periods,
+                  "flash: hybrid KV pool cannot hold requested context %d (%d periods fit); lower --max-ctx or slots",
+                  max_ctx_, resident_periods + spill_periods);
+            kvresident_rows_ = resident_periods * p_.own;
+            kvspill_rows_ = spill_periods * p_.own;
+            rows_ = kvresident_rows_ + kvspill_rows_;
+            plog_add(plog, "[flash] GPU%d hybrid KV: %lld VRAM-first + %lld RAM-overflow = %lld live tokens (host %.2f GB, direct VRAM %.2f GB)\n",
+                      dev_, (long long)resident_periods * p_.period, (long long)spill_periods * p_.period,
+                      (long long)(resident_periods + spill_periods) * p_.period,
+                      kvspill_rows_ * kv_ram_tok_bytes() / 1e9, kvresident_rows_ * kv_ram_tok_bytes() / 1e9);
+        } else {
+            const long long capped = std::max<long long>(max_ctx_, std::min(want, cap_tok));
+            long long pc = std::min(capped, 2000000000LL / p_.own * p_.period / 4);
+            if (pc < asked && p_.rank == 0)
+                plog_add(plog, "[flash] KV in RAM: %.2fM tokens requested, %.2fM fit the host\n", asked / 1e6, pc / 1e6);
+            rows_ = (int)((pc + p_.period - 1) / p_.period) * p_.own;
+            kvspill_rows_ = rows_;
+        }
         // FLASH_KV_RAM_LAZY=1: pin as the pool fills (needs registered host memory at its host address on the device);
         // default: the whole pool pinned at start, so cudaHostRegister stays out of running steps (it never runs
         // next to the step's spin-wait kernels)
         int hp = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&hp, cudaDevAttrCanUseHostPointerForRegisteredMem, dev_));
-        kvh_lazy_ = hp && env_int("FLASH_KV_RAM_LAZY", 0);
+        kvh_lazy_ = kvspill_rows_ > 0 && hp && env_int("FLASH_KV_RAM_LAZY", kvhybrid_ ? 1 : 0);
         kvh_slab_ = 64 * p_.own;  // 64 periods: 98,304 positions on 3 cards (443 MB per card)
     }
     {  // FLASH_PFB: rows of a batched prefill (multiple of PFM; <= PFM: chunk by chunk)
@@ -3602,15 +3649,16 @@ void Worker::alloc_state() {
         if (!ec_n_ || !ec_on_) kvs_set_pe(kvs_P_);
         if (kvh_lazy_) {  // pinned at start: one sequence of max_ctx; then one slab ahead of the regions' top
             CUDA_CHECK(cudaSetDevice(dev_));
-            const int r1 = std::min(rows_, (srows_ + kvh_slab_ - 1) / kvh_slab_ * kvh_slab_);
+            const int floor = std::max(0, srows_ - kvresident_rows_);
+            const int r1 = std::min(kvspill_rows_, (floor + kvh_slab_ - 1) / kvh_slab_ * kvh_slab_);
             kvh_pin(0, r1);
             size_t rowb = 0;
             for (auto& a : kvh_arr_) rowb += a.row;
             kvs_host_ = (size_t)r1 * rowb;
             kvh_pinned_ = kvh_min_ = r1;
         }
-        fprintf(stderr, "[flash] GPU%d KV in RAM: pool %d rows (%lld positions, %.2f GB host%s), block cache %d x 4 rows per layer (%.0f MB), indexer keys %.0f MB\n",
-                dev_, rows_, (long long)rows_ / p_.own * p_.period, (double)rows_ * kv_ram_tok_bytes() / 1e9,
+        fprintf(stderr, "[flash] GPU%d %s KV: pool %d rows (%lld positions, %.2f GB host backing%s), block cache %d x 4 rows per layer (%.0f MB), indexer keys %.0f MB\n",
+                dev_, kvhybrid_ ? "hybrid" : "RAM", rows_, (long long)rows_ / p_.own * p_.period, (double)kvspill_rows_ * kv_ram_tok_bytes() / 1e9,
                 kvh_lazy_ ? ", pinned as used" : ", pinned at start", kvs_P_,
                 kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, (double)KV_LAYERS * rows_ / IDX_R * IDX_HD * 2 / 1e6);
     }
@@ -4972,7 +5020,7 @@ void Worker::ec_init() {
     if (ec_on_) {
         std::vector<Layer*> kvl = ls;
         if (has_mtp_) kvl.push_back(&mtp_);
-        const size_t asz = (size_t)srows_ * NKV * kv_hb();
+        const size_t asz = (size_t)(kvhybrid_ ? kvs_P_ * IDX_R : srows_) * NKV * kv_hb();
         const int per = (int)(asz / GRP_BYTES);
         for (Layer* L : kvl) {
             if (!L->full || !L->kc || cpdyn_) continue;  // ([q4cp-tp] dynamic band: the K / V address space is not mapped)
@@ -5135,9 +5183,9 @@ size_t Worker::release_failed_load(bool tp_rank) {
         size_t hb = 0;
         if (kvh_lazy_) {  // (review L2) lazy KV in RAM: every slab registered so far (whole slabs from row 0), then the mappings
             for (const HArr& a : kvh_arr_) {
-                for (int a0 = 0; a0 < rows_; a0 += std::max(1, kvh_slab_))
+                for (int a0 = 0; a0 < kvspill_rows_; a0 += std::max(1, kvh_slab_))
                     if (cudaHostUnregister(a.p + (size_t)a0 * a.row) != cudaSuccess) { (void)cudaGetLastError(); break; }
-                munmap(a.p, (size_t)rows_ * a.row);
+                munmap(a.p, (size_t)kvspill_rows_ * a.row);
             }
             kvh_arr_.clear();
             kvh_pinned_ = 0;
@@ -5160,6 +5208,9 @@ size_t Worker::release_failed_load(bool tp_rank) {
                 for (void* d : {(void*)L.kvp.m.hk, (void*)L.kvp.m.hv, (void*)L.kvp.m.hks, (void*)L.kvp.m.hvs}) mapped_free(d);
             L.kvp.m.hk = L.kvp.m.hv = nullptr;
             L.kvp.m.hks = L.kvp.m.hvs = nullptr;
+            L.kvp.m.rk = L.kvp.m.rv = nullptr;
+            L.kvp.m.rks = L.kvp.m.rvs = nullptr;
+            L.kvp.m.resident_rows = 0;
         };
         for (Layer& L : L_) layer_host(L);
         layer_host(mtp_);
@@ -12062,7 +12113,7 @@ int Worker::kv_ram_periods() const {
     for (auto& a : kvh_arr_) rowb += a.row;
     // (host memory pressure, host_pressure.h stage >= 1: no growth beyond what is pinned)
     const double grow = qe_memp::holding() ? 0.0 : 0.75 * (double)qe_hostmem::headroom() / p_.ngpu / std::max<size_t>(rowb, 1);  // rows
-    const long long r = (long long)kvh_pinned_ + (long long)grow;
+    const long long r = (long long)kvresident_rows_ + kvh_pinned_ + (long long)grow;
     return (int)std::min<long long>(periods(), r / p_.own);
 }
 
@@ -12080,7 +12131,8 @@ void Worker::kv_host_ensure(int periods, bool may_release) {
     CUDA_CHECK(cudaSetDevice(dev_));
     size_t rowb = 0;
     for (auto& a : kvh_arr_) rowb += a.row;
-    const int want = std::min(rows_, (int)(((long long)periods * p_.own + kvh_slab_ - 1) / kvh_slab_ * kvh_slab_));
+    const long long used = std::max(0LL, (long long)periods * p_.own - kvresident_rows_);
+    const int want = (int)std::min<long long>(kvspill_rows_, (used + kvh_slab_ - 1) / kvh_slab_ * kvh_slab_);
     if (kvh_th_.joinable() && (kvh_done_.load() || want > kvh_pinned_)) {  // the slab pinned ahead
         // (inside a job the thread cannot be registering: it waits for the driver gate until the job ends; cancelled, it
         // gives up at once and the rows are pinned below, issue #32)
@@ -12118,9 +12170,10 @@ void Worker::kv_host_ensure(int periods, bool may_release) {
         kvh_rel_due_ = true;
     }
     // keep one slab pinned beyond the top (background thread), while the host has room for it on every card
-    if (!kvh_th_.joinable() && !kvh_rel_due_ && kvh_pinned_ < rows_ && kvh_pinned_ - want < kvh_slab_ && !qe_memp::holding() &&
+    if (!kvh_th_.joinable() && !kvh_rel_due_ && kvh_pinned_ < kvspill_rows_ && kvh_pinned_ - want < kvh_slab_ &&
+        (!kvhybrid_ || (long long)periods * p_.own + kvh_slab_ >= kvresident_rows_) && !qe_memp::holding() &&
         qe_hostmem::headroom() > (size_t)p_.ngpu * kvh_slab_ * rowb * 2) {
-        const int r0 = kvh_pinned_, r1 = std::min(rows_, kvh_pinned_ + kvh_slab_);
+        const int r0 = kvh_pinned_, r1 = std::min(kvspill_rows_, kvh_pinned_ + kvh_slab_);
         kvh_bg_ = r0;
         kvh_bg_part_ = kvh_part_;
         kvh_done_ = false;
@@ -12155,15 +12208,15 @@ void Worker::kv_host_release() {
     size_t rowb = 0;
     for (auto& a : kvh_arr_) rowb += a.row;
     CUDA_CHECK(cudaStreamSynchronize(st_));  // (a single-step lookahead may still read the rows)
-    if (kvh_pinned_ < rows_)  // the arrays a cancelled pin-ahead registered of the slab above (kvh_part_)
+    if (kvh_pinned_ < kvspill_rows_)  // the arrays a cancelled pin-ahead registered of the slab above (kvh_part_)
         for (size_t i = 0; i < kvh_part_; i++) {
             const HArr& a = kvh_arr_[i];
             CUDA_CHECK(cudaHostUnregister(a.p + (size_t)kvh_pinned_ * a.row));
-            madvise(a.p + (size_t)kvh_pinned_ * a.row, (size_t)(std::min(rows_, kvh_pinned_ + kvh_slab_) - kvh_pinned_) * a.row, MADV_DONTNEED);
+            madvise(a.p + (size_t)kvh_pinned_ * a.row, (size_t)(std::min(kvspill_rows_, kvh_pinned_ + kvh_slab_) - kvh_pinned_) * a.row, MADV_DONTNEED);
         }
     kvh_part_ = 0;
     for (int r0 = (kvh_pinned_ - 1) / kvh_slab_ * kvh_slab_; r0 >= keep; r0 -= kvh_slab_) {
-        const int n = std::min(kvh_slab_, rows_ - r0);
+        const int n = std::min(kvh_slab_, kvspill_rows_ - r0);
         for (auto& a : kvh_arr_) {
             CUDA_CHECK(cudaHostUnregister(a.p + (size_t)r0 * a.row));
             madvise(a.p + (size_t)r0 * a.row, (size_t)n * a.row, MADV_DONTNEED);
