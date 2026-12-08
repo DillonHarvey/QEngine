@@ -66,8 +66,28 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(len(history), 1)
 
     def test_missing_call_id(self):
-        with self.assertRaises(ValueError):
-            translate({"input": [{"type": "function_call_output", "output": "ok"}]})
+        out, _ = translate({"input": [{"type": "function_call_output", "output": "ok"}]})
+        self.assertEqual(out["messages"][0]["role"], "user")
+        self.assertIn("ok", out["messages"][0]["content"])
+
+    def test_recover_single_pending_call(self):
+        out, _ = translate({"input": [
+            {"type": "function_call", "name": "shell", "call_id": "call_a", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": None, "output": "ok"}]})
+        self.assertEqual(out["messages"][-1]["tool_call_id"], "call_a")
+
+    def test_parallel_missing_id_is_ambiguous(self):
+        calls = [{"type": "function_call", "name": "shell", "call_id": cid, "arguments": "{}"}
+                 for cid in ("call_a", "call_b")]
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            translate({"input": calls + [{"type": "function_call_output", "output": "ok"}]})
+
+    def test_parallel_item_alias(self):
+        out, _ = translate({"input": [
+            {"type": "function_call", "name": "shell", "id": "fc_a", "call_id": "call_a", "arguments": "{}"},
+            {"type": "function_call", "name": "shell", "id": "fc_b", "call_id": "call_b", "arguments": "{}"},
+            {"type": "function_call_output", "tool_call_id": "fc_b", "output": "ok"}]})
+        self.assertEqual(out["messages"][-1]["tool_call_id"], "call_b")
 
     def test_fragmented_parallel_calls(self):
         calls = {}
