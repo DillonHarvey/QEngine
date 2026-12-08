@@ -1667,6 +1667,7 @@ struct FE {
             size_t off = 0;
             const cudaStream_t s = W[r]->stream();
             for (auto& q : ps) {
+                if (!q.n) continue;
                 // (cudaMemcpyDefault: with KV streaming the K / V pieces are host rows)
                 // KV in RAM: the K / V pieces are host rows: host copies after the stream's work (a pageable archive
                 // blob next to registered rows is not a valid async copy)
@@ -1705,7 +1706,7 @@ struct FE {
             size_t off = 0;
             for (size_t i = 0; i < ps.size() && off + ps[i].n <= g.n[r]; off += ps[i].n, i++) {
                 const unsigned char* q = (const unsigned char*)g.p[r] + off;
-                const int t = (int)(i % 5);
+                const int t = ps[i].kv_kind >= 0 ? ps[i].kv_kind : (int)(i % 5);
                 if (t < 2) {
                     if (f8) for (size_t j = 0; j < ps[i].n; j++) c += (q[j] & 0x7f) == 0x7f;
                 } else if (t < 4) {
@@ -1741,7 +1742,8 @@ struct FE {
             size_t off = 0;
             const cudaStream_t s = W[r]->stream();
             for (size_t i = 0; i < part.size(); i++) {
-                CHECK(part[i].p == full[i].p && part[i].n <= full[i].n, "flash archive: segment piece %zu", i);
+                CHECK(part[i].n <= full[i].n && (!part[i].n || part[i].p == full[i].p), "flash archive: segment piece %zu", i);
+                if (!part[i].n) { off += full[i].n; continue; }
                 if (host_ptr(part[i].p)) { CUDA_CHECK(cudaStreamSynchronize(s)); memcpy(part[i].p, g.p[r] + off, part[i].n); }
                 else CUDA_CHECK(cudaMemcpyAsync(part[i].p, g.p[r] + off, part[i].n, cudaMemcpyDefault, s));
                 off += full[i].n;
@@ -2823,7 +2825,7 @@ struct FE {
             struct stat st;
             if (stat((model + "/" + n).c_str(), &st) == 0) fp << "|" << n << ":" << st.st_size << ":" << st.st_mtime;
         }
-        fp << "|g" << ng << "|layout " << layout << "|ctx-period " << period << "|kv " << (W[0]->kv_stream() ? "ram" : "vram");
+        fp << "|g" << ng << "|layout " << layout << "|ctx-period " << period << "|kv " << (W[0]->kv_hybrid() ? "hybrid" : W[0]->kv_stream() ? "ram" : "vram");
         // the 4-bit format's version (rotation sign hash, groups of 32, half-offset levels, clip set, nibble order): FP8 and
         // 4-bit files never match (the FP8 string is unchanged)
         if (kv4_mode()) fp << "|kvfmt kv4.1 h2654435761 g32 l16h c1-.9-.8-.7 nlo";
@@ -4553,8 +4555,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         in.ngram = (double)(hi - lo);
         in.ngram_user = env_set("FLASH_NGRAM_PIN") ? (env_int("FLASH_NGRAM_PIN", 1) ? 1 : 0) : -1;
         in.ngram_can_map = ng8 || env_int("FLASH_NGRAM_HMM", 0);  // (staged rows need the INT8 table; BF16 only through HMM)
-        in.arch_def = 64e9;
-        in.pref_def = 8e9;
+        // In hybrid mode 64 GB belongs to the LIVE pool, not a second 64 GB archive.
+        // A smaller archive remains available for persistence/recurrent checkpoints.
+        in.arch_def = kv_hybrid_mode() ? 8e9 : 64e9;
+        in.pref_def = kv_hybrid_mode() ? 1e9 : 8e9;
         if (env_set("FLASH_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("FLASH_KV_ARCHIVE_GB", 64.0)) * 1e9;
         if (env_set("FLASH_PREFIX_GB")) in.pref_user = std::max(0.0, env_double("FLASH_PREFIX_GB", 8.0)) * 1e9;
         in.arch_env = "FLASH_KV_ARCHIVE_GB";
@@ -4579,9 +4583,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (kv_ram_mode()) {  // the KV pool in host RAM, pinned at start (club-3090 #1966: it was not in the plan)
             const double w = (double)e->ctx, seats = (double)std::clamp(max_seqs_env(), 1, kMaxSlots);
             in.kv_tok = kv_ram_tok_bytes();
-            in.kv_want = std::max(w, (double)kv_ram_tokens()) * kv_ram_tok_bytes();
-            in.kv_seats = seats * w * kv_ram_tok_bytes();
-            in.kv_one = w * kv_ram_tok_bytes();
+            if (kv_hybrid_mode()) {
+                in.kv_want = (double)kv_ram_tokens() * kv_ram_tok_bytes();
+                in.kv_seats = in.kv_one = 0; // VRAM contributes to the individual window
+                in.kv_aux_reserve = std::max(0.0, env_double("FLASH_KV_SPILL_AUX_GB", 4.0)) * 1e9 /
+                                    std::max(1, env_int("QE_REPLICA_SHARE", 1));
+            } else {
+                in.kv_want = std::max(w, (double)kv_ram_tokens()) * kv_ram_tok_bytes();
+                in.kv_seats = seats * w * kv_ram_tok_bytes();
+                in.kv_one = w * kv_ram_tok_bytes();
+            }
         }
         double waited = 0;
         static std::vector<int> hb_devs;  // (busy(): a previous server alive on our cards, review N-L2)
@@ -4592,7 +4603,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             fprintf(stderr, "[qflash] host RAM plan: MemAvailable was short at start; waited %.0f s for it (QE_RAM_WAIT_S), now "
                     "%.1f GB\n", waited, in.avail / 1e9);
         e->ng_pinned = e->hb.ngram_pinned;
-        if (in.kv_want > 0) set_kv_ram_plan((long long)(e->hb.kv / kv_ram_tok_bytes() + 0.5));
+        if (in.kv_want > 0 || kv_hybrid_mode()) set_kv_ram_plan((long long)(e->hb.kv / kv_ram_tok_bytes()));
         for (auto& w : e->hb.warn) fprintf(stderr, "[qflash] host RAM plan: warning: %s\n", w.c_str());
     }
     // n-gram table pinned + mapped (device-side gather in the speculative step; host gathers of prompt rows read the
@@ -4977,7 +4988,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 #endif
     // ([small-fix] KV in host RAM on a small card: fitted too; the device K / V arrays of one context are its VRAM part as
     // in VRAM mode, plus the pool's indexer keys past it, flash_pp::small_need; the pool is capped to what fits, below)
-    const bool small_kvr = e->small && kv_ram_mode();
+    const bool small_kvr = e->small && kv_ram_mode() && !kv_hybrid_mode();
     if (small_kvr) {
         const long long asked = std::max<long long>(e->ctx, kv_ram_tokens()), plan = kv_ram_plan();
         e->small_pool = plan >= 0 ? std::max<long long>(e->ctx, std::min(asked, plan)) : asked;
@@ -5362,8 +5373,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             in.experts = xb;
             in.ngram_user = e->ng_pinned ? 1 : 0;  // (decided before the load)
             if (in.kv_want > 0) {  // the pool as the cards pinned it (fixed now)
-                const double kb = (double)e->W[0]->kv_pool_positions() * kv_ram_tok_bytes();
+                double kb = 0;
+                for (Worker* w : e->W) kb += w->kv_host_capacity_bytes();
                 in.kv_want = in.kv_seats = in.kv_one = kb;
+                in.kv_aux_reserve = 0; // physical capacity is already fixed
             }
             hb::Out o = hb::plan(in);
             e->hb.kv = o.kv;  // (the start-up line and /api/stats: the real experts, table and pool; review L1)
@@ -8307,7 +8320,21 @@ long long qe_pool_tokens(void* p) {
     for (int r = 0; r < e->ng; r++) v = std::min(v, e->W[r]->kv_ram_periods());
     return std::max<long long>(e->ctx, (long long)v * e->period);
 }
-int qe_kv_in_ram(void* p) { return ((FE*)p)->W[0]->kv_stream() ? 1 : 0; }  // FLASH_KV=ram
+int qe_kv_in_ram(void* p) { return ((FE*)p)->W[0]->kv_stream() ? 1 : 0; }  // RAM or hybrid
+// Immutable tier capacities: the earliest spill boundary and smallest logical pool across ranks.
+void qe_kv_tier_info(void* p, long long* out) {
+    FE* e = (FE*)p;
+    long long total = (long long)e->W[0]->periods() * e->period;
+    long long resident = e->W[0]->kv_resident_positions();
+    for (Worker* w : e->W) {
+        total = std::min(total, (long long)w->periods() * e->period);
+        resident = std::min(resident, w->kv_resident_positions());
+    }
+    if (e->np_cap > 0) total = std::min(total, (long long)e->np_cap * e->period);
+    out[0] = e->W[0]->kv_hybrid() ? 2 : e->W[0]->kv_stream() ? 1 : 0;
+    out[1] = std::min(total, resident);
+    out[2] = std::max(0LL, total - out[1]);
+}
 int qe_can_admit(void* p, int n) {
     FE* e = (FE*)p;
     e->refresh_np();
