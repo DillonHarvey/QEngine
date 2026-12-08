@@ -4508,11 +4508,22 @@ def build_app(gen: Generator, args):
                 "kv_ram_tokens": getattr(e, "kv_ram_tokens", e.pool_tokens if e.kv_in_ram else 0),
                 "kv_cache": getattr(e, "kv_mode", "ram" if e.kv_in_ram else "vram")}
 
+    from codex_models import model_catalog, openai_list, route_model
+    catalog, model_aliases = model_catalog(
+        model_name, gen.effort_rules, gen.engine.max_t,
+        ("text", "image") if gen.vision is not None else ("text",),
+    )
+
+    @app.get("/v1/codex/models")
+    async def codex_models():
+        return catalog
+
     @app.get("/v1/models")
-    async def models():
-        return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
-                                            **limits()}]}
+    async def models(client_version: str = None):
+        # Codex discovery sends client_version and expects ModelsResponse, not the OpenAI list.
+        if client_version is not None:
+            return catalog
+        return openai_list(catalog, limits())
 
     @app.get("/props")
     async def props():  # llama.cpp-style server properties (slot count and context for tools that read /props)
@@ -4532,6 +4543,7 @@ def build_app(gen: Generator, args):
         if bad:
             return JSONResponse({"error": {"message": bad[1], "type": "invalid_request_error", "param": bad[0]}},
                                 status_code=400)
+        body = route_model(body, model_aliases)
         gen.param_notes.check(body)  # [feature-matrix] unsupported parameters: one log line each per process
         bad = bad_param(body, "stop", ("max_completion_tokens", "max_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
                                        "presence_penalty", "frequency_penalty"))
@@ -4932,7 +4944,8 @@ def build_app(gen: Generator, args):
         return out
 
     from codex_responses import install_responses
-    install_responses(app, chat, model_name, getattr(args, 'disk_cache', None))
+    install_responses(app, chat, model_name, getattr(args, 'disk_cache', None),
+                      models={m["slug"] for m in catalog["models"]})
     return app
 
 
