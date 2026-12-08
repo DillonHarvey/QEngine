@@ -57,6 +57,10 @@ def convert_request(body):
     """Return a chat-compatible body, retaining Responses reasoning/sampling options."""
     if not isinstance(body, dict):
         _error("body", "request body must be an object")
+    # Optional fields whose meaning requires server state or external execution cannot be
+    # silently accepted: Codex must get explicit failures instead of bogus success.
+    if body.get("tools") is not None and not isinstance(body["tools"], list):
+        _error("tools", "tools must be an array")
     if body.get("previous_response_id") is not None:
         _error("previous_response_id", "server-side previous_response_id is not supported; replay previous output items in input")
     if body.get("conversation") is not None:
