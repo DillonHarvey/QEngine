@@ -351,7 +351,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         // 32 + 8 GiB, + 8 GiB for its buffers): on a large host the files stay cached as before (a restart reads them
         // from memory)
         const double GiB = (double)(1ull << 30), files = (double)st_.mapped_bytes(), avail = (double)qe_hostmem::available(true);
-        const double pins = (std::max(0.0, env_double("QE_KV_ARCHIVE_GB", 32.0)) + std::max(0.0, env_double("QE_PREFIX_GB", 8.0)) + 8.0) * GiB;
+        const double pins = (std::max(0.0, env_double("QE_KV_ARCHIVE_GB", 64.0)) + std::max(0.0, env_double("QE_PREFIX_GB", 8.0)) + 8.0) * GiB;
         const double need = files + pins + (double)qe_hostmem::margin();
         const char* v = env_str("QE_LOAD_DROP");
         const bool forced = v && strcmp(v, "auto") != 0;
@@ -503,7 +503,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
     std::vector<size_t> sizes;
     for (auto& w : workers_) sizes.push_back(w->snapshot_bytes());
     {  // host-RAM plan (host_budget.h): the archive and the pinned prefixes get what the host has left after the server,
-        // the embeddings and the snapshot buffers, up to their defaults (32 + 8 GiB); QE_KV_ARCHIVE_GB / QE_PREFIX_GB win
+        // the embeddings and the snapshot buffers, up to their defaults (64 + 8 GiB); QE_KV_ARCHIVE_GB / QE_PREFIX_GB win
         namespace hb = qe_hostbudget;
         hb::In in;  // (plan_wait updates in.avail)
         in.cards = (int)workers_.size();
@@ -526,9 +526,9 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         in.fixed = (double)emb_bytes_ + snap * snap_eager_n_;  // ([q27-snap-size] the entries pinned at start-up)
         for (auto& w : workers_) in.fixed += (double)w->h4_host_bytes_;  // [q27-head4r] bf16 head rows (pinned)
         const double GiB = (double)(1ull << 30);
-        in.arch_def = 32 * GiB;
+        in.arch_def = 64 * GiB;
         in.pref_def = 8 * GiB;
-        if (env_set("QE_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("QE_KV_ARCHIVE_GB", 32.0)) * GiB;
+        if (env_set("QE_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("QE_KV_ARCHIVE_GB", 64.0)) * GiB;
         if (env_set("QE_PREFIX_GB")) in.pref_user = std::max(0.0, env_double("QE_PREFIX_GB", 8.0)) * GiB;
         in.arch_env = "QE_KV_ARCHIVE_GB";
         in.pref_env = "QE_PREFIX_GB";
@@ -567,7 +567,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         host_json_ = hb::json(in, o);
         // the env expressions of 1.3.3 while the plan keeps the default or the set value (bit-identical budgets)
         const double ka = in.arch_user >= 0 ? in.arch_user : in.arch_def, kp = in.pref_user >= 0 ? in.pref_user : in.pref_def;
-        archive_budget_ = o.archive == ka ? (size_t)((env_double("QE_KV_ARCHIVE_GB", 32.0)) * (1ull << 30)) : (size_t)o.archive;
+        archive_budget_ = o.archive == ka ? (size_t)((env_double("QE_KV_ARCHIVE_GB", 64.0)) * (1ull << 30)) : (size_t)o.archive;
         prefix_budget_ = o.prefix == kp ? (size_t)((env_double("QE_PREFIX_GB", 8.0)) * (1ull << 30)) : (size_t)o.prefix;
     }
     if (env_set("QE_ARCHIVE_MIN")) archive_min_ = env_int("QE_ARCHIVE_MIN", archive_min_);
