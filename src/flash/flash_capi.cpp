@@ -2389,6 +2389,7 @@ struct FE {
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
     int dk_min = 2048, dk_lock = -1;
     bool dk_eager = false;  // [disk-eager] FLASH_DISK_EAGER=1 (server --disk-eager): a file after every reply, once archived
+    bool dk_incremental = true;  // V3: append new/changed immutable KV blobs, compact occasionally
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
     std::atomic<long long> dk_b{0};
@@ -2402,6 +2403,8 @@ struct FE {
         dk_b = b;
     }
     void dk_drop(const std::string& path) {
+        // A V3 writer appends in place: do not unlink its committed base while a job is queued, running or unreaped.
+        if (dk && dk->protects(path)) return;
         for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
             if (it->path == path) {
                 dk_used -= std::min(dk_used, it->bytes);
@@ -2420,12 +2423,12 @@ struct FE {
             return (uint64_t)v.f_bavail * v.f_frsize + extra < need + dk_inflight + dk_reserve;
         };
         uint64_t files = 0;
-        for (auto& x : dk_idx) files += x.bytes;
-        if (disk_short(files)) return false;
+        for (auto& x : dk_idx) if (!dk || !dk->protects(x.path)) files += x.bytes;
+        if (disk_short(files) || (dk_used + need > dk_budget && dk_used + need - dk_budget > files)) return false;
         while (dk_used + need > dk_budget || disk_short(0)) {
             auto lru = dk_idx.end();
             for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
-                if (lru == dk_idx.end() || it->last_s < lru->last_s) lru = it;
+                if ((!dk || !dk->protects(it->path)) && (lru == dk_idx.end() || it->last_s < lru->last_s)) lru = it;
             if (lru == dk_idx.end()) return false;
             fprintf(stderr, "[qflash] disk cache: removed %s (%.2f GB, least recently used)\n", lru->path.c_str(), lru->bytes / 1e9);
             const std::string p = lru->path;
@@ -2455,6 +2458,7 @@ struct FE {
         if (sig == c.dk_sig || (!force && ((!eager && t - c.dk_ms < dk_min_ms) || dk->queued() >= 8))) return;
         kvd::Job j;
         j.key = c.id;
+        j.incremental = dk_incremental;
         j.m.fp = dk_fp;
         j.m.steer = dk_steer_id(c.steer);
         j.m.toks = c.toks;
@@ -2486,7 +2490,10 @@ struct FE {
                 states++;
             }
         if (!states) return;
-        const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 + j.m.blobs.size() * (uint64_t)(20 + 16 * ng) + dk_fp.size() + 64;
+        // Reserve the full payload as an upper bound: a changed blob or compaction may require a complete rewrite.
+        const uint64_t need = kvd::data_bytes(j.m) + (uint64_t)n * 4 +
+            j.m.blobs.size() * (uint64_t)(20 + (j.incremental ? 24 : 16) * ng) +
+            dk_fp.size() + j.m.steer.size() + 64 + (j.incremental ? kvd::kDataStart : 0);
         if (!dk_room(need)) {
             if (t - dk_room_log > 60000) {
                 dk_room_log = t;
@@ -2495,15 +2502,31 @@ struct FE {
             }
             return;
         }
-        char name[64];
-        // (the fingerprint in the name: the same text under another configuration is another file, never replaced by this one)
-        snprintf(name, sizeof name, "/%016llx_%d.qfk", (unsigned long long)(kvd::hash_bytes(c.toks.data(), (size_t)n * 4) ^ kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
-                                                                (j.m.steer.empty() ? 0 : kvd::hash_bytes(j.m.steer.data(), j.m.steer.size()))), n);
+        char name[128];
+        // Fingerprint + tokens identify a legacy snapshot; V3 additionally uses a unique stable archive name
+        // so independent conversations with a shared prefix never append into each other's files.
+        const unsigned long long key = (unsigned long long)(kvd::hash_bytes(c.toks.data(), (size_t)n * 4) ^
+            kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
+            (j.m.steer.empty() ? 0 : kvd::hash_bytes(j.m.steer.data(), j.m.steer.size())));
+        snprintf(name, sizeof name, "/%016llx_%d.qfk", key, n);
         j.path = dk_dir + name;
         j.old_path = c.dk_path;
-        // (disk review L1) eager: a write of this conversation still running finishes; this one replaces its file too, so
-        // that file goes when this one is collected even if the conversation is gone by then (its own old_path is c.dk_path)
-        if (eager) {
+        if (j.incremental) {
+            const std::string pending = dk->pending_path(c.id);
+            if (!pending.empty()) j.old_path = pending;
+            bool shared = j.old_path.empty() || dk->protects(j.old_path, c.id);
+            for (const auto& x : convs)
+                if (x.id != c.id && !j.old_path.empty() && x.dk_path == j.old_path) shared = true;
+            if (!shared) {
+                j.path = j.old_path;
+            } else {
+                const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                snprintf(name, sizeof name, "/%016llx_%d_%llx_%d.qfk", key, n, (unsigned long long)stamp, c.id);
+                j.path = dk_dir + name;
+            }
+        } else if (eager) {
+            // Legacy eager writer: a newer job replaces the file of a running job as well.
             std::string rp = dk->running_path(c.id);
             if (!rp.empty()) j.old_path = rp;
         }
@@ -2527,22 +2550,29 @@ struct FE {
                 dk_drop_entry(d.path);
                 DkEnt en;
                 en.path = d.path;
-                en.bytes = d.m.data_off + d.m.total;
+                en.bytes = d.m.file_bytes ? d.m.file_bytes : d.m.data_off + d.m.total;
                 en.last_s = wall_s();
                 en.own = true;
                 en.m = std::move(d.m);
                 dk_used += en.bytes;
                 dk_idx.push_back(std::move(en));
-                // the file it replaces, also when another write came between
-                if (!d.old_path.empty() && d.old_path != d.path) dk_drop(d.old_path);
+                // A restored archive may be referenced by another live conversation. Do not discard its
+                // base merely because one of those conversations diverged and wrote a new archive.
+                auto drop_replaced = [&](const std::string& path) {
+                    if (path.empty() || path == d.path) return;
+                    for (const auto& x : convs) if (x.id != d.key && x.dk_path == path) return;
+                    dk_drop(path);
+                };
+                drop_replaced(d.old_path);
                 if (c) {
-                    if (!c->dk_path.empty() && c->dk_path != d.path) dk_drop(c->dk_path);
+                    drop_replaced(c->dk_path);
                     c->dk_path = d.path;
                 }
                 dk_backoff = 60000;
                 dk_retry_at = 0;
-                fprintf(stderr, "[qflash] disk cache: saved %zu tokens, %.2f GB in %.1f s (%s)\n", dk_idx.back().m.toks.size(),
-                        dk_idx.back().bytes / 1e9, d.ms / 1000.0, d.path.c_str());
+                fprintf(stderr, "[qflash] disk cache: saved %zu tokens, %.2f GB in %.1f s (%s); payload %.2f GB written, %.2f GB reused\n",
+                        dk_idx.back().m.toks.size(), dk_idx.back().bytes / 1e9, d.ms / 1000.0, d.path.c_str(),
+                        d.written_bytes / 1e9, d.reused_bytes / 1e9);
             } else if (!d.cancelled) {
                 if (c) c->dk_sig = 0;
                 dk_retry_at = now_ms() + dk_backoff;
@@ -2811,6 +2841,8 @@ struct FE {
         dk_min = env_int("FLASH_DISK_MIN_TOKENS", dk_min);
         dk_min_ms = env_double("FLASH_DISK_MIN_S", dk_min_ms / 1000.0) * 1000.0;
         dk_eager = env_int("FLASH_DISK_EAGER", 0) != 0;
+        dk_incremental = env_int("FLASH_DISK_INCREMENTAL", 1) != 0;
+        fprintf(stderr, "[qflash] disk cache: %s persistence\n", dk_incremental ? "incremental V3" : "legacy full-file V2");
         if (dk_eager) fprintf(stderr, "[qflash] disk cache: eager (--disk-eager): every conversation is written after each reply once archived\n");
         dk_load_ms = env_double("FLASH_DISK_LOAD_S", dk_load_ms / 1000.0) * 1000.0;
         dk_fp = dk_fingerprint(model);
