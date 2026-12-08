@@ -5362,11 +5362,11 @@ def parse_args(argv=None):
     ap.add_argument("--disk-cache-gb", type=float, default=64)
     ap.add_argument("--persist-idle", type=float, default=60,
                     help="seconds idle before live conversations are saved to the disk cache")
-    ap.add_argument("--disk-eager", action="store_true",
+    ap.add_argument("--disk-eager", action="store_true", default=True,
                     help="with --disk-cache (Qwen3.8-27B / Flash-Next): write each conversation to the disk cache in the "
                          "background right after every finished reply (a kill -9 then keeps the last turn), instead of "
-                         "only at --persist-idle and at shutdown. Off by default: it writes the whole conversation file "
-                         "after every turn (NVMe wear)")
+                         "only at --persist-idle and at shutdown. Enabled by default (whole conversation writes; NVMe wear).")
+    ap.add_argument("--no-disk-eager", dest="disk_eager", action="store_false")
     ap.add_argument("--log-file", default=env_str("QE_LOG_FILE", "auto"),
                     help="persistent log: the server's whole output (also the engine's) is appended to this file with "
                          "a timestamp per line and survives crashes and restarts (auto: "
