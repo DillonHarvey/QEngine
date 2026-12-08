@@ -220,6 +220,73 @@ int main() {
         EXPECT(dn.size() == 1 && !dn[0].ok && !dn[0].cancelled && dn[0].err == ENOENT);
         w.stop();
     }
+    {   // V3: exact reuse, changed payload, interrupted append, torn newest commit, and migration.
+        const std::string q = dir + "/incremental.qfk";
+        Job first = make_job(q, d);
+        first.incremental = true;
+        int err = 0;
+        EXPECT(write_file(first, nullptr, err));
+        EXPECT(first.written_bytes == data_bytes(first.m) && first.reused_bytes == 0);
+        Meta initial;
+        EXPECT(read_header(q, "fp-a", initial) == RD_OK && initial.incremental && initial.generation == 1);
+        auto changed = d;
+        changed[2][0] ^= 1;
+        Job second = make_job(q, changed);
+        second.incremental = true;
+        EXPECT(write_file(second, nullptr, err));
+        EXPECT(second.reused_bytes == d[0].size() + d[1].size() + d[3].size());
+        EXPECT(second.written_bytes == d[2].size());
+        Meta current;
+        EXPECT(read_header(q, "fp-a", current) == RD_OK && current.generation == 2);
+        EXPECT(blob_off(current, 0, 0) == blob_off(initial, 0, 0));
+        EXPECT(blob_off(current, 1, 0) != blob_off(initial, 1, 0));
+        int fd = open(q.c_str(), O_RDONLY);
+        std::vector<char> got(changed[2].size());
+        EXPECT(read_blob(fd, current, 1, 0, got.data()) && got == changed[2]);
+        close(fd);
+        // Unpublished trailing data is ignored on restart.
+        fd = open(q.c_str(), O_WRONLY | O_APPEND);
+        EXPECT(write_all(fd, "interrupted", 11));
+        close(fd);
+        Meta recovered;
+        EXPECT(read_header(q, "fp-a", recovered) == RD_OK && recovered.generation == 2);
+        // A torn latest commit falls back to the previous immutable manifest.
+        patch(q, (long)kSlot0, 1);
+        EXPECT(read_header(q, "fp-a", recovered) == RD_OK && recovered.generation == 1);
+        fd = open(q.c_str(), O_RDONLY);
+        EXPECT(read_blob(fd, recovered, 1, 0, got.data()) && got == d[2]);
+        close(fd);
+        Job third = make_job(q, changed);
+        third.incremental = true;
+        EXPECT(write_file(third, nullptr, err));
+        EXPECT(read_header(q, "fp-a", recovered) == RD_OK && recovered.generation == 2);
+        // A damaged old payload must not be reused even if its manifest hash matches.
+        patch(q, (long)blob_off(recovered, 0, 0), 1);
+        Job repair = make_job(q, changed);
+        repair.incremental = true;
+        EXPECT(write_file(repair, nullptr, err));
+        EXPECT(repair.written_bytes == d[0].size());
+        EXPECT(read_header(q, "fp-a", recovered) == RD_OK && recovered.generation == 3);
+        fd = open(q.c_str(), O_RDONLY);
+        std::vector<char> kv(d[0].size());
+        EXPECT(read_blob(fd, recovered, 0, 0, kv.data()) && kv == d[0]);
+        close(fd);
+        std::atomic<bool> cancel{true};
+        Job cancelled = make_job(q, d);
+        cancelled.incremental = true;
+        EXPECT(!write_file(cancelled, &cancel, err));
+        EXPECT(read_header(q, "fp-a", recovered) == RD_OK && recovered.generation == 3);
+        EXPECT(!exists(q + ".part"));
+        Meta other;
+        EXPECT(read_header(q, "fp-b", other) == RD_OTHER);
+        const std::string legacy = dir + "/migration.qfk";
+        Job old = make_job(legacy, d);
+        EXPECT(write_file(old, nullptr, err));
+        Job upgraded = make_job(legacy, d);
+        upgraded.incremental = true;
+        EXPECT(write_file(upgraded, nullptr, err));
+        EXPECT(read_header(legacy, "fp-a", recovered) == RD_OK && recovered.incremental && recovered.generation == 1);
+    }
     std::string rm = "rm -rf " + dir;
     EXPECT(system(rm.c_str()) == 0);
     printf(fails ? "kv_disk_unit: %d FAILED\n" : "kv_disk_unit: ok\n", fails);
