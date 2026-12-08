@@ -7,6 +7,7 @@ tokenizers==0.22.2
 numpy==2.3.5
 llguidance==1.9.1          # structured output (response_format / json_schema)
 nvidia-ml-py==13.610.43    # GPU stats in the monitoring dashboard (module "pynvml")
+tomlkit==0.13.3           # non-destructive Codex named-profile configuration
 rich==15.0.0               # server/qetop.py terminal monitor
 
 # Vision (--vision 1 only): the ViT encoder runs in PyTorch.
