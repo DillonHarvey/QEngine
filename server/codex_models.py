@@ -1,0 +1,127 @@
+"""Codex model catalog for the checkpoint actually served by QEngine.
+
+Aliases select reasoning presets, never pretend another checkpoint is loaded.
+The normal OpenAI models list remains available to other clients.
+"""
+import copy
+
+EFFORT_DESCRIPTIONS = {
+    "none": "Thinking disabled; fastest direct answers.",
+    "low": "Light reasoning for straightforward tasks.",
+    "medium": "Balanced reasoning for ordinary coding tasks.",
+    "high": "Deeper reasoning for complex tasks.",
+    "xhigh": "Highest native reasoning effort for difficult tasks.",
+    "max": "Maximum native reasoning effort.",
+}
+BASE_INSTRUCTIONS = (
+    "You are a coding assistant running locally through QEngine in Codex. "
+    "Follow the user's task and applicable repository instructions. Inspect the code before editing, "
+    "use the provided tools for file and terminal operations, preserve unrelated changes, "
+    "and verify changes with relevant tests. Report errors and limitations accurately."
+)
+
+
+def model_catalog(model_name, rules, context_window, modalities=("text",)):
+    context = int(context_window)
+    if context <= 0:
+        raise ValueError("model context window must be positive")
+    native = tuple(dict.fromkeys(e for e in rules.levels if e in EFFORT_DESCRIPTIONS and e != "none"))
+    qwen = rules.name.startswith("qwen")
+    levels = (("none",) if qwen else ()) + native
+    if not levels:
+        levels = ("none",)
+    default = "xhigh" if "xhigh" in levels else "high" if "high" in levels else levels[-1]
+    # Keep reasonable room for output, instructions and the summarization prompt.
+    compact = max(1, min(context * 8 // 10, context - min(8192, context // 5)))
+    def entry(slug, name, options, effort, priority, description):
+        return {
+            "slug": slug, "display_name": name, "description": description,
+            "default_reasoning_level": effort,
+            "supported_reasoning_levels": [{"effort": e, "description": EFFORT_DESCRIPTIONS[e]} for e in options],
+            "shell_type": "shell_command", "visibility": "list", "supported_in_api": True,
+            "priority": priority, "availability_nux": None, "upgrade": None,
+            "base_instructions": BASE_INSTRUCTIONS,
+            "model_messages": {"instructions_template": BASE_INSTRUCTIONS},
+            "supports_reasoning_summaries": True,
+            "supports_reasoning_summary_parameter": True,
+            "default_reasoning_summary": "none" if effort == "none" else "auto",
+            "support_verbosity": False, "default_verbosity": None,
+            "apply_patch_tool_type": "freeform", "web_search_tool_type": "text",
+            "truncation_policy": {"mode": "tokens", "limit": min(16384, max(256, context // 16))},
+            "supports_parallel_tool_calls": True, "supports_image_detail_original": False,
+            "context_window": context, "max_context_window": context,
+            "auto_compact_token_limit": compact, "effective_context_window_percent": 95,
+            "experimental_supported_tools": [], "input_modalities": list(modalities),
+            "supports_search_tool": False, "supports_experimental_context": False,
+            "supports_reasoning_effort_updates": True,
+            "additional_speed_tiers": [], "service_tiers": [],
+        }
+    models = [entry(model_name, model_name, levels, default, 0, "Loaded local checkpoint; selectable reasoning.")]
+    aliases = {}
+    if qwen:
+        for i, effort in enumerate(levels, 1):
+            slug = model_name + "-" + ("off" if effort == "none" else effort)
+            aliases[slug] = effort
+            models.append(entry(slug, model_name + " / " + ("Off" if effort == "none" else effort.upper()),
+                                (effort,), effort, i, "Same loaded checkpoint; fixed " + effort + " reasoning."))
+    return {"models": models}, aliases
+
+
+def route_model(body, aliases):
+    """Fixed presets take precedence over stale client reasoning values.
+
+    The flexible base model is unaffected. Return a copy, never mutate caller history.
+    """
+    name = body.get("model")
+    if not isinstance(name, str) or name not in aliases:
+        return body
+    effort = aliases[name]
+    result = dict(body)
+    result["reasoning_effort"] = effort
+    result["enable_thinking"] = effort != "none"
+    result["chat_template_kwargs"] = dict(body.get("chat_template_kwargs") or {},
+                                           reasoning_effort=effort, enable_thinking=effort != "none")
+    if isinstance(body.get("reasoning"), dict):
+        result["reasoning"] = dict(body["reasoning"], effort=effort, enabled=effort != "none")
+    if isinstance(body.get("thinking"), dict):
+        result["thinking"] = dict(body["thinking"], type="disabled" if effort == "none" else "enabled")
+    return result
+
+
+def openai_list(catalog, limits):
+    return {"object": "list", "data": [
+        dict(limits, id=m["slug"], object="model", owned_by="qengine",
+             input_modalities=m["input_modalities"],
+             supported_reasoning_levels=m["supported_reasoning_levels"],
+             default_reasoning_level=m["default_reasoning_level"])
+        for m in catalog["models"]
+    ]}
+
+
+def merge_replica_catalogs(catalogs):
+    """Only advertise entries all responding replicas serve, using their smallest window."""
+    if not catalogs:
+        raise ValueError("no replica catalog")
+    by_slug = [{m["slug"]: m for m in c["models"]} for c in catalogs]
+    models = []
+    for item in catalogs[0]["models"]:
+        slug = item["slug"]
+        if not all(slug in m for m in by_slug):
+            continue
+        other = [m[slug] for m in by_slug]
+        new = copy.deepcopy(item)
+        for field in ("context_window", "max_context_window", "auto_compact_token_limit"):
+            new[field] = min(m[field] for m in other)
+        new["input_modalities"] = [m for m in item["input_modalities"]
+                                   if all(m in x["input_modalities"] for x in other)]
+        new["supported_reasoning_levels"] = [level for level in item["supported_reasoning_levels"]
+                                             if all(any(level["effort"] == l["effort"] for l in x["supported_reasoning_levels"]) for x in other)]
+        options = [l["effort"] for l in new["supported_reasoning_levels"]]
+        if new["default_reasoning_level"] not in options:
+            if not options:
+                continue
+            new["default_reasoning_level"] = options[-1]
+        models.append(new)
+    if not models:
+        raise ValueError("replicas have no common models")
+    return {"models": models}
