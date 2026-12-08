@@ -53,7 +53,8 @@ def model_catalog(model_name, rules, context_window, modalities=("text",)):
             "auto_compact_token_limit": compact, "effective_context_window_percent": 95,
             "experimental_supported_tools": [], "input_modalities": list(modalities),
             "supports_search_tool": False, "supports_experimental_context": False,
-            "supports_reasoning_effort_updates": True,
+            "supports_reasoning_effort_updates": False,  # effort is sent on each ordinary Responses request
+            "tool_mode": "direct", "include_apps_usage_instructions": False,
             "additional_speed_tiers": [], "service_tiers": [],
         }
     models = [entry(model_name, model_name, levels, default, 0, "Loaded local checkpoint; selectable reasoning.")]
