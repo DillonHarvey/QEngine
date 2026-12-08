@@ -9,7 +9,7 @@ class ContentStore:
         self.budget = budget
         if directory:
             os.makedirs(directory, exist_ok=True)
-        self.db = sqlite3.connect(os.path.join(directory, "content.sqlite3") if directory else ":memory:", timeout=1)
+        self.db = sqlite3.connect(os.path.join(directory, "content.sqlite3") if directory else ":memory:", timeout=1, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL, touched INTEGER NOT NULL)")
         self.db.commit()
