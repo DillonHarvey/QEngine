@@ -2389,7 +2389,10 @@ struct FE {
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
     int dk_min = 2048, dk_lock = -1;
     bool dk_eager = false;  // [disk-eager] FLASH_DISK_EAGER=1 (server --disk-eager): a file after every reply, once archived
-    bool dk_incremental = true;  // V3: append new/changed immutable KV blobs, compact occasionally
+    bool dk_incremental = true;  // V3: append changed blobs; V4 stores immutable blocks globally
+    bool dk_shared = true;
+    uint64_t dk_shared_bytes = 0;
+    bool dk_shared_dirty = true;
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
     std::atomic<long long> dk_b{0};
@@ -2400,7 +2403,15 @@ struct FE {
         for (auto& x : dk_idx)
             if (x.own) { n++; b += (long long)x.bytes; }
         dk_n = n;
-        dk_b = b;
+        dk_b = b + (long long)dk_shared_bytes;
+    }
+    bool dk_quiescent() const { return (!dk || dk->queued() == 0) && dk_inflight == 0 && !dk_load; }
+    void dk_refresh_shared(bool gc) {
+        if (gc && !dk_quiescent()) gc = false;
+        const auto scan = kvd::scan_shared_blocks(dk_dir, gc);
+        dk_shared_bytes = scan.bytes;
+        if (gc) dk_shared_dirty = !scan.complete;
+        if (scan.reclaimed) fprintf(stderr, "[qflash] disk cache: reclaimed %.2f GB of orphan shared blocks\n", scan.reclaimed / 1e9);
     }
     bool dk_protected(const std::string& path) const {
         return (dk && dk->protects(path)) || (dk_load && dk_load->path == path);
@@ -2414,13 +2425,14 @@ struct FE {
                 dk_idx.erase(it);
                 break;
             }
-        unlink(path.c_str());
+        if (unlink(path.c_str()) == 0) dk_shared_dirty = true;
     }
     // room for `need` more bytes in the budget and on the disk (the LRU file goes first, also another configuration's), false
     // without deleting anything when even that would not make room
     bool dk_room(uint64_t need, const std::string& keep_path = {}) {
         auto evictable = [&](const std::string& path) { return path != keep_path && !dk_protected(path); };
         if (need > dk_budget) return false;
+        if (dk_shared_dirty && dk_quiescent()) dk_refresh_shared(true);
         auto disk_short = [&](uint64_t extra) {
             struct statvfs v;
             if (statvfs(dk_dir.c_str(), &v) != 0) return false;
@@ -2428,8 +2440,12 @@ struct FE {
         };
         uint64_t files = 0;
         for (auto& x : dk_idx) if (evictable(x.path)) files += x.bytes;
-        if (disk_short(files) || (dk_used + need > dk_budget && dk_used + need - dk_budget > files)) return false;
-        while (dk_used + need > dk_budget || disk_short(0)) {
+        // Shared payloads are accounted once. Only collect them while the entire directory is quiescent.
+        if (dk_quiescent()) files += dk_shared_bytes;
+        if (disk_short(files) || (dk_used + dk_shared_bytes + need > dk_budget &&
+            dk_used + dk_shared_bytes + need - dk_budget > files)) return false;
+        if (!dk_quiescent() && dk_shared_bytes && (dk_used + dk_shared_bytes + need > dk_budget || disk_short(0))) return false;
+        while (dk_used + dk_shared_bytes + need > dk_budget || disk_short(0)) {
             auto lru = dk_idx.end();
             for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
                 if (evictable(it->path) && (lru == dk_idx.end() || it->last_s < lru->last_s)) lru = it;
@@ -2437,6 +2453,7 @@ struct FE {
             fprintf(stderr, "[qflash] disk cache: removed %s (%.2f GB, least recently used)\n", lru->path.c_str(), lru->bytes / 1e9);
             const std::string p = lru->path;
             dk_drop(p);
+            if (dk_shared_dirty && dk_quiescent()) dk_refresh_shared(true);
         }
         dk_count();
         return true;
@@ -2463,6 +2480,7 @@ struct FE {
         kvd::Job j;
         j.key = c.id;
         j.incremental = dk_incremental;
+        j.shared = dk_incremental && dk_shared;
         j.m.fp = dk_fp;
         j.m.steer = dk_steer_id(c.steer);
         j.m.toks = c.toks;
@@ -2545,7 +2563,9 @@ struct FE {
     void dk_reap() {
         if (!dk) return;
         if (dk_load && dk_load->done.load()) dk_commit();
-        for (kvd::Done& d : dk->take_done()) {
+        auto completed = dk->take_done();
+        if (!completed.empty()) dk_shared_dirty = true;
+        for (kvd::Done& d : completed) {
             dk_used -= std::min(dk_used, d.reserved);
             dk_inflight -= std::min(dk_inflight, d.reserved);
             Conv* c = nullptr;
@@ -2586,6 +2606,7 @@ struct FE {
                 dk_backoff = std::min(dk_backoff * 2, 600000.0);
             }
         }
+        if (!completed.empty() || (dk_shared_dirty && dk_quiescent())) dk_refresh_shared(dk_quiescent());
         dk_count();
     }
     // (the index entry only: the file on disk was just replaced)
@@ -2681,9 +2702,13 @@ struct FE {
                 bool ok = true, damaged = false;
                 for (auto& it : p->items) {
                     for (size_t r = 0; ok && r < it.second->p.size(); r++) {
-                        const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
-                        if (!kvd::read_all(p->fd, it.second->p[r], sz, off)) ok = false;
-                        else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
+                        if (p->m.shared && p->m.blobs[it.first].offsets[r] == 0) {
+                            if (!kvd::read_archive_blob(p->path, p->fd, p->m, it.first, (int)r, it.second->p[r])) { ok = false; damaged = true; }
+                        } else {
+                            const uint64_t off = kvd::blob_off(p->m, it.first, (int)r), sz = p->m.blobs[it.first].size[r];
+                            if (!kvd::read_all(p->fd, it.second->p[r], sz, off)) ok = false;
+                            else if (kvd::hash_bytes(it.second->p[r], sz) != p->m.blobs[it.first].hash[r]) { ok = false; damaged = true; }
+                        }
                     }
                 }
 #ifdef POSIX_FADV_DONTNEED
@@ -2848,7 +2873,8 @@ struct FE {
         dk_min_ms = env_double("FLASH_DISK_MIN_S", dk_min_ms / 1000.0) * 1000.0;
         dk_eager = env_int("FLASH_DISK_EAGER", 0) != 0;
         dk_incremental = env_int("FLASH_DISK_INCREMENTAL", 1) != 0;
-        fprintf(stderr, "[qflash] disk cache: %s persistence\n", dk_incremental ? "incremental V3" : "legacy full-file V2");
+        dk_shared = dk_incremental && env_int("FLASH_DISK_SHARED", 1) != 0;
+        fprintf(stderr, "[qflash] disk cache: %s persistence\n", dk_shared ? "shared-block V4" : dk_incremental ? "incremental V3" : "legacy full-file V2");
         if (dk_eager) fprintf(stderr, "[qflash] disk cache: eager (--disk-eager): every conversation is written after each reply once archived\n");
         dk_load_ms = env_double("FLASH_DISK_LOAD_S", dk_load_ms / 1000.0) * 1000.0;
         dk_fp = dk_fingerprint(model);
@@ -2883,6 +2909,7 @@ struct FE {
             }
             closedir(d);
         }
+        dk_refresh_shared(true);
         dk_room(0);
         dk_count();
 #ifndef _WIN32  // [win] no SIGXFSZ (the UCRT's signal() aborts on an unknown signal number)
