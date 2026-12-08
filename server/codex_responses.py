@@ -30,6 +30,7 @@ def translate(body, history=(), content_store=None):
     if body.get("instructions"):
         messages.append({"role": "system", "content": body["instructions"]})
     messages.extend(copy.deepcopy(history))
+    pending_reasoning = []
     items = body.get("input", [])
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
@@ -38,6 +39,10 @@ def translate(body, history=(), content_store=None):
     for item in items:
         kind = item.get("type", "message")
         if kind == "reasoning":
+            # Public replay text only; encrypted reasoning is opaque and must not be decoded.
+            for part in item.get("content") or []:
+                if part.get("type") == "reasoning_text" and isinstance(part.get("text"), str):
+                    pending_reasoning.append(part["text"])
             continue
         if kind in ("function_call", "custom_tool_call"):
             cid = item.get("call_id")
@@ -51,6 +56,9 @@ def translate(body, history=(), content_store=None):
                 messages[-1]["tool_calls"].append(call)
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+            if pending_reasoning:
+                messages[-1]["reasoning_content"] = "\n".join(pending_reasoning)
+                pending_reasoning.clear()
         elif kind in ("function_call_output", "custom_tool_call_output"):
             cid = item.get("call_id")
             if not isinstance(cid, str) or not cid:
@@ -73,7 +81,14 @@ def translate(body, history=(), content_store=None):
                     else:
                         raise ValueError("unsupported content type: " + str(p.get("type")))
                 content = parts
-            messages.append({"role": item.get("role", "user"), "content": remember_text(content)})
+            role = item.get("role", "user")
+            if role not in ("user", "assistant", "system", "developer"):
+                raise ValueError("unsupported message role")
+            message = {"role": role, "content": remember_text(content)}
+            if role == "assistant" and pending_reasoning:
+                message["reasoning_content"] = "\n".join(pending_reasoning)
+            pending_reasoning.clear()
+            messages.append(message)
         else:
             raise ValueError("unsupported input item: " + str(kind))
     tools, custom = [], set()
@@ -99,7 +114,7 @@ def translate(body, history=(), content_store=None):
             raise ValueError("required tool set includes unsupported types: " + str(skipped))
         log.warning("Ignoring unsupported optional tools: %s", skipped)
     out = {"messages": messages, "tools": tools, "stream": bool(body.get("stream")), "model": body.get("model")}
-    for k in ("temperature", "top_p", "metadata"):
+    for k in ("temperature", "top_p", "metadata", "cache_prompt"):
         if k in body:
             out[k] = body[k]
     if "max_output_tokens" in body:
@@ -107,13 +122,22 @@ def translate(body, history=(), content_store=None):
     if isinstance(body.get("reasoning"), dict) and body["reasoning"].get("effort"):
         out["reasoning_effort"] = body["reasoning"]["effort"]
     choice = body.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+        allowed = choice.get("tools", [])
+        allowed_names = {t.get("name") for t in allowed if t.get("type") in ("function", "custom")}
+        if not allowed_names or not allowed_names.issubset(names):
+            raise ValueError("allowed tool set contains unavailable tools")
+        out["tools"] = [t for t in tools if t["function"]["name"] in allowed_names]
+        choice = choice.get("mode", "auto")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom"):
             raise ValueError("unsupported tool_choice")
         if choice.get("name") not in names:
             raise ValueError("selected tool is unavailable")
         choice = {"type": "function", "function": {"name": choice["name"]}}
-    if choice == "required" and not tools:
+    if choice not in (None, "auto", "none", "required") and not isinstance(choice, dict):
+        raise ValueError("unsupported tool_choice")
+    if choice == "required" and not out["tools"]:
         raise ValueError("required tool set is empty")
     if choice is not None:
         out["tool_choice"] = choice
@@ -209,7 +233,12 @@ def install_responses(app, chat, model_name, cache_dir=None):
         if isinstance(result, JSONResponse):
             return result
         rid = "resp_" + uuid.uuid4().hex
-        base = {"id": rid, "object": "response", "created_at": int(time.time()), "model": body.get("model") or model_name, "status": "in_progress", "output": [], "error": None, "incomplete_details": None}
+        base = {"id": rid, "object": "response", "created_at": int(time.time()), "model": body.get("model") or model_name, "status": "in_progress", "output": [], "error": None, "incomplete_details": None,
+                "previous_response_id": body.get("previous_response_id"), "instructions": body.get("instructions"),
+                "tools": body.get("tools", []), "tool_choice": body.get("tool_choice", "auto"),
+                "parallel_tool_calls": body.get("parallel_tool_calls", True), "store": body.get("store", True),
+                "metadata": body.get("metadata") or {}, "reasoning": body.get("reasoning"), "usage": None,
+                "max_output_tokens": body.get("max_output_tokens"), "temperature": body.get("temperature"), "top_p": body.get("top_p") }
         def call_item(call):
             f = call["function"]
             item = {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": call["id"], "name": f["name"], "arguments": f["arguments"], "status": "completed"}
