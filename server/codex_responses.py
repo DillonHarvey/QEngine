@@ -1,0 +1,183 @@
+"""Responses protocol adapter for the existing chat generation path."""
+import json
+import time
+import uuid
+from fastapi import Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+def error(message, param=None):
+    return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
+
+def translate(body):
+    messages = []
+    if body.get("instructions"):
+        messages.append({"role": "system", "content": body["instructions"]})
+    items = body.get("input", [])
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    if not isinstance(items, list):
+        raise ValueError("input must be text or an array")
+    for item in items:
+        kind = item.get("type", "message")
+        if kind == "reasoning":
+            continue
+        if kind in ("function_call", "custom_tool_call"):
+            cid = item.get("call_id") or item.get("id")
+            if not isinstance(cid, str) or not cid:
+                raise ValueError("function call requires call_id")
+            args = item.get("arguments", json.dumps({"input": item.get("input", "")}))
+            call = {"id": cid, "type": "function", "function": {"name": item["name"], "arguments": args}}
+            if messages and messages[-1].get("tool_calls"):
+                messages[-1]["tool_calls"].append(call)
+            else:
+                messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            cid = item.get("call_id")
+            if not isinstance(cid, str) or not cid:
+                raise ValueError("tool output requires call_id")
+            val = item.get("output", "")
+            messages.append({"role": "tool", "tool_call_id": cid, "content": val if isinstance(val, str) else json.dumps(val)})
+        elif kind == "message":
+            content = item.get("content", "")
+            if isinstance(content, list):
+                parts = []
+                for p in content:
+                    if p.get("type") in ("input_text", "output_text", "text"):
+                        parts.append({"type": "text", "text": p.get("text", "")})
+                    elif p.get("type") == "input_image":
+                        parts.append({"type": "image_url", "image_url": {"url": p["image_url"]}})
+                    else:
+                        raise ValueError("unsupported content type: " + str(p.get("type")))
+                content = parts
+            messages.append({"role": item.get("role", "user"), "content": content})
+        else:
+            raise ValueError("unsupported input item: " + str(kind))
+    tools, custom = [], set()
+    for tool in body.get("tools", []):
+        kind = tool.get("type")
+        if kind == "function":
+            tools.append({"type": "function", "function": {k: tool[k] for k in ("name", "description", "parameters") if k in tool}})
+        elif kind == "custom":
+            name = tool["name"]
+            custom.add(name)
+            tools.append({"type": "function", "function": {"name": name, "description": tool.get("description", ""), "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}}})
+        else:
+            raise ValueError("unsupported tool type: " + str(kind))
+    out = {"messages": messages, "tools": tools, "stream": bool(body.get("stream")), "model": body.get("model")}
+    for k in ("temperature", "top_p", "metadata"):
+        if k in body:
+            out[k] = body[k]
+    if "max_output_tokens" in body:
+        out["max_tokens"] = body["max_output_tokens"]
+    if isinstance(body.get("reasoning"), dict) and body["reasoning"].get("effort"):
+        out["reasoning_effort"] = body["reasoning"]["effort"]
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        if choice.get("type") not in ("function", "custom"):
+            raise ValueError("unsupported tool_choice")
+        choice = {"type": "function", "function": {"name": choice["name"]}}
+    if choice is not None:
+        out["tool_choice"] = choice
+    return out, custom
+
+def install_responses(app, chat, model_name):
+    @app.post("/v1/responses")
+    async def responses(req: Request):
+        try:
+            body = await req.json()
+            if body.get("previous_response_id"):
+                return error("previous_response_id is not implemented; replay input items", "previous_response_id")
+            translated, custom = translate(body)
+        except (ValueError, KeyError, TypeError, AttributeError) as ex:
+            return error(str(ex), "input")
+        payload = json.dumps(translated).encode()
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+        proxy = Request(req.scope, receive)
+        proxy._json = translated
+        proxy._receive = req.receive
+        result = await chat(proxy)
+        if isinstance(result, JSONResponse):
+            return result
+        rid = "resp_" + uuid.uuid4().hex
+        base = {"id": rid, "object": "response", "created_at": int(time.time()), "model": body.get("model") or model_name, "status": "in_progress", "output": [], "error": None, "incomplete_details": None}
+        def call_item(call):
+            f = call["function"]
+            item = {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": call["id"], "name": f["name"], "arguments": f["arguments"], "status": "completed"}
+            if f["name"] in custom:
+                args = json.loads(f["arguments"])
+                item.update(type="custom_tool_call", input=args["input"])
+                item.pop("arguments")
+            return item
+        def usage(u):
+            return {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
+        def message(content):
+            return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
+        if not isinstance(result, StreamingResponse):
+            msg = result["choices"][0]["message"]
+            output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
+            return dict(base, status="completed", output=output, usage=usage(result.get("usage", {})))
+        async def events():
+            seq = 0
+            def event(kind, **fields):
+                nonlocal seq
+                data = dict(type=kind, sequence_number=seq, **fields)
+                seq += 1
+                return "event: " + kind + "\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+            yield event("response.created", response=base)
+            yield event("response.in_progress", response=base)
+            output, text, calls, u = [], "", [], {}
+            mid = None
+            finished = False
+            try:
+                async for chunk in result.body_iterator:
+                    if isinstance(chunk, bytes):
+                        chunk = chunk.decode()
+                    if chunk.startswith(":"):
+                        yield chunk
+                        continue
+                    for line in chunk.splitlines():
+                        if not line.startswith("data: "):
+                            continue
+                        raw = line[6:]
+                        if raw == "[DONE]":
+                            finished = True
+                            continue
+                        data = json.loads(raw)
+                        if "error" in data:
+                            raise RuntimeError(data["error"].get("message", "generation error"))
+                        u = data.get("usage", u)
+                        for c in data.get("choices", []):
+                            delta = c.get("delta", {})
+                            if delta.get("content"):
+                                if mid is None:
+                                    mid = message("")
+                                    yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
+                                    yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                                text += delta["content"]
+                                yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=delta["content"])
+                            calls.extend(delta.get("tool_calls", []))
+                if not finished:
+                    raise RuntimeError("generation stream ended prematurely")
+                if mid is not None:
+                    mid["content"][0]["text"] = text
+                    yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
+                    yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                    yield event("response.output_item.done", output_index=0, item=mid)
+                    output.append(mid)
+                for call in calls:
+                    item = call_item(call)
+                    i = len(output)
+                    field = "input" if item["type"] == "custom_tool_call" else "arguments"
+                    yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress", **{field: ""}))
+                    prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
+                    yield event(prefix + ".delta", item_id=item["id"], output_index=i, delta=item[field])
+                    yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
+                    yield event("response.output_item.done", output_index=i, item=item)
+                    output.append(item)
+                yield event("response.completed", response=dict(base, status="completed", output=output, usage=usage(u)))
+            except Exception as ex:
+                yield event("response.failed", response=dict(base, status="failed", error={"code": "server_error", "message": str(ex)}))
+            finally:
+                await result.body_iterator.aclose()
+        return StreamingResponse(events(), media_type="text/event-stream")
