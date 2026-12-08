@@ -83,7 +83,16 @@ def translate(body, history=()):
         out["tool_choice"] = choice
     return out, custom
 
-def install_responses(app, chat, model_name):
+def install_responses(app, chat, model_name, cache_dir=None):
+    durable = None
+    if cache_dir:
+        try:
+            from codex_response_store import ResponseStore
+            durable = ResponseStore(cache_dir, model_name)
+        except (OSError, ValueError, RuntimeError, __import__('sqlite3').Error) as ex:
+            print(f'response disk history disabled: {ex}', flush=True)
+    def lookup(rid):
+        return records.get(rid) or (durable.get(rid) if durable is not None else None)
     records = OrderedDict()
     record_bytes = 0
     def save(body, translated, response, assistant):
@@ -97,6 +106,8 @@ def install_responses(app, chat, model_name):
         size = len(json.dumps([history, response]).encode("utf-8"))
         if size > 128 * 1024 * 1024:
             return
+        if durable is not None:
+            durable.put(response["id"], history, response)
         records[response["id"]] = (history, response, size)
         record_bytes += size
         while len(records) > 256 or record_bytes > 128 * 1024 * 1024:
@@ -105,18 +116,20 @@ def install_responses(app, chat, model_name):
 
     @app.get("/v1/responses/{response_id}")
     async def retrieve(response_id: str):
-        if response_id not in records:
+        record = lookup(response_id)
+        if record is None:
             return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error", "code": "response_not_found"}}, status_code=404)
-        return records[response_id][1]
+        return record[1]
 
     @app.post("/v1/responses")
     async def responses(req: Request):
         try:
             body = await req.json()
             previous = body.get("previous_response_id")
-            if previous and previous not in records:
+            record = lookup(previous) if previous else None
+            if previous and record is None:
                 return error("previous response not found; replay input items", "previous_response_id")
-            translated, custom = translate(body, records[previous][0] if previous else ())
+            translated, custom = translate(body, record[0] if record else ())
         except (ValueError, KeyError, TypeError, AttributeError) as ex:
             return error(str(ex), "input")
         class TranslatedRequest(Request):
