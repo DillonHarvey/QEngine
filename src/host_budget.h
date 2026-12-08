@@ -68,6 +68,8 @@ struct In {
     // Flash-Next FLASH_KV=ram: the pool in host RAM (bytes; 0: KV in VRAM). want: the pool asked for (FLASH_KV_RAM_TOKENS,
     // at least one window); seats: FLASH_MAX_SEQS x the window; one: one window (the floor). tok: bytes per token
     double kv_want = 0, kv_seats = 0, kv_one = 0, kv_tok = 13520;
+    // Hybrid live overflow leaves this much room for archive/checkpoint staging when possible.
+    double kv_aux_reserve = 0;
     // [win-pin-cap] host memory the GPUs may map, per card (bytes; 0: no such limit, Linux). Under WDDM every pinned +
     // mapped (portable) buffer is mapped into each card of the process, and the cards' mappings together stop at about the
     // adapters' non-local (system memory) budget: past it cudaHostRegister / the next driver call fail with out of memory
@@ -164,7 +166,8 @@ inline Out plan(const In& in) {
     double kv = 0;
     // 2'. FLASH_KV=ram: the n-gram table and the KV pool, both pinned at start, fit min(room, free now above the margin)
     if (kvr) {
-        const double fb = std::min(r, rn);
+        const double aux = std::max(0.0, in.kv_aux_reserve);
+        const double fb = aux > 0 ? std::min({r_ram - mnow - aux, rc - aux, rn - aux}) : std::min(r, rn);
         const double kw = in.kv_want, k1 = std::min(kw, in.kv_one), ks = std::clamp(in.kv_seats, k1, kw);
         const bool ng_auto = in.ngram_user < 0;
         bool ngp = in.ngram > 0 && in.ngram_user != 0;
@@ -181,7 +184,9 @@ inline Out plan(const In& in) {
                             " free after the experts (room and MemAvailable - margin); read from the page cache instead (staged rows)");
             // the pool as large as fits again, next to the page cache's share for the table's hot rows (12 GB); that share is
             // host RAM, not pinned: it does not come out of what the cards may map (ws3_review #4; no cap: fb - 12 GB)
-            kv = std::clamp(std::floor(std::min(std::min(r_ram, rn) - 12 * GB, rc) / in.kv_tok) * in.kv_tok, k1, kw);
+            const double mapped_room = aux > 0 ? std::min({r_ram - mnow - aux - 12 * GB, rn - aux - 12 * GB, rc - aux})
+                                               : std::min(std::min(r_ram, rn) - 12 * GB, rc);
+            kv = std::clamp(std::floor(mapped_room / in.kv_tok) * in.kv_tok, k1, kw);
         }
         if (kv < kw) {
             o.reduced = true;
