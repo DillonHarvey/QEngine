@@ -24,6 +24,12 @@ def json_arguments(raw):
     def invalid_constant(_):
         raise ValueError("Nonfinite JSON argument.")
 
+    def checked_int(literal):
+        try:
+            return int(literal)
+        except ValueError:
+            raise ValueError("JSON integer exceeds the supported digit limit.") from None
+
     def finite_float(literal):
         value = float(literal)
         if not math.isfinite(value):
@@ -33,7 +39,8 @@ def json_arguments(raw):
     if not isinstance(raw, str):
         raise ValueError("Tool arguments must be serialized JSON.")
     try:
-        args = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant, parse_float=finite_float)
+        args = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant,
+                          parse_float=finite_float, parse_int=checked_int)
     except (json.JSONDecodeError, RecursionError):
         raise ValueError("Tool arguments are not valid JSON.") from None
     if not isinstance(args, dict):

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from codex_code_mode import normalize_code_mode_calls
 from codex_responses import install_responses, translate
-from codex_tool_protocol import ToolRegistry, wire_name
+from codex_tool_protocol import ToolRegistry, json_arguments, wire_name
 
 
 SHELL = """### `exec_command`
@@ -130,6 +130,13 @@ class NativeProtocolTests(unittest.TestCase):
             "$defs": {"pair": {"type": "array", "minItems": 2, "items": {"enum": ["allowed"]}}},
             "properties": {"data": {"$ref": "#/$defs/pair"}}, "required": ["data"],
             "additionalProperties": False}}
+        for raw in ('{"number":1e99999}', '{"number":NaN}'):
+            with self.assertRaisesRegex(ValueError, "Nonfinite"):
+                json_arguments(raw)
+        digits = sys.get_int_max_str_digits()
+        if digits:
+            with self.assertRaisesRegex(ValueError, "supported digit limit"):
+                json_arguments('{"number":' + "9" * (digits + 1) + '}')
         reg = self.translate_tools([nested])[1]
         reg.validate_call(call("pick", {"data": ["allowed", "allowed"]}))
         for args in ({}, {"data": ["secret"]}, {"data": [], "secret": True}):
