@@ -10,11 +10,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
 from codex_models import model_catalog, route_model, openai_list, merge_replica_catalogs
-from codex_profile import install_profile, local_base
+from codex_profile import install_local_windows_profile, install_profile, local_base
 from think_budget import QWEN4_RULES, QWEN_RULES
 from codex_responses import install_responses
 
 class CatalogTests(unittest.TestCase):
+    def test_windows_native_launcher_only_writes_local_qwen_endpoint(self):
+        catalog, _ = model_catalog("q", QWEN4_RULES, 1048576)
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"CODEX_HOME": d}):
+            profile = Path(d) / "qwen.config.toml"
+            for host, port in (("0.0.0.0", 8080), ("127.0.0.1", 9227)):
+                install_local_windows_profile(catalog, host, port)
+                self.assertFalse(profile.exists())
+            with patch.dict(os.environ, {"QENGINE_CODEX_AUTO_PROFILE": "0"}):
+                install_local_windows_profile(catalog, "localhost", 8080)
+                self.assertFalse(profile.exists())
+            install_local_windows_profile(catalog, "::1", 8080)
+            provider = tomllib.loads(profile.read_text())["model_providers"]["qengine_local"]
+            self.assertEqual(provider["base_url"], "http://[::1]:8080/v1")
+
     def test_compact_tool_mode_defaults_and_explicit_override(self):
         with patch.dict(os.environ, {}, clear=True):
             for rules in (QWEN4_RULES, QWEN_RULES):
@@ -67,6 +81,27 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(m["auto_compact_token_limit"] < 1048576 for m in c["models"]))
         self.assertEqual(aliases["qwen4-off"], "none")
         self.assertFalse(c["models"][0]["supports_reasoning_effort_updates"])
+
+    def test_refresh_keeps_valid_selection_and_provider_options(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            catalog, _ = model_catalog("test-qwen", QWEN4_RULES, 1048576)
+            (home / "qwen.config.toml").write_text(
+                'model = "test-qwen-low"\nmodel_reasoning_summary = "detailed"\n'
+                'hide_agent_reasoning = true\n[model_providers.qengine_local]\n'
+                'stream_idle_timeout_ms = 170000\nrequest_max_retries = 2\n')
+            _, path = install_profile(catalog, home)
+            first = path.read_bytes()
+            install_profile(catalog, home)
+            self.assertEqual(path.read_bytes(), first)
+            data = tomllib.loads(first.decode())
+            self.assertEqual(data["model"], "test-qwen-low")
+            self.assertEqual(data["model_reasoning_effort"], "low")
+            self.assertEqual(data["model_reasoning_summary"], "detailed")
+            self.assertTrue(data["hide_agent_reasoning"])
+            provider = data["model_providers"]["qengine_local"]
+            self.assertEqual(provider["request_max_retries"], 2)
+            self.assertEqual(provider["stream_idle_timeout_ms"], 170000)
 
     def test_qwen38_and_openai_list(self):
         c, aliases = model_catalog("qwen38", QWEN_RULES, 262144)

@@ -111,19 +111,25 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
             if key not in profile:
                 profile.add(key, copy.deepcopy(value))
 
+    # Keep a user's selected alias if the current checkpoint still serves it.
+    selected = next((m for m in models if m["slug"] == profile.get("model")), primary)
+    efforts = {level["effort"] for level in selected["supported_reasoning_levels"]}
+    for key in ("model_reasoning_effort", "plan_mode_reasoning_effort"):
+        if profile.get(key) not in efforts:
+            profile[key] = selected["default_reasoning_level"]
     for key, value in {
-        "model": primary["slug"],
+        "model": selected["slug"],
         "model_provider": PROVIDER,
-        "model_reasoning_effort": primary["default_reasoning_level"],
-        "plan_mode_reasoning_effort": primary["default_reasoning_level"],
-        "model_reasoning_summary": "auto",
-        "hide_agent_reasoning": False,
         "model_context_window": primary["context_window"],
         "model_auto_compact_token_limit": primary["auto_compact_token_limit"],
         "model_catalog_json": catalog_path.as_posix(),
         "web_search": "disabled",
     }.items():
         profile[key] = value
+    if "model_reasoning_summary" not in profile:
+        profile["model_reasoning_summary"] = "auto"
+    if "hide_agent_reasoning" not in profile:
+        profile["hide_agent_reasoning"] = False
 
     # Scope Code Mode to Qwen, not the global config. The catalog is authoritative.
     mode = primary.get("tool_mode", "direct")
@@ -146,16 +152,18 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
 
     if "model_providers" not in profile:
         profile["model_providers"] = tomlkit.table()
-    provider = tomlkit.table()
+    if PROVIDER not in profile["model_providers"]:
+        profile["model_providers"][PROVIDER] = tomlkit.table()
+    provider = profile["model_providers"][PROVIDER]
     provider.update({
         "name": "QEngine (local Qwen)",
         "base_url": base,
         "wire_api": "responses",
         "requires_openai_auth": False,
         "supports_websockets": False,
-        "stream_idle_timeout_ms": 900000,
     })
-    profile["model_providers"][PROVIDER] = provider
+    if "stream_idle_timeout_ms" not in provider:
+        provider["stream_idle_timeout_ms"] = 900000
 
     profile_text = tomlkit.dumps(profile)
     tomlkit.parse(profile_text)
@@ -185,6 +193,20 @@ def refresh(base, home):
         print("[Codex] CLI not found on PATH. Install it separately before using the profile.", flush=True)
 
 
+def install_local_windows_profile(catalog, host, port):
+    """Refresh the personal launcher endpoint, excluding swap workers on ephemeral ports."""
+    if (host not in {"127.0.0.1", "localhost", "::1"} or port != 8080
+            or os.environ.get("QENGINE_CODEX_AUTO_PROFILE", "1") == "0"):
+        return
+    try:
+        home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+        address = "[::1]" if host == "::1" else host
+        _, path = install_profile(catalog, home, f"http://{address}:{port}/v1")
+        print(f"[Codex] Local model catalog and profile ready: {path}", flush=True)
+    except (OSError, ValueError, TypeError, tomlkit.exceptions.TOMLKitError) as exc:
+        print(f"[Codex] Local profile refresh failed: {exc}", file=sys.stderr, flush=True)
+
+
 def launch_server(base, home, server_args, wait_seconds):
     u = urllib.parse.urlsplit(base)
     # Do not accidentally configure a profile from an unrelated server already on this port.
@@ -194,7 +216,9 @@ def launch_server(base, home, server_args, wait_seconds):
     except OSError:
         pass
     app = Path(__file__).resolve().with_name("app.py")
-    child = subprocess.Popen([sys.executable, str(app), *server_args])
+    # The supervisor owns this refresh (possibly for a custom --home).
+    child = subprocess.Popen([sys.executable, str(app), *server_args],
+                             env=dict(os.environ, QENGINE_CODEX_AUTO_PROFILE="0"))
     deadline = time.monotonic() + wait_seconds
     last = None
     try:
