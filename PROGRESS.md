@@ -160,3 +160,7 @@ Added a bounded connection-local rendered-prefix memo after authoritative templa
 ### Summary scheduling and engine telemetry
 
 Stored background enrichment waits for a quiet foreground interval and is cancelled when a new Responses request arrives. Automatic ephemeral tool turns keep the immediate validated action summary. Added independent timings and token counters for model-generated summaries and blocking summaries. Numeric-only /v1/codex/performance reports per-worker scheduler, KV, eviction and GPU counters; the router gathers ready worker snapshots. No model/slot policy is changed by sampling telemetry.
+
+### Real-inference workload and concurrency benchmark
+
+Added tests/codex_benchmark_workload.py and docs/codex-performance.md. Default suite runs 50 consecutive fixture calls per transport plus the 1/4/8/16-agent matrix. Uses persistent HTTP full replay, WebSocket full replay and WebSocket delta, validates exact step/receipt and call IDs, retains no real command execution, and reports warm continuation latency separately from initial priming. Reports include physical and logical token accounting, latency percentiles, wire bytes, summary costs, sampled peaks and native cache eviction deltas. CPU regression exercises the client over real network sockets with scripted inference. The live model workload, heavy-load eviction and actual CLI agent throughput still need measurement on the user's server.
