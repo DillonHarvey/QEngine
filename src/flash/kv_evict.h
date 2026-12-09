@@ -208,6 +208,48 @@ void cut(C& c, int n) {
     c.ck.erase(std::remove_if(c.ck.begin(), c.ck.end(), [&](const auto& x) { return x->pos > n; }), c.ck.end());
     if (c.end && c.end->pos > n) c.end = nullptr;
 }
+// A rejected reply can keep only a committed recurrent checkpoint within the original input.
+// Pending end states may contain deferred speculative rows, so they cannot certify this boundary.
+template <class C>
+int committed_prefix_pos(const C& c, int limit) {
+    int pos = 0;
+    auto consider = [&](const auto& s) {
+        if (s && !s->pend && s->pos > pos && s->pos <= limit) pos = s->pos;
+    };
+    consider(c.end);
+    for (const auto& s : c.ck) consider(s);
+    return pos;
+}
+// The caller has already drained the slot and copied only input rows (or holds an archived copy).
+// Bound token identity and KV coverage; keep an end state only from a committed checkpoint.
+// Shared segment payloads may extend beyond kv_n, as with fork_from; they are not addressable there.
+// hist may alias c.toks when dropping an already archived parked request.
+template <class C>
+int retain_committed_prefix(C& c, const std::vector<int>& hist, int limit) {
+    const int bound = std::min({limit, c.kv_n, (int)hist.size()});
+    const int pos = committed_prefix_pos(c, bound);
+    if (pos <= 0) {
+        cut(c, 0);
+        c.toks.clear();
+        c.end = nullptr;
+        c.ck.clear();
+        return 0;
+    }
+    auto end = c.end;
+    if (!end || end->pend || end->pos != pos) {
+        end.reset();
+        for (const auto& s : c.ck)
+            if (s && !s->pend && s->pos == pos) { end = s; break; }
+    }
+    cut(c, pos);
+    c.ck.erase(std::remove_if(c.ck.begin(), c.ck.end(),
+        [](const auto& s) { return s->pend || s->pos <= 0; }), c.ck.end());
+    c.end = end;
+    if (&hist == &c.toks) c.toks.resize(pos);
+    else c.toks.assign(hist.begin(), hist.begin() + pos);
+    return pos;
+}
+
 // d: a new conversation branching off `from` at L (it shares the blobs; a segment may reach past L, kv_n bounds it)
 template <class C>
 void fork_from(C& d, const C& from, const int* ids, int L) {

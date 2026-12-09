@@ -41,7 +41,8 @@ int qe_spec_step(void* e, int* out);
 int qe_last_reused(void* e);  // prompt tokens taken from cache by the last start
 int qe_last_slot(void* e);    // slot of the last start / start_finish
 void qe_release(void* e, int slot);  // generation over; its tokens stay cached for the next turn
-void qe_discard_reply(void* e, int slot);  // optional: abandon incomplete/failed reply, preserve independent prefixes
+void qe_discard_reply(void* e, int slot);  // optional: abandon failed reply; hard invalidation
+void qe_discard_reply_keep_prompt(void* e, int slot, int prompt_rows);  // optional: archive committed original input only
 void qe_prefill_cancel(void* e, int slot);  // optional: the client of the slot's prompt in flight left; qe_release follows
 
 // ======================================================= TIER 1: single functions (each optional)
@@ -63,6 +64,7 @@ void qe_protect_ids(void* e, const int* ids, int n);  // [ink-archprot] the prom
 int qe_park(void* e, int slot);
 int qe_unpark(void* e, int h, int k, int* extra);
 void qe_park_drop(void* e, int h);
+void qe_park_drop_keep_prompt(void* e, int h, int prompt_rows);  // optional: cancel parked reply, keep committed input only
 int qe_num_parked(void* e);
 void qe_set_limit(void* e, int slot, int tokens);  // reply ends after `tokens` more tokens: verify only drafts that fit
 double qe_warmup(void* e, int modes);        // pre-build graphs (bit0 greedy, bit1 sampling); seconds

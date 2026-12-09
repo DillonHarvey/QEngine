@@ -2580,13 +2580,13 @@ class Generator:
             if parked:  # [q27-park-c] resume parked replies (oldest first) while a decode seat is free
                 if self.stopping:
                     for j in parked:
-                        e.park_drop(j.park_h)
+                        j.drop_parked_prompt(e)
                         j.slot = -1
                         j.fail(SequenceFault("server is shutting down"))
                     parked = []
                 else:
                     for j in [j for j in parked if j.cancelled()]:  # client gone: no resume just to release (review L4)
-                        e.park_drop(j.park_h)
+                        j.drop_parked_prompt(e)
                         parked.remove(j)
                         j.slot = -1
                         j.fail(Cancelled("cancelled while parked"))
@@ -3808,6 +3808,23 @@ class Job:
         except Exception as ex:
             print(f"Codex KV retention skipped: {type(ex).__name__}", flush=True)
 
+    def discard_prompt(self, engine, retain_input):
+        # Only the native engine can certify the committed input state. Never substitute
+        # ordinary release for a rejected branch on a backend offering hard discard.
+        keep = getattr(engine, "discard_reply_keep_prompt", None)
+        if retain_input and keep is not None and not getattr(self.ids, "mm", None):
+            keep(self.slot, len(self.ids))
+        else:
+            engine.discard_reply(self.slot)
+        self.gen.cur_slot = -1
+
+    def drop_parked_prompt(self, engine):
+        keep = getattr(engine, "park_drop_keep_prompt", None)
+        if self.p.get("codex_response") and keep is not None and not getattr(self.ids, "mm", None):
+            keep(self.park_h, len(self.ids))
+        else:
+            engine.park_drop(self.park_h)
+
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
         if not self.finished and (self.cancelled() or self.gen.stopping):
@@ -3911,8 +3928,7 @@ class Job:
             self.done.set()
             engine = self.gen.engine
             if discard and hasattr(engine, "discard_reply"):
-                engine.discard_reply(self.slot)
-                self.gen.cur_slot = -1
+                self.discard_prompt(engine, retain_input=True)
             else:
                 engine.release(self.slot)
                 if not discard and not self.cancelled() and self.finish == "stop":
@@ -3928,8 +3944,9 @@ class Job:
             try:
                 engine = self.gen.engine
                 if self.p.get("codex_response") and hasattr(engine, "discard_reply"):
-                    engine.discard_reply(self.slot)
-                    self.gen.cur_slot = -1
+                    # Cancellation is not a numerical/engine failure. Unknown exceptions retain
+                    # the old hard-discard behavior; native fault handling takes precedence.
+                    self.discard_prompt(engine, retain_input=isinstance(ex, Cancelled))
                 else:
                     engine.release(self.slot)
             except Exception:

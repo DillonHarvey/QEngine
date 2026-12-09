@@ -168,3 +168,17 @@ Added tests/codex_benchmark_workload.py and docs/codex-performance.md. Default s
 ### Real Codex sustained workload
 
 Added a separate real-CLI benchmark with one isolated profile and private MCP challenge per agent. Each challenge step verifies the preceding receipt, and the disposable Codex rollout verifies distinct replay identities for every accepted result. This complements the deterministic direct Responses workload; it measures native host and client execution and is explicitly not a parent/child subagent benchmark. Added pinned CLI interoperability coverage on both OSs; full 50-step live-model and concurrent hardware runs are outstanding.
+
+## Rejected Codex replies: input-only KV retention
+
+The uploaded 9 December live diagnostic showed 29 input tokens, a 16-token
+length-limited reply, then zero reuse on an exact independent session. The
+old discard path forgot the entire native conversation. Implemented separate
+optional Flash C API operations for preserving the original committed input
+on rejection and parked cancellation. The hard fault path is unchanged; the
+input archive is bounded by actual processed rows, a committed recurrent
+checkpoint and actual host KV coverage. Qwen4 short prompt disk eligibility
+defaults to one token (override remains available). Added a seven-case native
+CPU policy unit to both OS CI paths and explicit length-exhaustion live and
+restart checks. Native DLL rebuild, CI and real GPU validation are outstanding;
+no live hardware pass is claimed.

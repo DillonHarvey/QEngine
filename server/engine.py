@@ -32,6 +32,7 @@ SIGS = {
     "qe_last_slot": (c_int, [c_void_p]),
     "qe_release": (None, [c_void_p, c_int]),
     "qe_discard_reply": (None, [c_void_p, c_int]),
+    "qe_discard_reply_keep_prompt": (None, [c_void_p, c_int, c_int]),
     "qe_par_info": (c_int, [c_void_p, c_char_p, c_int]),
     # ---- optional
     "qe_vocab": (c_int, [c_void_p]),
@@ -50,6 +51,7 @@ SIGS = {
     "qe_park": (c_int, [c_void_p, c_int]),
     "qe_unpark": (c_int, [c_void_p, c_int, c_int, P_int]),
     "qe_park_drop": (None, [c_void_p, c_int]),
+    "qe_park_drop_keep_prompt": (None, [c_void_p, c_int, c_int]),
     "qe_num_parked": (c_int, [c_void_p]),
     "qe_warmup": (c_double, [c_void_p, c_int]),
     "qe_reset": (None, [c_void_p]),
@@ -541,6 +543,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         self._pending.pop(slot, None)
         self.lib.qe_discard_reply(self.h, slot)
 
+    def discard_reply_keep_prompt(self, slot, prompt_rows):
+        """Reject the generated branch, preserving only a verified input checkpoint when supported."""
+        if "qe_discard_reply_keep_prompt" not in self.fns or prompt_rows <= 0:
+            self.discard_reply(slot)
+            return
+        self._active.discard(slot)
+        self._pending.pop(slot, None)
+        self.lib.qe_discard_reply_keep_prompt(self.h, int(slot), int(prompt_rows))
+
     def prefill_cancel(self, slot):
         """[glm-rel-pfgate] stop the slot's prompt inside its prefill (optional; the engine keeps what it finished)."""
         if "qe_prefill_cancel" in self.fns:
@@ -580,6 +591,12 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def park_drop(self, h):
         if "qe_park_drop" in self.fns:
             self.lib.qe_park_drop(self.h, int(h))
+
+    def park_drop_keep_prompt(self, h, prompt_rows):
+        if "qe_park_drop_keep_prompt" not in self.fns or prompt_rows <= 0:
+            self.park_drop(h)
+            return
+        self.lib.qe_park_drop_keep_prompt(self.h, int(h), int(prompt_rows))
 
     def resume(self, slot):
         """Make an active slot the current single sequence (for step())."""

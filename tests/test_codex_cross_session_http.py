@@ -22,7 +22,7 @@ AGENTS = "\n".join("AGENTS.md shared project instruction %04d: preserve behavior
                    for i in range(650))
 
 
-def ask(text, instructions="", stream=False, setup=None, store=False):
+def ask(text, instructions="", stream=False, setup=None, store=False, require_incomplete=False):
     session = str(uuid.uuid4())
     items = list(setup or []) + [{"role": "user", "content": text}]
     body = {"model": args.model, "input": items,
@@ -47,6 +47,9 @@ def ask(text, instructions="", stream=False, setup=None, store=False):
             result = terminal
         else:
             result = json.load(response)
+    if require_incomplete:
+        assert result.get("status") == "incomplete", result.get("status")
+        assert (result.get("incomplete_details") or {}).get("reason") == "max_output_tokens", result.get("incomplete_details")
     usage = result["usage"]
     cached = usage["input_tokens_details"]["cached_tokens"]
     total = usage["input_tokens"]
@@ -55,12 +58,17 @@ def ask(text, instructions="", stream=False, setup=None, store=False):
 
 
 setup = [{"role": "user", "content": AGENTS}]
+# Deliberately exceed the 16-token output cap: do not let a natural stop hide the regression.
+REJECTED = "QEngine rejected-branch regression: write the numbers 1 through 200 in order, separated by commas."
 
 if args.phase == "warm":
+    ask(REJECTED, require_incomplete=True)
     ask("QEngine AGENTS regression: task A", HEADER, setup=setup)
     ask("QEngine cross-session regression: hey")
     ask("QEngine cross-session regression: task A", HEADER)
 elif args.phase == "restore":
+    n, c = ask(REJECTED, stream=True, require_incomplete=True)
+    assert c >= n - 1, (n, c, "rejected reply's input did not restore from disk")
     n, c = ask("QEngine AGENTS regression: task B", HEADER, setup=setup, stream=True)
     assert c >= n * 0.8, (n, c, "shared leading user setup did not restore")
     n, c = ask("QEngine cross-session regression: hey")
@@ -68,6 +76,9 @@ elif args.phase == "restore":
     n, c = ask("QEngine cross-session regression: task A", HEADER, stream=True)
     assert c >= n - 1, (n, c, "long exact prompt did not restore")
 else:
+    ask(REJECTED, require_incomplete=True)
+    n, c = ask(REJECTED, stream=True, require_incomplete=True)
+    assert c >= n - 1, (n, c, "length-limited response discarded its valid input KV")
     ask("QEngine cross-session regression: hey")
     n, c = ask("QEngine cross-session regression: hey", stream=True)
     assert c >= n - 1, (n, c, "short independent session missed KV")

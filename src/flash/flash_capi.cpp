@@ -2400,7 +2400,13 @@ struct FE {
     std::string dk_dir, dk_fp;
     std::list<DkEnt> dk_idx;
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
+#ifdef QE_Q35
+    // Codex exact short-prompt retries must survive a restart too. The disk LRU, budget,
+    // write throttling and explicit FLASH_DISK_MIN_TOKENS override still bound persistence.
+    int dk_min = 1, dk_lock = -1;
+#else
     int dk_min = 2048, dk_lock = -1;
+#endif
     bool dk_eager = false;  // [disk-eager] FLASH_DISK_EAGER=1 (server --disk-eager): a file after every reply, once archived
     bool dk_incremental = true;  // V3: append changed blobs; V4 stores immutable blocks globally
     bool dk_shared = true;
@@ -7714,7 +7720,7 @@ void qe_expert_cache_stats(void* p, long long* out) {
 
 int qe_last_reused(void* p) { return ((FE*)p)->last_reused; }
 int qe_last_slot(void* p) { FE* e = (FE*)p; return e->batch_api ? e->last_pf_slot : 0; }
-static void release_impl(void* p, int slot, bool discard) {
+static void release_impl(void* p, int slot, bool discard, int prompt_rows = 0) {
     FE* e = (FE*)p;
     e->drain();
     // FLASH_EC_VERIFY=2 (debug): every live expert-cache slot (the lent slot-state blocks too) against its host group at
@@ -7777,7 +7783,34 @@ static void release_impl(void* p, int slot, bool discard) {
             e->job = [&](int r) { e->W[r]->set_constrained(sid, false); };
             e->run("qe_release");
         }
-        if (q.conv) e->forget(q.conv);  // never a source again (the next turn recomputes it)
+        // A healthy rejected reply is not a fault. Preserve only an input checkpoint, never the
+        // current live recurrent state or a generated token. Archive-only retention avoids leaving a
+        // GPU slot whose recurrent state and truncated history disagree. Partial/paused prefills can
+        // retain an earlier committed checkpoint if its rows are actually available.
+        int retained = 0;
+        if (discard && !q.fault && ppb_row != -2 && prompt_rows > 0 && e->budget && q.conv &&
+            !q.conv->parked) {
+            Conv* c = q.conv;
+            const int bound = std::min(prompt_rows, (int)q.hist.size());
+            const int want = kve::committed_prefix_pos(*c, bound);
+            if (want > 0) {
+                kve::cut(*c, want);
+                // A paused slot has no pool region. Its archived rows are the only valid source.
+                // sync(..., false) copies rows only, never the rejected reply's live end state.
+                if (c->kv_n < want && q.cap && !q.paused) e->sync(sid, want, false);
+                retained = kve::retain_committed_prefix(*c, q.hist, bound);
+                if (retained > 0) {
+                    q.hist.resize(retained);
+                    q.synced = true;  // complete, committed archive at the shortened input boundary
+                    q.used = c->used = ++e->tick;
+                    c->t_used = FE::now_ms() / 1e3;
+                }
+            }
+        }
+        if (!retained && q.conv) e->forget(q.conv);  // fault, unknown boundary or no restorable input
+        if (env_int("FLASH_CACHE_TRACE", 0) && discard)
+            fprintf(stderr, "[qflash] rejected reply: slot=%d prompt=%d retained=%d fault=%d\n",
+                    sid, prompt_rows, retained, (int)q.fault);
         if (q.fault) {
             auto st = std::move(q.f_st);
             auto segs = std::move(q.f_segs);
@@ -7787,7 +7820,8 @@ static void release_impl(void* p, int slot, bool discard) {
             q.ban = false;
             e->each([&](Worker* w) { w->set_ban(sid, nullptr, 0); }, "discard reply");
         }
-        e->evict_slot(sid, false, discard ? "discard incomplete reply" : "fault (NaN guard)");
+        e->evict_slot(sid, false, retained ? "discard suffix, retain input prefix" :
+                      discard ? "discard incomplete reply" : "fault (NaN guard)");
         e->update_top();
         e->rebind();
         return;
@@ -7829,6 +7863,10 @@ static void release_impl(void* p, int slot, bool discard) {
 
 void qe_release(void* p, int slot) { release_impl(p, slot, false); }
 void qe_discard_reply(void* p, int slot) { release_impl(p, slot, true); }
+// The server supplies the original request's input length, including after park/unpark.
+void qe_discard_reply_keep_prompt(void* p, int slot, int prompt_rows) {
+    release_impl(p, slot, true, prompt_rows);
+}
 
 // Soft idle leases are best-effort cache retention, not exclusive GPU seats.
 // Never lease more than half the pool's regions or half its slots, and
@@ -8034,14 +8072,14 @@ int qe_unpark(void* p, int h, int k, int* extra) {
     return prefill_rest(slot);
 }
 
-void qe_park_drop(void* p, int h) {
+static void park_drop_impl(void* p, int h, int prompt_rows) {
     FE* e = (FE*)p;
     auto it = e->parked.find(h);
     if (it == e->parked.end()) return;
     if (it->second.pf_slot >= 0) {  // a resume in progress (qe_unpark -4): its slot goes, the conversation was counted already
         const int s = it->second.pf_slot;
         e->parked.erase(it);
-        qe_discard_reply(p, s);
+        release_impl(p, s, true, prompt_rows);
         return;
     }
     // Only abandon the exact parked branch; a later owner is left alone.
@@ -8053,13 +8091,25 @@ void qe_park_drop(void* p, int h) {
                 const int s = c->slot;
                 const Slot& q = e->sl[s];
                 if (!q.active && q.conv == c && q.hist == rec.hist && q.pending == rec.pending)
-                    qe_discard_reply(p, s);
+                    release_impl(p, s, true, prompt_rows);
             } else if (c->toks == rec.hist) {
-                e->forget(c);
+                const int retained = prompt_rows > 0 ?
+                    kve::retain_committed_prefix(*c, c->toks, prompt_rows) : 0;
+                if (!retained) e->forget(c);
+                else {
+                    c->used = ++e->tick;
+                    c->t_used = FE::now_ms() / 1e3;
+                    e->dk_enqueue(*c, false);
+                }
             }
         }
     }
     e->parked.erase(it);
+}
+
+void qe_park_drop(void* p, int h) { park_drop_impl(p, h, 0); }
+void qe_park_drop_keep_prompt(void* p, int h, int prompt_rows) {
+    park_drop_impl(p, h, prompt_rows);
 }
 
 // the reply may emit at most `tokens` more tokens: no step is launched ahead past it

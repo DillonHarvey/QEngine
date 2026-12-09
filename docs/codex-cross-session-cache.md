@@ -62,3 +62,33 @@ existing explicit content-reference endpoint instead.
 The live regression also warms a substantially larger stored conversation and
 then verifies that a new independent session retains the small original context
 and reuses its leading AGENTS.md prefix.
+
+## Rejected replies and prompt-only retention
+
+An incomplete Responses reply (including `max_output_tokens`, cancellation, shutdown,
+generation guard or empty output) must not publish its generated branch. The Flash
+native API now accepts the original request's input length separately from hard
+discard. It drains the slot, retains only committed recurrent checkpoints within
+the verified input boundary and copies only the covered input KV rows to the
+bounded host archive. It then releases the GPU slot rather than exposing a
+truncated history with the wrong live recurrent state. No rejected generated
+tokens are added to the response token/corpus cache. Shared backing segments can
+straddle the logical boundary; their out-of-range rows are not restorable.
+If memory is insufficient, an earlier committed covered checkpoint may survive;
+without a valid checkpoint, the request is discarded. GPU faults, inconsistent
+pipeline state and unexpected exceptions still use hard invalidation. Parked
+Codex requests cancelled or stopped by shutdown use the same input-only policy,
+without modifying a conversation now owned by a later request. Older native
+libraries keep the previous conservative discard behavior until rebuilt.
+
+Qwen4 now defaults to `FLASH_DISK_MIN_TOKENS=1` so even short valid input
+checkpoints are eligible for persistence. The disk budget, LRU, write throttling
+and the environment override remain active; use 2048 to restore the former
+short-prompt disk policy if needed. Rebuild once, then run the warm and restore
+phases on the **same** native build, model, layout and cache directory.
+The regression explicitly checks a response that exhausts its output limit, both
+non-streaming and streaming, rather than increasing the output cap.
+
+The CPU archive-policy unit runs on Windows and Ubuntu. CUDA compilation and
+live deterministic GPU reuse (including cancellation, parked replies, restart
+and concurrent agents) are separate verification gates.
