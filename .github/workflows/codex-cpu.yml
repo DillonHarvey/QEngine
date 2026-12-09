@@ -84,6 +84,7 @@ jobs:
         shell: bash
         run: rm -f "$RUNNER_TEMP/codex-test-requests.json"
       - run: python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
+      - run: python tests/codex_cli_smoke.py --nested --capture codex-nested-shapes.json
       - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -92,5 +93,6 @@ jobs:
           path: |
             codex-app-server-shapes.json
             codex-goal-shapes.json
+            codex-nested-shapes.json
             codex-wire-shapes.json
           if-no-files-found: warn

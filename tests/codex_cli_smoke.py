@@ -23,6 +23,7 @@ from codex_profile import install_profile
 from codex_responses import install_responses
 from think_budget import QWEN4_RULES
 from codex_live_goal import exercise_app_server
+from codex_nested_fixture import NestedFixture
 
 VERSION = "0.174.0"
 SCRIPT = '// @exec: {"yield_time_ms": 1}\ntext("begin"); await new Promise(r => setTimeout(r, 500));\nconst name = "QEngine"; text(name + "_" + (19 * 7));'
@@ -48,7 +49,7 @@ def sanitized_shape(body):
         "input": [
             {**{k: item[k] for k in ("type", "role", "name", "namespace") if k in item},
              **({"tools": [tool(t) for t in item["tools"]]} if "tools" in item else {}),
-             **({"call_id": item["call_id"] if item["call_id"] in ("call_cli_smoke", "call_cli_wait")
+             **({"call_id": item["call_id"] if item["call_id"] in ("call_cli_smoke", "call_cli_wait", "call_nested_1", "call_nested_2", "call_nested_3")
                  else "<other>"} if "call_id" in item else {})}
             for item in body["input"]
         ],
@@ -63,7 +64,7 @@ def stream(delta, finish):
     return StreamingResponse(chunks(), media_type="text/event-stream")
 
 
-def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None):
+def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None, nested=False):
     executable = shutil.which(codex)
     if not executable:
         raise RuntimeError("Codex CLI not found: " + codex)
@@ -73,19 +74,26 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
 
     app = FastAPI()
     captures, steps, requests = [], [], []
+    delegated = NestedFixture() if nested else None
     catalog, _ = model_catalog("qwen-smoke", QWEN4_RULES, 131072, tool_mode="code_mode_only")
 
     @app.middleware("http")
     async def capture_request(request: Request, call_next):
         if request.method == "POST" and request.url.path == "/v1/responses":
             body = await request.json()
-            captures.append(sanitized_shape(body))
+            shape = sanitized_shape(body)
+            if delegated:
+                scope = delegated.scope(request.headers)
+                shape["thread"] = "parent" if delegated.root_scope in (None, scope) else "child"
+            captures.append(shape)
             if prompt_fixture:
                 requests.append(body)
         return await call_next(request)
 
     async def inference(request):
         body = await request.json()
+        if delegated:
+            return await delegated.generate(request, body, steps, stream, FINAL)
         outputs = [m for m in body["messages"] if m["role"] == "tool"]
         if not steps:
             spec = next(t["function"] for t in body["tools"]
@@ -137,8 +145,9 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
                 time.sleep(0.025)
             if not server.started:
                 raise RuntimeError("CPU HTTP server failed to start")
-            if no_environment or goal:
-                answer = exercise_app_server(executable, project, [], 90, synthetic_home=home, goal=goal)
+            if no_environment or goal or delegated:
+                settings = delegated.settings(temp) if delegated else []
+                answer = exercise_app_server(executable, project, settings, 90, synthetic_home=home, goal=goal)
                 run = subprocess.CompletedProcess([], 0, answer, "")
             else:
                 run = subprocess.run(
@@ -158,14 +167,18 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
         if prompt_fixture:
             Path(prompt_fixture).write_text(json.dumps(requests, ensure_ascii=False), encoding="utf-8")
         expected_steps = ["custom", "goal"] if goal else ["custom", "wait", "replay"]
+        if delegated:
+            expected_steps = delegated.expected
         if run.returncode or steps != expected_steps or FINAL not in run.stdout:
             # The test uses an isolated synthetic workspace and CODEX_HOME.
             raise AssertionError(f"CLI exit={run.returncode} steps={steps}\n{run.stdout[-1500:]}\n{run.stderr[-2000:]}")
         observed = {key: metrics[key] for key in ("native_js_calls", "first_attempt_native_calls", "bridge_calls",
                     "invalid_tool_attempts", "tool_retries", "stream_failures", "stream_disconnects", "validated_calls")}
-        assert observed == dict(native_js_calls=1, first_attempt_native_calls=1, bridge_calls=0,
+        expected_native = 3 if delegated else 1
+        expected_calls = 3 if delegated else (1 if goal else 2)
+        assert observed == dict(native_js_calls=expected_native, first_attempt_native_calls=expected_native, bridge_calls=0,
                                 invalid_tool_attempts=0, tool_retries=0, stream_failures=0,
-                                stream_disconnects=0, validated_calls=1 if goal else 2), observed
+                                stream_disconnects=0, validated_calls=expected_calls), observed
         print(f"Codex {version}: real host completed {steps}, returned the final answer. {observed}")
 
 
@@ -177,5 +190,6 @@ if __name__ == "__main__":
     parser.add_argument("--no-environment", action="store_true", help="exercise a read-only app-server thread without filesystem environments")
     parser.add_argument("--goal", action="store_true", help="exercise the public thread/goal/set app-server flow")
     parser.add_argument("--prompt-fixture", help="transient isolated synthetic smoke requests for local token counts")
+    parser.add_argument("--nested", action="store_true", help="discover and call a real fixture MCP, then spawn and await a Codex child")
     args = parser.parse_args()
-    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture)
+    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture, args.nested)
