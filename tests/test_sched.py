@@ -425,7 +425,9 @@ class FakeLib:
         return len(rows)
 
 
-fe = types.SimpleNamespace(lib=FakeLib(), h=None, fns={"qe_conv_list": 1}, slots=[], pool_tokens=1, max_t=1, _active=set())
+fe = Engine.__new__(Engine)  # Real pool_now and pool_info methods, without loading a CUDA library.
+fe.__dict__.update(lib=FakeLib(), h=None, fns={"qe_conv_list": 1}, slots=[], pool_tokens=1,
+                   kv_in_ram=False, max_t=1, _active=set())
 pi = Engine.pool_info(fe)
 check("rows in engine order with fields", [(c["id"], c["tokens"], c["where"], c["idle_s"], c["generating"]) for c in pi["conversations"]],
       [(7, 70000, "slot 2", 12.5, False), (9, 300, "archive", None, False), (4, 1200, "slot 0", 0.0, True)])

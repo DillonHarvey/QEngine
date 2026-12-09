@@ -51,7 +51,7 @@ from grammar import LK_GRAMMAR, Constraint, GrammarError, Grammars, TokenLookup,
 import tool_choice
 from think_budget import (BudgetError, BudgetMap, ThinkControl, ThinkIds, budget_banner, budget_source, empty_reply,
                           probe_rules, request_budget)
-from model_profile import DroppedTurnLog, ParamNotes, Profile, drop_empty_turns, engine_caps, ignored_settings, merge_leading_system
+from model_profile import QWEN, DroppedTurnLog, ParamNotes, Profile, drop_empty_turns, engine_caps, ignored_settings, merge_leading_system
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
@@ -5577,15 +5577,22 @@ def parse_args(argv=None):
         import assets  # 27B INT8 checkpoints keep their own head unless QE_INT8_MTP_FT=1 (Flash-Next's D2 has INT8 groups too: unchanged)
         if args.profile.is_flash or assets.use_mtp_ft(args.model):
             os.environ["QE_MTP_FILE"] = ft
-    if args.disk_cache:  # (also the directory of the start-up cache, comm_cache.h: on Flash-Next too)
-        os.environ["QE_DISK_CACHE"] = args.disk_cache
-        os.environ["QE_DISK_CACHE_GB"] = str(args.disk_cache_gb)
+    # The Responses adapter can use its disk directory regardless of model. Only
+    # Qwen native engines consume these variables and support eager KV archival.
+    native_disk = args.profile.family in QWEN
+    if native_disk:
+        if args.disk_cache:
+            os.environ["QE_DISK_CACHE"] = args.disk_cache
+            os.environ["QE_DISK_CACHE_GB"] = str(args.disk_cache_gb)
+        else:  # --no-disk-cache takes precedence over an inherited native setting.
+            os.environ.pop("QE_DISK_CACHE", None)
+            os.environ.pop("QE_DISK_CACHE_GB", None)
     # Flash-Next: its disk tier has its own variables. QE_DISK_CACHE alone only moves the start-up cache there (documented),
     # so setting it never turns the tier on; without the flag it is off
     os.environ.pop("FLASH_DISK_CACHE", None)
     os.environ.pop("FLASH_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
-    if args.disk_cache and args.disk_eager and not args.profile.is_flash:  # (27B: engine.cpp disk_eager_)
+    if native_disk and args.disk_cache and args.disk_eager and not args.profile.is_flash:  # 27B: engine.cpp disk_eager_
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache

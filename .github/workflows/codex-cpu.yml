@@ -25,10 +25,14 @@ jobs:
       - run: python tests/test_codex_completion.py -v
       - run: python tests/test_qwen_code_mode_native.py -v
       - run: python tests/test_codex_native_protocol.py -v
+      - run: python tests/test_codex_release_fixture.py -v
       - run: python tests/test_codex_diagnostics.py -v
       - run: python tests/test_codex_replica_protocol.py -v
       - run: python tests/test_toolcall_parse.py
       - run: python tests/test_cache_routing.py -v
+      - run: python tests/test_parser_chunks.py
+      - run: python tests/test_sched.py
+      - run: python tests/test_inkling_ctx.py
       - name: Test native repeat-prefix policy
         if: runner.os == 'Linux'
         run: |

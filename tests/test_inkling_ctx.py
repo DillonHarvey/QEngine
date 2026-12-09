@@ -94,7 +94,7 @@ def parse():
     saved = dict(os.environ)
     try:
         for k in ("QE_DEVICES", "QE_RUNSH_DEVICES", "INK_VIRTUAL_TP", "FLASH_KV", "INK_DENSE8", "INK_DENSE8_FILE",
-                  "INK_DENSE8_RTN", "INK_SLOTS"):
+                  "INK_DENSE8_RTN", "INK_SLOTS", "QE_DISK_CACHE", "QE_DISK_CACHE_GB"):
             os.environ.pop(k, None)
         os.environ["QE_LIB"] = "/nonexistent/lib.so"
         os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2"
@@ -154,6 +154,20 @@ def parse():
         a = app.parse_args(["--model", oss, "--dense-weights", "g15"])
         check("gpt-oss --dense-weights: warns", len(a.ignored_start) == 1 and "--dense-weights" in a.ignored_start[0],
               a.ignored_start)
+        check("unsupported native engines leave the disk cache environment unset",
+              "QE_DISK_CACHE" not in os.environ and "QE_DISK_CACHE_GB" not in os.environ)
+        os.environ["QE_DISK_CACHE"] = tmp
+        a = app.parse_args(["--model", ink])
+        check("explicit unsupported native cache path is still reported",
+              any("QE_DISK_CACHE=" in line for line in a.ignored_start))
+        qwen = os.path.join(tmp, "qwen")
+        os.makedirs(qwen)
+        with open(os.path.join(qwen, "config.json"), "w") as f:
+            json.dump({"model_type": "qwen3_5"}, f)
+        app.parse_args(["--model", qwen, "--disk-cache", tmp])
+        check("supported Qwen native cache path reaches the engine", os.environ.get("QE_DISK_CACHE") == tmp)
+        app.parse_args(["--model", qwen, "--no-disk-cache"])
+        check("explicitly disabling the Qwen cache clears the inherited native path", "QE_DISK_CACHE" not in os.environ)
     finally:
         os.environ.clear()
         os.environ.update(saved)
