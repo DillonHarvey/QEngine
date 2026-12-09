@@ -24,17 +24,17 @@ Open `/v1/codex/diagnostics` on the inference endpoint or the Codex tool transpo
 | --- | --- |
 | Native JavaScript / bridge calls | Validated orchestration calls by generation path. Client execution outcomes belong to Codex. |
 | Invalid / unknown / retries | Rejected generation attempts, unavailable top-level tools, and extra generations started for invalid tools. |
+| First-attempt validity | Valid unbridged calls on the first attempt divided by first-attempt tool slots. Rejected batches contribute their attempted slots, including at least one for an unreadable envelope. The live runner also reports first-attempt native JavaScript calls divided by all delivered JavaScript/bridge calls. |
 | Recovery rate | Retried invalid-tool turns that end with a validated tool, divided by distinct invalid-tool turns retried. |
 | Logical / cached input tokens | First generation attempt for each original request. The cache count comes from native prefix reuse. |
 | Computed prefill / retry prefill | Actual prompt tokens less cache reuse across all reported attempts, with the retry subset available separately. |
 | Generated / retry / tool tokens | Verified generated output, the subset on subsequent attempts, and native Qwen token IDs within tool-call delimiters. Tool counts include incomplete envelopes. |
-| Tool bytes / wire bytes | Compact UTF-8 JSON bytes for tool declarations on the latest request and cumulative HTTP request body bytes. These measure different things from token counts. |
+| Tool bytes / wire bytes | Compact UTF-8 JSON bytes for tool declarations on the latest request and cumulative HTTP request body bytes. The model declaration byte count uses the translated schemas before template-specific guidance. The rendered-token benchmark includes that guidance. |
 | Discovery calls / returned declarations | Top-level search calls and declarations received over the wire, including replay. Discovery inside the client’s V8 cell is opaque. |
 | Active requests / sessions | Concurrent accepted Responses requests and distinct identified threads among those requests. |
 | Failed / disconnected streams | Failed terminal responses and streams that ended before their terminal frame was delivered. |
 
 The Flash KV archive checks its native build, model, layout and exact token prefix. Qwen4 adds a signature of the effective tokenizer, chat template, parser layout version, checkpoint configuration and shard metadata. Changing tools changes the rendered token sequence at the point of divergence. A new signature leaves existing archives in place under ordinary eviction policy. The first request with a new signature may need a cold prefill.
-
 
 ## Replay and replica behavior
 

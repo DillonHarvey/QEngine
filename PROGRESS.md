@@ -2,8 +2,110 @@
 
 Starting branch head was `8cfa757575e2bfc15e0539130675bd8ea0e0014e`. All 453 files matched the Git tree `07b0910790fc93c31a4498f2ad5ad96124eaa25d`. Protocol target is OpenAI Codex CLI 0.174.0, tag commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`.
 
-The existing adapter preferred its model-only shell alias, validated generated names before normalization, and buffered short preambles during retries. The pinned client includes a shell example even in descriptions without an enabled shell declaration. Native JavaScript delivery and the shell bridge must be distinguishable in transport metrics. A first-party client remains necessary to verify actual nested operations.
+At the starting commit, the adapter preferred its model-only shell alias, validated generated names before normalization, and buffered short preambles during retries. The pinned client includes a shell example even in descriptions without an enabled shell declaration. That distinction determined how the new adapter gates compatibility translation and counts it separately.
 
 ## Recovery
 
 Resume on the codex branch. Check the branch history and working tree before continuing. Keep the configured model, context size, client permissions, and cache directory when comparing warm requests. Measure identical cold/warm inputs separately from replay of a named response.
+
+## Delivered behavior
+
+The Qwen4 checkpoint template receives Code Mode guidance in the declared execution tool description. The Qwen Responses path accepts the familiar function envelope and preserves raw freeform input. The request registry maps model aliases back to declared tools, namespaces and wire identities. The adapter validates the complete batch before exposing tool items. Invalid generation receives a bounded, request-local correction. A declared nested shell signature, valid arguments and an allowed destination are required for compatibility translation. Codex continues to run JavaScript, discover tools, schedule cells and agents, and enforce its own permissions.
+
+Incremental declarations and partial tool results follow the owning conversation. Continuations and private compaction references are isolated across sessions and replicas. Writable streams receive a terminal event even when inference fails. The Qwen grammar masks tool boundaries and names while allowing ordinary text for optional calls. DFlash verification applies the mask to each accepted row. The Windows startup path refreshes the local catalog and named profile. The dashboard and `/v1/codex/diagnostics` expose transport, retry, wire size and KV accounting without recording private arguments.
+
+[Protocol audit, compatibility matrix, test commands and limitations](docs/codex-code-mode-acceptance.md) · [Tool transport](docs/codex-tool-protocol.md) · [Model profile](docs/codex-profile.md)
+
+## Verification and measurements
+
+* [Windows and Ubuntu CPU and official Codex 0.174.0 interoperability](https://github.com/DillonHarvey/QEngine/actions/runs/48231231505) passed on both platforms. The client executed JavaScript in its own host, yielded and resumed a cell, replayed its result, and completed an app-server goal. Request captures agree on the declaration shapes, call identities and replay sequence. The controlled inference output makes this an interoperability measurement.
+* [Windows and Ubuntu SM86 CUDA compilation](https://github.com/DillonHarvey/QEngine/actions/runs/48231231724) passed on both platforms. Both compiled the Qwen4 target translation units and ran the native constrained-step accounting unit. The local constrained-step check exercised 2,376 combinations at the context limit. GPU execution requires the actual runtime and weights.
+* Local regression checks covered 192,334 parser fragment runs, 89 scheduler assertions and 48 Inkling context assertions. Twenty standalone C++ unit binaries passed, including persistent KV disk archival, hybrid KV planning, eager eviction, memory pressure, repeat prefixes and constrained steps. The generic tool parser, reasoning/tool order and CPU cache checks also passed. The Linux and Windows tokenizer regression jobs subsequently ran the previously skipped 27B/Flash-Next cases with published assets. All 198,141 parser chunkings and six ThinkControl replies passed. Both platforms passed the stock versus bundled Flash-Next template check, streamed Flash-Next tool parsing, structured-output grammar, UTF-8 and speculative mask checks. Linux also passed direct OpenAI and Anthropic tool choice through the compiled mock engine. Live model inference and CUDA slot checks still need their checkpoints and runtime. [Tokenizer and direct-tool regressions](https://github.com/DillonHarvey/QEngine/actions/runs/48232870810)
+* On native Windows, MSVC passed prefix reuse, hybrid planning and disk archive round-trips, checksum and compatibility checks, cancellation, incremental writes and shared-block recovery against QEngine’s Windows compatibility layer. Linux also ran disk-full and file-size-limit fault injection. [MSVC job](https://github.com/DillonHarvey/QEngine/actions/runs/48233286627/job/148062146476)
+* Local adapter, parser, registry, profile, diagnostics, replica, cache-routing and release-fixture tests ran 95 cases. The local tokenizer-dependent case skipped here and ran in both hosted CPU jobs with the pinned Qwen4 tokenizer. Python compilation, the dashboard JavaScript syntax check and `git diff --check` passed.
+* In a deliberately mixed two-request CPU transport test, the adapter delivered one native JS call after one recovery, and one shell bridge. Counters recorded one unknown attempt, one retry, zero first-attempt native calls and zero stream failures. This fixture deliberately exercises each recovery counter.
+* The supplied machine baseline was approximately 453,473 input tokens before compact Code Mode, then 12,334, of which an identical request reused 12,333 (99.992%). Those measurements predate this work. On a fresh, isolated, real 0.174.0 app-server request, the three top-level declarations occupied 17,790 UTF-8 JSON bytes on Windows and 17,628 on Ubuntu. Complete request bodies were 26,639 and 26,331 bytes. Raw HTTP size is distinct from rendered input tokens. The personal workspace, skills and live tool inventory were absent from the synthetic configuration.
+
+### Qwen4 tokenizer comparison
+
+Both operating systems used official Codex CLI 0.174.0, the Qwen4-35B-A3B tokenizer and the checkpoint's default chat template at revision `419177ea04cb65420652f61bbf7a37ae66b53a9b`. Each revision rendered the same requests through its own QEngine prompt path. The tokenizer SHA-256 was `acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e`.
+
+| Controlled client input | Windows before | Windows after | Ubuntu before | Ubuntu after |
+| --- | ---: | ---: | ---: | ---: |
+| Initial request | 6,539 | 6,120 | 6,495 | 6,076 |
+| Yielded-cell result | 6,645 | 6,226 | 6,601 | 6,182 |
+| Resumed-cell result | 6,704 | 6,285 | 6,660 | 6,241 |
+
+The initial request used 419 fewer tokens on both systems, a 6.41% reduction on Windows and 6.45% on Ubuntu. The entire preceding token sequence remained a matching prefix at both replay steps on each OS. The calculation measures prefix equality. A live KV read and a GPU timing measurement require the local server. Each OS also passed four scripted client scenarios. Each recorded six first-attempt native JavaScript calls, two ordinary waits and zero bridges, retries, invalid attempts, stream failures or disconnects. The fourth scenario exercised ranked discovery of a deferred MCP tool, read-only execution, child-thread isolation and return of the subagent’s result to its parent. [Official client interoperability run](https://github.com/DillonHarvey/QEngine/actions/runs/48232242106) · [Windows token counts](https://github.com/DillonHarvey/QEngine/actions/runs/48232120179/job/148058270610) · [Ubuntu job](https://github.com/DillonHarvey/QEngine/actions/runs/48232120179/job/148058270232)
+
+## Windows restart and outstanding live checks
+
+1. In the QEngine checkout on branch `codex`, run `git pull --ff-only origin codex`. Gracefully stop the existing QEngine server. For a source build with Visual Studio, Ninja and the configured CUDA toolkit, run the following in PowerShell from the checkout. `build` is the repository's engine output directory. If your launcher selects a different DLL directory, use its existing build output location.
+
+   ```powershell
+   pwsh packaging/windows/build_engines.ps1 -Cuda "$env:CUDA_PATH" -Out build -Archs 86
+   python -m pip install jsonschema==4.26.0
+   ```
+
+2. Set `FLASH_DFLASH` and `QE_CODEX_TOOL_GRAMMAR` in the QEngine launcher environment as described in the [Windows acceptance matrix](docs/codex-code-mode-acceptance.md#windows-gpu-acceptance). Restart your existing dual-GPU launcher, preserving the model, one-million-token context, RAM/VRAM pool and disk-cache directory. Open a new `codex --profile qwen` session for interactive use. Use a quiet server for the automated measurements. Check the loaded drafter and grammar before each run.
+
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8080/v1/codex/diagnostics
+   ```
+
+3. For DFlash2 and grammar on, run the first command below after setting `$model` to the existing checkpoint directory. Gracefully stop and restart with identical settings. Run the second command before any other workload. Repeat the pair for `on/off`, `off/on` and `off/off` with separate report names.
+
+   ```powershell
+   $model = 'C:\Users\Dillon\Desktop\Qwen4\Models\Qwen4-35B-A3B-KF4-DenseINT8-QEngine'
+   python tests/codex_live_acceptance.py --dflash on --grammar on --tokenizer "$model\tokenizer.json" --report acceptance-on-on.json --trials 3
+   python tests/codex_live_acceptance.py --phase restore --dflash on --grammar on --tokenizer "$model\tokenizer.json" --report acceptance-on-on.json
+   ```
+
+The checkpoint, private client setup, dual RTX 3090s and existing persistent cache are unavailable to the implementation environment. First-attempt Qwen validity, client task completion, invalid calls, disconnections, prompt tokens under the original configuration, persistent cache hits after a real restart and GPU throughput remain unmeasured there. The four JSON reports record model generation, transport and client execution outcomes separately.
+
+## Delivery index
+
+### Modified and added files
+
+| Directory | Files |
+| --- | --- |
+| .github/workflows | `codex-cpu.yml`, `codex-cuda-compile.yml`, `codex-tokenizer-regressions.yml` |
+| Repository root | `AGENTS.md`, `CMakeLists.txt`, `PROGRESS.md`, `requirements-dev.txt`, `requirements.txt` |
+| docs | `codex-code-mode-acceptance.md`, `codex-completion.md`, `codex-profile.md`, `codex-tool-protocol.md` |
+| server | `app.py`, `codex_cache_identity.py`, `codex_code_mode.py`, `codex_completion.py`, `codex_diagnostics.py`, `codex_history.py`, `codex_profile.py`, `codex_responses.py`, `codex_tool_protocol.py`, `dashboard.html`, `engine.py`, `grammar.py`, `qe_capi.h`, `qwen_code_constraint.py`, `qwen_tool_envelope.py`, `replica.py`, `think_budget.py` |
+| src/flash | `constrained_step.h`, `flash.cu`, `flash.h`, `flash_capi.cpp` |
+| tests | `codex_acceptance_mcp.py`, `codex_cli_smoke.py`, `codex_live_acceptance.py`, `codex_live_goal.py`, `codex_nested_fixture.py`, `codex_prompt_tokens.py`, `constrained_step_unit.cpp`, `kv_disk_unit.cpp`, `test_codex_completion.py`, `test_codex_diagnostics.py`, `test_codex_models.py`, `test_codex_native_protocol.py`, `test_codex_release_fixture.py`, `test_codex_replica_protocol.py`, `test_codex_tool_protocol.py`, `test_inkling_ctx.py`, `test_json_utf8.py`, `test_parser_chunks.py`, `test_qwen_code_mode_native.py`, `test_sched.py` |
+| tests/fixtures/codex | `real-cli-0.174.0.json` |
+
+### Commits
+
+The table lists the GitHub branch hashes in delivery order. The final report-only commit is available in the [history of this file](https://github.com/DillonHarvey/QEngine/commits/codex/PROGRESS.md). The [complete branch diff](https://github.com/DillonHarvey/QEngine/compare/8cfa757575e2bfc15e0539130675bd8ea0e0014e...codex) includes file-level changes.
+
+| GitHub commit | Change |
+| --- | --- |
+| [`54dd9e75928bf3130157e8247e9c0dd18ef937a0`](https://github.com/DillonHarvey/QEngine/commit/54dd9e75928bf3130157e8247e9c0dd18ef937a0) | Record Code Mode protocol baseline and implementation handoff |
+| [`fd6a93fd1471d34204776020efc64b55a05e0f45`](https://github.com/DillonHarvey/QEngine/commit/fd6a93fd1471d34204776020efc64b55a05e0f45) | Parse Qwen freeform calls losslessly and constrain native and speculative decoding |
+| [`0d1487e544ea9edc8a9fea4ead6c1b30e0267df3`](https://github.com/DillonHarvey/QEngine/commit/0d1487e544ea9edc8a9fea4ead6c1b30e0267df3) | Validate native Codex tools against scoped declarations and strictly gate shell translation |
+| [`014dbc32b82e577dfc7dd7c5df9ac020c5b4d225`](https://github.com/DillonHarvey/QEngine/commit/014dbc32b82e577dfc7dd7c5df9ac020c5b4d225) | Refresh the local Windows catalog without resetting valid Codex preferences |
+| [`1710a0357fddea42c29b77510d2e2ea6e271bc3f`](https://github.com/DillonHarvey/QEngine/commit/1710a0357fddea42c29b77510d2e2ea6e271bc3f) | Route scoped Responses continuations and compaction across replicas and close torn SSE streams |
+| [`d993ff54267cd1f6049e6e6e589947c049f85c3f`](https://github.com/DillonHarvey/QEngine/commit/d993ff54267cd1f6049e6e6e589947c049f85c3f) | Bound DFlash proposal depth at the context edge and compile SM86 paths in CI |
+| [`473c38fd2426fbd987afef9943e2df437b4fe715`](https://github.com/DillonHarvey/QEngine/commit/473c38fd2426fbd987afef9943e2df437b4fe715) | Integrate Code Mode generation, stream recovery, cache compatibility and transport diagnostics |
+| [`3be63f005bbcd233970fe934a68cf77ca7354acc`](https://github.com/DillonHarvey/QEngine/commit/3be63f005bbcd233970fe934a68cf77ca7354acc) | Expose aggregate Codex diagnostics and refresh the Windows replica profile |
+| [`9ab2b42d3de87dad3de3197b748df99d4383b106`](https://github.com/DillonHarvey/QEngine/commit/9ab2b42d3de87dad3de3197b748df99d4383b106) | Exercise real Codex Code Mode hosts in CI and verify the live Windows workload |
+| [`0589e5ae1e7a38825f741ad9fc76b75f27a933a6`](https://github.com/DillonHarvey/QEngine/commit/0589e5ae1e7a38825f741ad9fc76b75f27a933a6) | Document the pinned Codex compatibility matrix and Windows acceptance procedure |
+| [`62b3e4387d7f5738853b1c0d756a5b6e24beaf14`](https://github.com/DillonHarvey/QEngine/commit/62b3e4387d7f5738853b1c0d756a5b6e24beaf14) | Isolate scoped compaction storage and correlate parallel result replay |
+| [`a6abf789e3dc719fd4e00df4fbd96b4c6bc9b4e8`](https://github.com/DillonHarvey/QEngine/commit/a6abf789e3dc719fd4e00df4fbd96b4c6bc9b4e8) | Reject malformed and out-of-range native JSON arguments safely |
+| [`5468eb19f152856e93fe82f233dd48e77b431e87`](https://github.com/DillonHarvey/QEngine/commit/5468eb19f152856e93fe82f233dd48e77b431e87) | Keep native cache defaults model-specific and run parser and scheduler regressions in CI |
+| [`40914b04325cfd6a2942338678599217821962a0`](https://github.com/DillonHarvey/QEngine/commit/40914b04325cfd6a2942338678599217821962a0) | Replay verified Codex 0.174.0 fixtures and enforce observed workload outcomes |
+| [`bb63eb3243c80a9bf977068661f055a1338be553`](https://github.com/DillonHarvey/QEngine/commit/bb63eb3243c80a9bf977068661f055a1338be553) | Report numeric transport limits without model argument contents |
+| [`9d20b2364645273e71ef13ebc5964bc722c6daef`](https://github.com/DillonHarvey/QEngine/commit/9d20b2364645273e71ef13ebc5964bc722c6daef) | Render Code Mode guidance with checkpoint templates and measure pinned Qwen4 prompt tokens in CI |
+| [`e9f7752eeaba1153b05e26f50f3b923a0c3b18f3`](https://github.com/DillonHarvey/QEngine/commit/e9f7752eeaba1153b05e26f50f3b923a0c3b18f3) | Verify ranked MCP discovery and actual isolated subagent execution with Codex |
+| [`d7baa0e892c2b890543828a1cc0fde071f5e9e04`](https://github.com/DillonHarvey/QEngine/commit/d7baa0e892c2b890543828a1cc0fde071f5e9e04) | Render parallel result positions for checkpoint-owned Qwen templates |
+| [`796c66c08ebbcfc72959d35bdde164112668482a`](https://github.com/DillonHarvey/QEngine/commit/796c66c08ebbcfc72959d35bdde164112668482a) | Verify captured Codex parent and child requests and incremental catalog equivalence |
+| [`f54831b5f1ee14b0c4d7329b0d500e2c4ef4d144`](https://github.com/DillonHarvey/QEngine/commit/f54831b5f1ee14b0c4d7329b0d500e2c4ef4d144) | Measure rejected first attempts and require an untouched restart for cache acceptance |
+| [`d7452afa245be16550fa9f2182f5b828d20b39e9`](https://github.com/DillonHarvey/QEngine/commit/d7452afa245be16550fa9f2182f5b828d20b39e9) | Run direct tool, native grammar and checkpoint template regressions with published tokenizer assets |
+| [`7f0f4bfca3eef74a9064d6b1c476eaece32f44aa`](https://github.com/DillonHarvey/QEngine/commit/7f0f4bfca3eef74a9064d6b1c476eaece32f44aa) | Exercise native Windows prefix reuse, hybrid layout and disk archives through MSVC |
+| [`2c946daf7c733da941e4c6cf8117eb8f8525f4c5`](https://github.com/DillonHarvey/QEngine/commit/2c946daf7c733da941e4c6cf8117eb8f8525f4c5) | Initialize the grammar regression through the normal scheduler job constructor |
+| [`405ea67bad6d137ef9238471a5a437fe22d2b548`](https://github.com/DillonHarvey/QEngine/commit/405ea67bad6d137ef9238471a5a437fe22d2b548) | Resolve the forced Windows compatibility header on the MSVC include path |
+| [`3f42c5d97db13bda24ce5e44d6d05c5c13068865`](https://github.com/DillonHarvey/QEngine/commit/3f42c5d97db13bda24ce5e44d6d05c5c13068865) | Keep the Windows POSIX rename macro outside the standard filesystem header |
+| [`2831e3a6546dc194d3f1730c277468de6dc45a30`](https://github.com/DillonHarvey/QEngine/commit/2831e3a6546dc194d3f1730c277468de6dc45a30) | Measure advertised Code Mode independently of per-turn tool choice |
