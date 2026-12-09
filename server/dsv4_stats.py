@@ -19,6 +19,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:  # package imports in tests; direct imports in server entrypoints
+    from .gpu_telemetry import gpu_details
+except ImportError:
+    from gpu_telemetry import gpu_details
+
 COUNTERS = ("requests", "errors", "prompt_tokens", "cached_tokens", "prefill_tokens", "prefill_s", "gen_tokens",
             "decode_s", "steps", "pass_tokens", "ttft_s", "ttft_n", "energy_j", "uptime_s")
 RECORDS = ("peak_tok_s", "max_agents", "longest_context")
@@ -235,7 +240,8 @@ class Stats:
                 self._energy[i] = e
             gpus.append({"i": i, "mem": m.used, "mem_total": m.total, "util": nv.nvmlDeviceGetUtilizationRates(h).gpu,
                          "power": p, "limit": nv.nvmlDeviceGetEnforcedPowerLimit(h) / 1000,
-                         "temp": nv.nvmlDeviceGetTemperature(h, 0), "clock": nv.nvmlDeviceGetClockInfo(h, 1)})
+                         "temp": nv.nvmlDeviceGetTemperature(h, 0), "clock": nv.nvmlDeviceGetClockInfo(h, 1),
+                         **gpu_details(nv, h)})
             power += p
         return gpus, power
 
