@@ -876,7 +876,7 @@ public:
     void spec_init(int last_tok, const int* drafts, int k, int pos, int commit, int h1, int h0);
     int spec_step(int k, int* emitted, bool lookup = false);  // returns the number of emitted tokens (1..k + 1)
     // the same in two halves (lookahead: the next step is launched before the host handles this one's tokens)
-    void spec_launch(int k, bool lookup = false, bool planned = false);
+    void spec_launch(int k, bool lookup = false, int planned_depth = -1);
     // grammar-constrained decoding: the bound slot verifies kv caller drafts (upload_drafts) with a mask per row
     // (upload_mask: [rows][MASK_WORDS] bits, row j = allowed after the pending token and drafts 1..j) and drafts kd
     void set_constrained(int slot, bool on);

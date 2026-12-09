@@ -11615,7 +11615,7 @@ void Worker::spec_discard() {
     ht_fin_ = 0;
 }
 
-void Worker::spec_launch(int k, bool lookup, bool planned) {
+void Worker::spec_launch(int k, bool lookup, int planned_depth) {
     if (dfl_ && !lookup) {  // [q35-dflash-build] verify the drafts in vtok_, draft with the picked mode
         tp_stamp();
         dpath_use(0);
@@ -11623,8 +11623,9 @@ void Worker::spec_launch(int k, bool lookup, bool planned) {
         const int mode = dfl_pick();
         // k caps the verified drafts (reply limit / context end; fewer than the drafts present is always valid)
         // A constrained step verifies the caller's uploaded, grammar-checked drafts.
-        const int kv = planned ? k : std::max(0, std::min(dfl_kv_, k));
-        const int kd = mode ? dfl_b_ - 1 : dfl_mtpk_;
+        const int kv = planned_depth >= 0 ? k : std::max(0, std::min(dfl_kv_, k));
+        const int depth = mode ? dfl_b_ - 1 : dfl_mtpk_;
+        const int kd = planned_depth >= 0 ? std::min(depth, planned_depth) : depth;
         dfl_tr_step(kv + 1);  // ([q35-dfl-rev M6] the verify rows go to the tap ring in either mode)
         if (mode == 1) {
             // [q35-dfl-rev M6] the ring is bound only for a DFlash2 step (an MTP step never reads it: no store copies)
@@ -11713,16 +11714,16 @@ void Worker::spec_launch(int k, bool lookup, bool planned) {
 
 void Worker::spec_launch_con(int kv, int kd) {
     if (dfl_) {
-        spec_launch(kv, false, true);
+        spec_launch(kv, false, kd);
         return;
     }
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     conf_last_ = false;
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     CUDA_CHECK(cudaSetDevice(dev_));
-    ec_tick(spos_ + 2 * std::max(kv, kd) + 2, 0);
+    ec_tick(spos_ + kv + kd + 2, 0);
     static const bool graphs = env_int("FLASH_GRAPH", 1);
-    sel_on_ = spos_ + 2 * std::max(kv, kd) + 2 > IDX_BUDGET + IDX_R - 1;
+    sel_on_ = spos_ + kv + kd + 2 > IDX_BUDGET + IDX_R - 1;
     if (!graphs || lp_on()) {  // (logprobs: the copy's host buffer is per slot, the graphs are not)
         spec_body(kv, false, kd);
         return;

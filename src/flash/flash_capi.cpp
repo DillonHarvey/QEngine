@@ -54,6 +54,7 @@
 #include "card_probe.h"
 #include "flash_steer.h"
 #include "guard_rule.h"
+#include "constrained_step.h"
 #include "kv_evict.h"
 #include "repeat_prefix.h"
 #include "host_slabs.h"
@@ -6899,18 +6900,16 @@ static int spec_step_impl(void* p, int* out) {
         e->drain();
         int* io = e->sio(e->cs);
         const unsigned* mhb = e->mh(e->cs);
-        const int hn = q.hist.size();
-        const int limit = q.remain > 0 ? q.remain - 1 : e->k;
-        // MTP can extend all accepted target rows with its own draft chain.
-        const int space = e->ctx - hn - e->k - 2;
-        const int kv = std::max(0, std::min({io[16], e->k, (int)Worker::MASK_ROWS - 1, limit, space}));
-        const int need = hn + kv + e->k + 2;
-        if (need > e->ctx || !e->room_or_pause(e->cs, need, {e->cs})) return 0;
+        const int depth = e->W[0]->dfl_on() ? std::max(e->k, e->W[0]->dfl_b() - 1) : e->k;
+        const auto step = constrained_step((int)q.hist.size(), e->ctx, q.remain, io[16],
+                                           depth, Worker::MASK_ROWS);
+        if (step.end > e->ctx || !e->room_or_pause(e->cs, step.end, {e->cs})) return 0;
+        const int kv = step.verify;
         e->job = [&](int r) {
             e->W[r]->sv_load();
             e->W[r]->upload_mask(mhb, kv + 1);
             e->W[r]->upload_drafts(io + 17, kv);
-            e->W[r]->spec_launch_con(kv, e->k);
+            e->W[r]->spec_launch_con(kv, step.next);
         };
         e->run("spec_step_impl");
         std::vector<int> em(MAXM + 1);
@@ -6921,7 +6920,7 @@ static int spec_step_impl(void* p, int* out) {
             if (r == 0) {
                 em = v;
                 cnt = c;
-                const int produced = e->W[0]->dfl_on() ? e->W[0]->dfl_kv() : e->k;
+                const int produced = e->W[0]->dfl_on() ? e->W[0]->dfl_kv() : step.next;
                 io[0] = e->W[0]->next_drafts(e->cs, std::min(produced, 15), io + 1);
             }
         };

@@ -1,0 +1,70 @@
+name: Codex Qwen4 CUDA compile
+on:
+  push:
+    branches: [codex]
+    paths:
+      - 'src/flash/**'
+      - 'src/kernels/**'
+      - 'src/compat/win/**'
+      - 'CMakeLists.txt'
+      - 'packaging/windows/pins.env'
+      - 'tests/constrained_step_unit.cpp'
+      - '.github/workflows/codex-cuda-compile.yml'
+  pull_request:
+    branches: [codex]
+    paths:
+      - 'src/flash/**'
+      - 'src/kernels/**'
+      - 'src/compat/win/**'
+      - 'CMakeLists.txt'
+      - 'packaging/windows/pins.env'
+      - 'tests/constrained_step_unit.cpp'
+      - '.github/workflows/codex-cuda-compile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.1.1-devel-ubuntu24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install host build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++ git
+      - uses: actions/checkout@v4
+      - name: Compile Qwen4 target objects for SM86
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.o CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.o
+      - name: Check speculative row accounting
+        run: |
+          g++ -std=c++20 -O2 -Isrc tests/constrained_step_unit.cpp -o /tmp/constrained-step
+          /tmp/constrained-step
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cuda-dl
+          key: cuda-redist-${{ hashFiles('packaging/windows/pins.env') }}
+      - name: Fetch the pinned Windows CUDA toolkit
+        shell: pwsh
+        run: packaging/windows/fetch_cuda.ps1 -Dest "$env:RUNNER_TEMP\cuda" -Cache "$env:RUNNER_TEMP\cuda-dl"
+      - name: Compile Qwen4 target objects and check row accounting
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "QE_VS=%%v"
+          call "%QE_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "CUDA_PATH=%RUNNER_TEMP%\cuda"
+          set "PATH=%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe" "-DCUDAToolkit_ROOT=%CUDA_PATH%" || exit /b 1
+          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.obj CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.obj || exit /b 1
+          cl /nologo /EHsc /std:c++20 /O2 /Isrc tests\constrained_step_unit.cpp /Fe:build\constrained_step_unit.exe || exit /b 1
+          build\constrained_step_unit.exe

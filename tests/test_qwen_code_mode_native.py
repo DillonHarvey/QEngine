@@ -173,6 +173,15 @@ class NativeMasks(unittest.TestCase):
         self.emit(c, ids[-2:])
         self.assertTrue(c.accepting())
 
+    def test_dflash_block_can_exceed_mtp_depth(self):
+        c = self.matcher()
+        self.io[0] = 5
+        self.io[1:6] = list(b"hello")
+        self.assertEqual(c.plan(self.io, self.mask, 2), 5)
+        self.assertEqual(self.io[17:22].tolist(), list(b"hello"))
+        # A no-speculation run still verifies only its single target row.
+        self.assertEqual(c.plan(self.io, self.mask, 0), 0)
+
     def test_two_agent_masks_and_thinking_budget(self):
         # Interleave two slots' production masks and the same budget controller
         # Job.feed calls, including the forced close overriding the workbook rows.

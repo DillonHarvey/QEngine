@@ -198,6 +198,10 @@ class Constraint:
         io[16] / io[17..], and masks[j] = allowed tokens after drafts 1..j (masks[0]: now)."""
         m = self.m
         # The pinned ABI has one mask for the target plus one for each draft.
+        if kmax > 0:
+            # The single-slot DFlash block can be longer than the MTP chain.
+            # The engine reports the actual number produced in io[0].
+            kmax = max(kmax, min(int(io[0]), 15))
         kmax = min(kmax, len(masks) - 1, len(io) - 17)
         self.fill(masks[0])
         n = 0
