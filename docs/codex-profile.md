@@ -26,6 +26,12 @@ codex --profile qwen
 
 Use `/model` in Codex to choose the base model and then its reasoning level. Refreshing an old profile with a selected fixed alias migrates it to the base slug while preserving its effective reasoning level in normal and plan mode. Restart Codex after a checkpoint or context change. The helper reads the live catalog, writes `qwen.models.json` and `qwen.config.toml` in CODEX_HOME (default ~/.codex), and sets reasoning xhigh when available, automatic summaries, actual context, and a conservative auto-compaction threshold (80 percent of the context). It leaves unrelated settings intact, backs up changed configuration files, and migrates only the obsolete inline qwen profile. It does not change credentials, sandbox, or approval policy. Hosted web search remains disabled. Native Responses WebSockets are preferred when the live server advertises support; HTTP/SSE remains available. Set `QE_CODEX_WEBSOCKETS=0` before starting the server and refreshing the profile to force HTTP. Independent replica routers advertise WebSockets when all responding worker catalogs support them. A connection remains on its selected worker; HTTP/SSE stays available. A fresh Codex installation must support named profile files (0.134 or newer).
 
+### Configuration warning migration
+
+Current Codex (including the pinned 0.174.0 client) no longer recognises the legacy TOML key `model_supports_reasoning_summaries`. Profile refresh removes that key from the named Qwen profile, including when imported from an old inline Qwen profile. The catalog still advertises `supports_reasoning_summaries` and `supports_reasoning_summary_parameter`. The supported `model_reasoning_summary` preference is preserved, defaulting to `"auto"` if unset. Backups retain the original configuration. Other profiles and unrelated global settings are not changed.
+
+Code Mode's under-development warning is separate and expected. QEngine does not suppress it or disable Code Mode. Users who explicitly want to hide that informational notice can set `suppress_unstable_features_warning = true` at the top level of their own `config.toml`; this does not stabilise experimental features.
+
 To supervise server startup and refresh the profile when the fitted context is known:
 
 ```sh

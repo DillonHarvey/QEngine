@@ -134,6 +134,64 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(provider["request_max_retries"], 2)
             self.assertEqual(provider["stream_idle_timeout_ms"], 170000)
 
+    def test_refresh_removes_retired_summary_override_from_named_profile(self):
+        catalog, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        for stale_value in ("true", "false"):
+            for summary in (None, "auto", "concise", "detailed", "none"):
+                with self.subTest(stale_value=stale_value, summary=summary):
+                    with tempfile.TemporaryDirectory() as d:
+                        home = Path(d)
+                        profile = home / "qwen.config.toml"
+                        original = f'model_supports_reasoning_summaries = {stale_value}\n'
+                        if summary is not None:
+                            original += f'model_reasoning_summary = "{summary}"\n'
+                        original += '[agents]\nmax_concurrent_threads_per_session = 15\n'
+                        profile.write_text(original, encoding="utf-8")
+                        root = home / "config.toml"
+                        root.write_text('suppress_unstable_features_warning = false\n', encoding="utf-8")
+                        root_before = root.read_bytes()
+                        install_profile(catalog, home)
+                        config = tomllib.loads(profile.read_text(encoding="utf-8"))
+                        self.assertNotIn("model_supports_reasoning_summaries", config)
+                        self.assertEqual(config["model_reasoning_summary"], summary or "auto")
+                        self.assertEqual(config["agents"]["max_concurrent_threads_per_session"], 15)
+                        self.assertEqual(root.read_bytes(), root_before)
+                        models = json.loads((home / "qwen.models.json").read_text(encoding="utf-8"))["models"]
+                        self.assertTrue(models[0]["supports_reasoning_summaries"])
+                        self.assertTrue(models[0]["supports_reasoning_summary_parameter"])
+                        self.assertEqual(models[0]["default_reasoning_summary"], "auto")
+                        self.assertTrue(config["features"]["code_mode_only"])
+                        backups = list(home.glob("qwen.config.toml.qengine-*.bak"))
+                        self.assertEqual(len(backups), 1)
+                        self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+                        before = profile.read_bytes()
+                        install_profile(catalog, home)
+                        self.assertEqual(profile.read_bytes(), before)
+                        self.assertEqual(list(home.glob("qwen.config.toml.qengine-*.bak")), backups)
+
+    def test_refresh_removes_retired_summary_override_imported_from_legacy_profile(self):
+        catalog, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        for modern_exists in (False, True):
+            with self.subTest(modern_exists=modern_exists):
+                with tempfile.TemporaryDirectory() as d:
+                    home = Path(d)
+                    root = home / "config.toml"
+                    root.write_text(
+                        '[profiles.qwen]\nmodel_supports_reasoning_summaries = true\n'
+                        'model_reasoning_summary = "detailed"\n'
+                        '[profiles.other]\nmodel_reasoning_summary = "concise"\n',
+                        encoding="utf-8")
+                    if modern_exists:
+                        (home / "qwen.config.toml").write_text(
+                            'model_reasoning_summary = "none"\n', encoding="utf-8")
+                    _, profile = install_profile(catalog, home)
+                    config = tomllib.loads(profile.read_text(encoding="utf-8"))
+                    self.assertNotIn("model_supports_reasoning_summaries", config)
+                    self.assertEqual(config["model_reasoning_summary"], "none" if modern_exists else "detailed")
+                    self.assertEqual(tomllib.loads(root.read_text(encoding="utf-8"))["profiles"],
+                                     {"other": {"model_reasoning_summary": "concise"}})
+                    self.assertTrue(list(home.glob("config.toml.qengine-*.bak")))
+
     def test_refresh_migrates_every_fixed_alias_and_preserves_flexible_efforts(self):
         catalog, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
         with tempfile.TemporaryDirectory() as d:

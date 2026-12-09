@@ -111,6 +111,13 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
             if key not in profile:
                 profile.add(key, copy.deepcopy(value))
 
+    # Modern Codex obtains summary capability from the model catalog, not this
+    # retired TOML override. Remove it after importing any legacy qwen settings
+    # so neither an existing named profile nor a legacy profile can retain it.
+    # Preserve the user's independent model_reasoning_summary preference.
+    if "model_supports_reasoning_summaries" in profile:
+        del profile["model_supports_reasoning_summaries"]
+
     # Migrate a formerly visible fixed-effort alias to the flexible primary model.
     # Both effort settings used to be overridden by the fixed slug on the server.
     selected = next((m for m in models if m["slug"] == profile.get("model")), primary)
