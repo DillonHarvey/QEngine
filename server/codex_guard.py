@@ -123,7 +123,7 @@ def _progress_signature(content):
     return tuple(words)
 
 
-def repeated_progress_note(messages):
+def repeated_progress_count(messages):
     """Soft, request-local correction for repeated tool preambles.
 
     Exact command/result loop detection misses repeated narration attached to
@@ -159,5 +159,10 @@ def repeated_progress_note(messages):
     count = signatures.count(signatures[0])
     # Issue guidance at three and six matches in the bounded window rather
     # than adding a correction after every tool call.
-    return _PROGRESS_NOTE if count in (3, 6) else None
+    return count if count in (3, 6) else None
+
+
+def repeated_progress_note(messages):
+    """Legacy advisory text, retained for callers and the rollback path."""
+    return _PROGRESS_NOTE if repeated_progress_count(messages) else None
 

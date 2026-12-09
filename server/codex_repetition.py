@@ -6,7 +6,7 @@ import json
 import os
 import re
 
-from codex_guard import repeated_progress_note
+from codex_guard import repeated_progress_count
 from codex_error_recovery import CODE_HEADER, TRUNCATED
 
 MAX_MESSAGES = 256
@@ -40,7 +40,11 @@ class Report:
             return None
         clauses = ["%s (%d matching turns)" % (_GUIDANCE[kind], count)
                    for kind, count in self.findings]
-        return ("QEngine workflow guidance: " + " ".join(clauses)
+        escalation = (" Prior guidance has not resolved the repetition. Identify the remaining "
+                      "uncertainty and choose a different authorized strategy or report the specific blocker."
+                      if any(count >= 6 and kind not in ("commentary", "reasoning")
+                             for kind, count in self.findings) else "")
+        return ("QEngine workflow guidance: " + " ".join(clauses) + escalation
                 + " Continue necessary polling, debugging, requested repeated tests, "
                   "or verification if justified. Do not terminate useful work or claim "
                   "completion without evidence. Respect client approval and permission boundaries. "
@@ -230,10 +234,11 @@ _TIME_LINES = (
     (re.compile(r"(?m)^(test result: [^\r\n]+; finished in )\d+(?:\.\d+)?s$"), r"\g<1><elapsed>s"),
 )
 _CAUSES = (
-    ("permission", r"permission denied|access (?:is )?denied|os error 5\b"),
+    ("permission", r"permission denied|access (?:is )?denied|os error 5\b|PermissionError\b|WinError 5\b"),
     ("sandbox", r"sandbox (?:denied|violation|restriction)|restricted token"),
     ("patch_context", r"failed to find expected lines|patch does not apply|hunk .*failed|context mismatch"),
     ("invalid_patch", r"invalid patch|patch failed|failed to apply patch"),
+    ("file_write", r"failed to write file|file write failed|cannot write file"),
     ("tool_unavailable", r"unknown tool|tool not found|not a function|tool (?:is )?not available"),
     ("environment", r"environment (?:not found|unavailable)|no environment"),
     ("transient", r"rate limit(?:ed| exceeded)?|temporarily unavailable|timed out|timeout|connection reset|"
@@ -266,7 +271,13 @@ def _outcome(op, message, raw):
             marker = header[1]
             pending |= marker.startswith("Script running with cell ID ") or marker == "Script terminated"
             header_failed = marker == "Script failed"
+            # Codex separates its envelope from text with a blank line.
+            # Remove that separator only; nested JSON parsing handles its own whitespace.
             payload = raw[header.end():]
+            if payload.startswith("\r\n"):
+                payload = payload[2:]
+            elif payload.startswith("\n"):
+                payload = payload[1:]
     if op.shell:
         raw = payload
         match = _SHELL_HEADER.match(raw)
@@ -276,8 +287,8 @@ def _outcome(op, message, raw):
                 exit_code = int(match[1])
         elif _RUNNING.match(raw):
             pending = True
-        elif raw.startswith("{"):
-            obj = _arguments(raw)
+        elif raw.lstrip().startswith("{"):
+            obj = _arguments(raw.strip())
             if (obj and isinstance(obj.get("output"), str)
                     and set(obj) <= {"output", "exit_code", "status", "success", "session_id",
                                      "chunk_id", "wall_time", "wall_time_seconds", "original_token_count", "process_id"}
@@ -446,7 +457,9 @@ def repetition_report(messages, identities=None):
     commentary_on = os.environ.get("QE_CODEX_PROGRESS_GUIDANCE", "1") != "0"
 
     def record(kind, count):
-        if count in _THRESHOLDS:
+        # At a saturated rolling window, avoid adding the same note on every
+        # subsequent turn. Use history length for deterministic backoff.
+        if count in _THRESHOLDS and (count < MAX_BATCHES or len(messages) % MAX_BATCHES < 2):
             findings[kind] = max(count, findings.get(kind, 0))
 
     for entry in reversed(observed):
@@ -461,8 +474,8 @@ def repetition_report(messages, identities=None):
         def waiting(op, out):
             return out.pending or op.kind == "poll" or (
                 op.kind == "agent" and op.name in _WAIT and not out.failed)
-        polling = all(waiting(op, out) for op, out in ops)
-        if any(waiting(op, out) for op, out in ops):
+        polling = any(waiting(op, out) for op, out in ops)
+        if polling:
             seen.clear()
             failures.clear()
             completed, prose = (), []
@@ -532,6 +545,7 @@ def repetition_report(messages, identities=None):
             prose = prose[-16:]
     if observed and observed[0] is not None and not polling and commentary_on and "commentary" not in findings:
         # Keep the old exact-preamble behavior for short legacy commentary.
-        if repeated_progress_note(messages):
-            findings["commentary"] = 3
+        count = repeated_progress_count(messages)
+        if count:
+            findings["commentary"] = count
     return Report(tuple((kind, findings[kind]) for kind in KINDS if kind in findings), polling)

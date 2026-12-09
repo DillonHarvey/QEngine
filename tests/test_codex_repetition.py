@@ -64,7 +64,7 @@ class RepetitionTests(unittest.TestCase):
             result = {"chunk_id": str(i), "wall_time_seconds": i / 100, "exit_code": 0,
                       "output": "same file", "session_id": None, "original_token_count": 2}
             r = self.turn("exec", {"input": src},
-                          f"Script completed\nWall time 0.{i} seconds\nOutput:\n" + json.dumps(result))
+                          f"Script completed\nWall time 0.{i} seconds\nOutput:\n\n" + json.dumps(result))
         self.assertEqual(self.kinds(r)["read"], 3)
         for i in range(3):
             r = self.turn("exec", {"input": 'text(await tools.exec_command({cmd:"cat config.toml"}));'}, "other file")
@@ -97,6 +97,22 @@ class RepetitionTests(unittest.TestCase):
         self.turn("apply_patch", {"input": "*** Update File: config.toml\n+x"}, "Success.")
         self.assertNotIn("failed_edit", self.kinds(self.turn("apply_patch",
             {"input": "*** Update File: config.toml\n+x"}, "Error: failed to find expected lines")))
+
+    def test_real_host_failed_write_and_json_pending(self):
+        for i in range(3):
+            source = "text(await tools.apply_patch(" + json.dumps(
+                f"*** Begin Patch\n*** Update File: config.toml\n-old{i}\n+new{i}\n*** End Patch") + "));"
+            r = self.turn("exec", {"input": source},
+                f"Script failed\nWall time 0.{i} seconds\nOutput:\n\nScript error:\n"
+                f"Exit code: 1\nWall time: 0.{i} seconds\nOutput:\nFailed to write file config.toml\n")
+        self.assertEqual(self.kinds(r)["failed_edit"], 3)
+        for i in range(3):
+            result = {"chunk_id": str(i), "wall_time_seconds": 0.2, "exit_code": None,
+                      "session_id": 123, "output": "same pending output"}
+            r = self.turn("exec", {"input": 'text(await tools.exec_command({cmd:"build"}));'},
+                          "Script completed\nWall time 0.2 seconds\nOutput:\n\n" + json.dumps(result))
+            self.assertTrue(r.polling)
+            self.assertFalse(r.findings)
 
     def test_failed_agents_shared_cause_not_ids(self):
         for i in range(3):
