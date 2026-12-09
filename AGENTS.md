@@ -1,0 +1,9 @@
+# QEngine development
+
+Work from the current branch head and preserve unrelated changes. Check PROGRESS.md for the latest verified state and outstanding hardware runs.
+
+## Codex integration
+
+Use the tagged OpenAI Codex implementation as the wire protocol authority. Keep client tool declarations, aliases and retry state request-local. The Codex host executes JavaScript, shell commands and MCP tools and owns cell, subagent and permission state. Validate a whole tool batch before publishing any call.
+
+Keep prompt construction deterministic. Preserve exact custom input, namespace, call ID and output item ID through replay. Only share compatible token prefixes across independent requests. Record CPU fixture results separately from live checkpoint results. Update PROGRESS.md when a verification gate changes.
