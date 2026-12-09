@@ -141,3 +141,14 @@ Implemented native replica WebSocket relays, capability intersection, sticky soc
 ### Native warmup and short-lived idle slot retention
 
 Added optional Flash/Qwen C API operations to prefill through the penultimate input row, preserve MTP KV and DFlash taps, run the normal prefill fault guard, and release without speculative initialisation or decode. Wired the operation through the ordinary scheduler and WebSocket warmup response, with honest native versus protocol-only counters. Added pressure-revocable 10-second idle leases with bounded capacity. Unsupported old libraries, mode-B pipeline and image prompts fall back to protocol-only warmup. No cache namespace or persisted schema is manually changed. Native SM86 compilation, real GPU parity, cache-reuse and timing validation remain outstanding until tested.
+
+### WebSocket compatibility and live benchmark
+
+Preserve legacy catalog shape when no replica advertises transport capabilities;
+intersect optional flags during mixed-version deployment. Serialize concurrent
+router sends, shield disconnect cleanup, disable proxy routing on local worker
+sockets, and route stored summary retrieval to its owning replica. Real socket
+regression uses an actual client/router/worker close handshake. Added the live
+GPU warmup, replay parity and latency acceptance script. The earlier catalog
+shape and TestClient cancellation regressions were identified from CI; the
+corrected branch requires a fresh CI run and actual GPU acceptance.

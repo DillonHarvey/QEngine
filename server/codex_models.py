@@ -159,5 +159,8 @@ def merge_replica_catalogs(catalogs):
         models.append(new)
     if not models:
         raise ValueError("replicas have no common models")
-    return {"models": models, "supports_websockets": all(c.get("supports_websockets") is True for c in catalogs),
-            "supports_prefill_only": all(c.get("supports_prefill_only") is True for c in catalogs)}
+    result = {"models": models}
+    for field in ("supports_websockets", "supports_prefill_only"):
+        if any(field in c for c in catalogs):
+            result[field] = all(c.get(field) is True for c in catalogs)
+    return result

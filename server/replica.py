@@ -427,7 +427,7 @@ class Router:
                         replies = await asyncio.gather(*(c.get("/v1/codex/models", timeout=10) for c in self.clients))
                         from codex_websocket import websocket_enabled
                         catalog = merge_replica_catalogs([r.raise_for_status().json() for r in replies])
-                        catalog["supports_websockets"] = catalog["supports_websockets"] and websocket_enabled()
+                        catalog["supports_websockets"] = catalog.get("supports_websockets", False) and websocket_enabled()
                         await asyncio.to_thread(install_local_windows_profile, catalog, self.args.host, self.args.port)
                     except (httpx.HTTPError, KeyError, ValueError, TypeError) as ex:
                         print(f"[Codex] Replica catalog refresh failed ({type(ex).__name__})", flush=True)
@@ -728,6 +728,16 @@ def build_router_app(rt: Router):
             return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error"}}, status_code=404)
         return await proxy(req, owner, await req.body(), "/v1/responses/" + response_id)
 
+    @app.get("/v1/codex/summaries/{response_id}")
+    async def retrieve_summary(req: Request, response_id: str):
+        if not response_id.startswith("resp_") or not response_id[5:].isalnum():
+            return JSONResponse({"error": {"message": "invalid response ID", "type": "invalid_request_error"}}, status_code=400)
+        owner = await response_owner(response_id, req)
+        if owner is None:
+            return JSONResponse({"error": {"message": "summary unavailable", "type": "invalid_request_error",
+                                           "code": "summary_not_found"}}, status_code=404)
+        return await proxy(req, owner, await req.body(), "/v1/codex/summaries/" + response_id)
+
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         return await routed(req, "/v1/chat/completions")
@@ -794,7 +804,7 @@ def build_router_app(rt: Router):
         outs = await read_replicas("/v1/codex/models")
         try:
             catalog = merge_replica_catalogs(outs)
-            catalog["supports_websockets"] = catalog["supports_websockets"] and websocket_enabled()
+            catalog["supports_websockets"] = catalog.get("supports_websockets", False) and websocket_enabled()
             return catalog
         except (ValueError, KeyError, TypeError):
             return JSONResponse({"error": {"message": "No common ready replica model catalog", "type": "server_error"}}, status_code=503)

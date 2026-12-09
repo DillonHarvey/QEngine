@@ -8,6 +8,8 @@ import json
 import logging
 import re
 
+import anyio
+
 from fastapi import WebSocketDisconnect
 from codex_websocket import MAX_BYTES, MAX_PENDING, MAX_LANES, TERMINAL, error_event
 
@@ -28,7 +30,7 @@ async def connect_worker(rt, worker, headers):
     if sock.startswith("tcp:"):
         return await connect("ws://127.0.0.1:" + sock[4:] + "/v1/responses",
                              proxy=None, **options)
-    return await unix_connect(path=sock, uri="ws://localhost/v1/responses", **options)
+    return await unix_connect(path=sock, uri="ws://localhost/v1/responses", proxy=None, **options)
 
 
 async def relay_socket(ws, rt, choose):
@@ -41,12 +43,14 @@ async def relay_socket(ws, rt, choose):
     inflight = {}
     known_lanes = set()
     outstanding = 0
+    send_lock = asyncio.Lock()
 
     async def send_error(message, code, status=400, lane=None):
         event = error_event(message, code=code, status=status)
         if lane is not None:
             event["stream_id"] = lane
-        await ws.send_json(event)
+        async with send_lock:
+            await ws.send_json(event)
 
     def finish(lane):
         nonlocal outstanding
@@ -65,7 +69,8 @@ async def relay_socket(ws, rt, choose):
             lane = event.get("stream_id")
             if event.get("type") in TERMINAL or event.get("type") == "error":
                 finish(lane)
-            await ws.send_text(raw)
+            async with send_lock:
+                await ws.send_text(raw)
         raise ConnectionError("worker WebSocket ended")
 
     async def receive_body():
@@ -181,9 +186,15 @@ async def relay_socket(ws, rt, choose):
     finally:
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if worker is not None:
-            rt.load[worker] -= outstanding
-        if upstream is not None:
-            await upstream.close()
+        # ASGI cancellation may arrive immediately after disconnect. Release
+        # counts even in that case, then shield bounded socket/task cleanup.
+        with anyio.CancelScope(shield=True):
+            try:
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                if worker is not None:
+                    rt.load[worker] -= outstanding
+                if upstream is not None:
+                    with anyio.move_on_after(4):
+                        await upstream.close()

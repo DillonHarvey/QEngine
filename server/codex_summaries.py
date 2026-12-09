@@ -64,7 +64,7 @@ class SummaryQueue:
                         self.metrics.add(summary_jobs_completed=1)
                     else:
                         self.metrics.add(summary_jobs_dropped=1)
-            except (asyncio.TimeoutError, Exception):
+            except Exception:
                 self.metrics.add(summary_jobs_dropped=1)
 
         task = asyncio.create_task(run())

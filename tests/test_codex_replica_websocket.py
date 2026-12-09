@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from websockets.sync.client import connect
 from fastapi.responses import StreamingResponse
 import uvicorn
 
@@ -59,29 +59,41 @@ class RelayTests(unittest.TestCase):
             async def endpoint(ws:WebSocket):
                 await relay_socket(ws, rt, choose)
             def run(ws, **body):
-                ws.send_json(dict(type="response.create",model="test",store=False,**body))
+                ws.send(json.dumps(dict(type="response.create",model="test",store=False,**body)))
                 while True:
-                    event=ws.receive_json()
+                    event=json.loads(ws.recv(timeout=10))
                     if event["type"] in ("response.completed","response.failed","error"):
                         return event
-            with TestClient(router) as client:
-                with client.websocket_connect("/v1/responses") as first:
-                    a=run(first,input="alpha")
-                    self.assertEqual(a["type"],"response.completed")
-                    rid=a["response"]["id"]
-                    with client.websocket_connect("/v1/responses") as second:
-                        b=run(second,input="beta")
-                        self.assertEqual(b["type"],"response.completed")
-                        self.assertIn("worker1",json.dumps(b))
-                    c=run(first,input="continued",previous_response_id=rid)
-                    self.assertEqual(c["type"],"response.completed")
-                    self.assertIn("worker0",json.dumps(c))
-                    self.assertEqual([m["content"] for m in seen[0][-1]],["alpha","worker0","continued"])
-                with client.websocket_connect("/v1/responses") as third:
-                    err=run(third,input="unrelated",previous_response_id=rid)
-                    self.assertEqual(err["error"]["code"],"previous_response_not_found")
-                self.assertEqual(rt.load,[0,0])
-                self.assertEqual(rt.served,[2,2])
+            # Exercise a real downstream network socket too: TestClient's
+            # immediate ASGI cancellation is not a WebSocket close handshake.
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            uri = "ws://127.0.0.1:" + str(sock.getsockname()[1]) + "/v1/responses"
+            server = uvicorn.Server(uvicorn.Config(router, log_level="error", lifespan="on"))
+            thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+            workers.append((server, thread, sock))
+            thread.start()
+            end = time.monotonic() + 5
+            while not server.started and time.monotonic() < end:
+                time.sleep(.01)
+            self.assertTrue(server.started)
+            with connect(uri, proxy=None, close_timeout=2) as first:
+                a=run(first,input="alpha")
+                self.assertEqual(a["type"],"response.completed")
+                rid=a["response"]["id"]
+                with connect(uri, proxy=None, close_timeout=2) as second:
+                    b=run(second,input="beta")
+                    self.assertEqual(b["type"],"response.completed")
+                    self.assertIn("worker1",json.dumps(b))
+                c=run(first,input="continued",previous_response_id=rid)
+                self.assertEqual(c["type"],"response.completed")
+                self.assertIn("worker0",json.dumps(c))
+                self.assertEqual([m["content"] for m in seen[0][-1]],["alpha","worker0","continued"])
+            with connect(uri, proxy=None, close_timeout=2) as third:
+                err=run(third,input="unrelated",previous_response_id=rid)
+                self.assertEqual(err["error"]["code"],"previous_response_not_found")
+            self.assertEqual(rt.load,[0,0])
+            self.assertEqual(rt.served,[2,2])
         finally:
             for server,thread,sock in workers:
                 server.should_exit=True

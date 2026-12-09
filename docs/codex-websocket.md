@@ -77,3 +77,13 @@ live GPU workload for timing and cache correctness. Compare identical tasks,
 reasoning effort and summary settings across HTTP and WS (set
 QE_CODEX_WEBSOCKETS=0 and restart to force HTTP). Do not infer a GPU speedup
 from transport counters alone.
+
+### Live native acceptance (local GPU)
+
+Run `python tests/codex_live_websocket.py --rounds 3` against an idle local
+QEngine. It checks actual native warmup counters, zero generated tokens during
+warmup, same-prefix KV reuse, greedy replay parity and retention counters. It
+reports HTTP and WS time to first text separately from combined warmup and
+continuation duration in `codex-live-websocket.json`. A cold warmup does not
+eliminate prefill work; it moves it ahead of generation. The benchmark does not
+assert a speedup, and it exits nonzero if its native acceptance checks fail.

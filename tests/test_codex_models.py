@@ -169,6 +169,19 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(merged, current)
         self.assertTrue(all(m["visibility"] == "list" for m in old["models"]))
 
+    def test_replica_transport_capability_intersection(self):
+        old, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        new = dict(old, supports_websockets=True, supports_prefill_only=True)
+        ws_only = dict(old, supports_websockets=True, supports_prefill_only=False)
+        self.assertEqual(merge_replica_catalogs([old, old]), old)
+        self.assertEqual(merge_replica_catalogs([new, new]), new)
+        mixed = merge_replica_catalogs([new, old])
+        self.assertFalse(mixed["supports_websockets"])
+        self.assertFalse(mixed["supports_prefill_only"])
+        mixed = merge_replica_catalogs([new, ws_only])
+        self.assertTrue(mixed["supports_websockets"])
+        self.assertFalse(mixed["supports_prefill_only"])
+
     def test_qwen38_and_openai_list(self):
         c, aliases = model_catalog("qwen38", QWEN_RULES, 262144)
         self.assertIn("qwen38-medium", aliases)
