@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE.parent / "server"))
 from codex_profile import checked_models, fetch_catalog, local_base
 
 COUNTERS = ("direct_mode_requests", "failed_responses", "incomplete_responses",
-            "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls", "native_js_calls", "first_attempt_native_calls", "bridge_calls", "invalid_tool_attempts",
+            "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls", "native_js_calls", "first_attempt_native_calls", "native_patch_calls", "first_attempt_patch_calls", "bridge_calls", "invalid_tool_attempts",
             "tool_retries", "recovered_tool_turns", "stream_failures", "stream_disconnects", "logical_input_tokens",
             "cached_input_tokens", "computed_prefill_tokens", "retry_generated_tokens", "tool_generation_tokens")
 
@@ -228,9 +228,9 @@ def exercise(args, codex, project, fixture_path, model, report):
     report["totals"] = dict(totals)
     slots = totals["first_attempt_tool_call_slots"]
     report["first_attempt_native_tool_validity"] = totals["first_attempt_valid_native_tool_calls"] / slots if slots else 0.0
-    delivered = totals["native_js_calls"] + totals["bridge_calls"]
+    delivered = totals["native_js_calls"] + totals["native_patch_calls"] + totals["bridge_calls"]
     report["first_attempt_native_fraction_of_delivered_orchestration_calls"] = (
-        totals["first_attempt_native_calls"] / delivered if delivered else 0.0)
+        (totals["first_attempt_native_calls"] + totals["first_attempt_patch_calls"]) / delivered if delivered else 0.0)
 
 
 def main():

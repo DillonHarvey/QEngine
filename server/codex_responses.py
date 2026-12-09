@@ -14,14 +14,14 @@ log = logging.getLogger(__name__)
 from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from codex_tool_protocol import ToolRegistry, output_content, chat_sse
+from codex_tool_protocol import ToolRegistry, output_content, chat_sse, validate_utf8_text, json_arguments
 from codex_completion import (TurnError, retries, validate_turn, accumulate_usage, checked_result,
                               checked_usage, checked_phase, resolve_message_phase, NONFINAL_PHASES,
                               legacy_progress_prefixes, progress_candidate, response_usage,
                               validate_call_envelopes, validate_request_options)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
-from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
+from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance, is_raw_patch
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
@@ -166,6 +166,7 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
             if kind == "custom_tool_call":
                 if "arguments" in item or not isinstance(item.get("input"), str):
                     raise ValueError("replayed custom_tool_call requires raw string input")
+                validate_utf8_text(item["input"])
                 args = json.dumps({"input": item["input"]}, ensure_ascii=False)
             else:
                 args = item.get("arguments")
@@ -911,11 +912,15 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         raise ValueError("Generated call ID was already used in this conversation.")
                     registry.validate_call(call)
                 items = [call_item(c) for c in normalized]
-                bridged = sum(a is not b for a, b in zip(calls, normalized))
-                native = sum(c["function"]["name"] == registry.code_mode_exec for c in normalized) - bridged
+                patches = sum(a is not b and a["function"]["name"] == registry.code_mode_exec
+                              and is_raw_patch(json_arguments(a["function"]["arguments"]).get("input"))
+                              for a, b in zip(calls, normalized))
+                bridged = sum(a is not b for a, b in zip(calls, normalized)) - patches
+                native = sum(c["function"]["name"] == registry.code_mode_exec for c in normalized) - bridged - patches
                 count_tool_batch(len(items), len(items) - bridged, attempt)
                 metrics.add(validated_calls=len(items), native_js_calls=native, bridge_calls=bridged,
                             first_attempt_native_calls=native if attempt == 0 else 0,
+                            native_patch_calls=patches, first_attempt_patch_calls=patches if attempt == 0 else 0,
                             discovery_calls=sum(i["type"] == "tool_search_call" for i in items))
                 return normalized, items, phase
             except TurnError as ex:

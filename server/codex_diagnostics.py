@@ -36,7 +36,7 @@ COUNTERS = (
     "requests", "direct_mode_requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
     "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
     "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls",
-    "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
+    "native_patch_calls", "first_attempt_patch_calls", "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
     "nonterminal_response_attempts", "nonterminal_response_retries",
     "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",

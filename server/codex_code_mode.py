@@ -2,7 +2,7 @@
 import json
 import re
 
-from codex_tool_protocol import json_arguments
+from codex_tool_protocol import json_arguments, validate_utf8_text
 
 
 def _shell_properties(description):
@@ -64,6 +64,31 @@ def _shell_properties(description):
     return props
 
 
+_PATCH_START = re.compile(r"\A\*\*\* Begin Patch\r?\n")
+_PATCH_END = re.compile(r"(?:\r?\n)\*\*\* End Patch(?:\r?\n)?\Z")
+
+
+def _patch_available(description):
+    """Only a canonical, unambiguous host freeform declaration grants routing."""
+    sections = re.findall(r"(?m)^### `apply_patch`[ \t]*\r?\n([\s\S]*?)(?=^### |^## |\Z)", description)
+    return len(sections) == 1 and bool(re.search(
+        r"(?m)^exec tool declaration:\r?\n```ts\r?\n"
+        r"declare const tools:\s*\{\s*apply_patch\(input:\s*string\)\s*:\s*Promise<unknown>;\s*\};\r?\n"
+        r"```\s*\Z", sections[0]))
+
+
+def is_raw_patch(source):
+    return isinstance(source, str) and bool(_PATCH_START.match(source))
+
+
+def patch_source(patch):
+    """Make a host call with a JSON string literal, never a shell or template literal."""
+    validate_utf8_text(patch)
+    if not is_raw_patch(patch) or not _PATCH_END.search(patch):
+        raise ValueError("Raw file edit requires complete Begin Patch and End Patch lines.")
+    return "text(await tools.apply_patch(" + json.dumps(patch, ensure_ascii=True) + "));"
+
+
 def configure_code_mode(translated, registry, custom):
     """Identify the request's host tools. Do not add an alias or widen their schemas."""
     functions = {tool["function"]["name"]: tool["function"] for tool in translated.get("tools", [])}
@@ -94,6 +119,15 @@ def configure_code_mode(translated, registry, custom):
                 and "cell_id" in f.get("parameters", {}).get("properties", {})):
             registry.code_mode_wait = name
     registry.code_mode_shell = _shell_properties(desc)
+    patch_desc = desc if registry.patch_update is None else registry.patch_update
+    registry.code_mode_patch = (_patch_available(patch_desc) and "apply_patch" not in registry.declarations)
+    if registry.code_mode_patch:
+        functions[alias]["description"] += (
+            "\nFor file edits, prefer the native host apply_patch. As a special input form, send the complete "
+            "literal patch starting with *** Begin Patch and ending with *** End Patch in the single input "
+            "parameter. QEngine safely calls the host apply_patch with that exact string. Do not wrap it in "
+            "JavaScript, Markdown, PowerShell, or a shell command. Inspect the result and verify the file. "
+            "For other operations use ordinary raw JavaScript. Never retry a possibly applied edit without readback.")
     if registry.shell_update is not None:
         registry.code_mode_shell = _shell_properties(registry.shell_update)
     # A declared direct tool has priority, even if a choice filter excludes it.
@@ -104,6 +138,7 @@ def configure_code_mode(translated, registry, custom):
 def _validate_source(source):
     if not isinstance(source, str) or not source.strip():
         raise ValueError("The Code Mode tool requires nonempty JavaScript source.")
+    validate_utf8_text(source)
     first, _, rest = source.partition("\n")
     first = first.lstrip()
     if not first.startswith("// @exec:"):
@@ -135,6 +170,12 @@ def normalize_code_mode_calls(calls, registry):
         if name == exec_name and "input" in args:
             if set(args) != {"input"}:
                 raise ValueError("JavaScript input must be the only argument.")
+            if is_raw_patch(args["input"]):
+                if not registry.code_mode_patch:
+                    raise ValueError("Native host apply_patch is not advertised; use an available tool.")
+                source = patch_source(args["input"])
+                normalized.append(dict(call, function={"name": exec_name, "arguments": json.dumps({"input": source})}))
+                continue
             _validate_source(args["input"])
             normalized.append(call)
             continue
@@ -159,6 +200,8 @@ def retry_guidance(registry, translated, reason):
         note += " Available top-level tools: " + names + "."
     if registry.code_mode_exec:
         note += " Call " + registry.code_mode_exec + " with just input containing raw JavaScript. Use the declared nested signatures."
+        if registry.code_mode_patch:
+            note += " For file edits send a complete raw Begin Patch/End Patch input; no shell escaping."
         if registry.code_mode_shell:
             note += ' For shell commands, use text(await tools.exec_command({cmd:"..."})).'
     return note

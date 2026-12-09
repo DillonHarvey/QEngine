@@ -48,6 +48,14 @@ def json_arguments(raw):
     return args
 
 
+def validate_utf8_text(value):
+    """Reject lone surrogate code points before a UTF-8 wire or host dispatch."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ValueError("Freeform input must contain valid Unicode scalar values.") from None
+
+
 def schema_validator(schema):
     # An empty referencing registry resolves local pointers without network access.
     try:
@@ -121,6 +129,8 @@ class ToolRegistry:
         self.code_mode_wait = None
         self.code_mode_discovery = False
         self.shell_update = None
+        self.patch_update = None
+        self.code_mode_patch = False
         self._validators = {}
         self._wire_specs = {}
         self.incremental_specs = []
@@ -135,6 +145,7 @@ class ToolRegistry:
         if spec["type"] == "custom":
             if set(args) != {"input"} or not isinstance(args["input"], str):
                 raise ValueError("A freeform tool takes exactly one string input.")
+            validate_utf8_text(args["input"])
         else:
             if alias not in self._validators:
                 self._validators[alias] = schema_validator(spec["parameters"])
@@ -196,6 +207,7 @@ class ToolRegistry:
             return  # Only a discovery result activates a deferred declaration.
         if kind == "custom" and (name == "exec" or "// @exec:" in str(tool.get("format", {}))):
             self.shell_update = None
+            self.patch_update = None
         self._wire_specs[alias] = ({"type": "namespace", "name": namespace, "description": namespace_description,
                                     "tools": [tool]} if namespace_description else dict(tool, namespace=namespace))
         spec = copy.deepcopy(tool)
@@ -236,6 +248,8 @@ class ToolRegistry:
             if header == remove_exec:
                 if "Tool: tools.exec_command" in names:
                     self.shell_update = ""
+                if "Tool: tools.apply_patch" in names:
+                    self.patch_update = ""
                 continue
             for alias in list(self.declarations):
                 _, ns, name = self.identities[alias]
@@ -249,6 +263,8 @@ class ToolRegistry:
             self.exec_notices.append(content)
             if "\n### `exec_command`\n" in content:
                 self.shell_update = content
+            if "\n### `apply_patch`\n" in content:
+                self.patch_update = content
         elif content.startswith(remove_exec + "\n"):
             self.exec_notices.append(content)
 

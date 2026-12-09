@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from codex_code_mode import normalize_code_mode_calls
+from codex_code_mode import normalize_code_mode_calls, patch_source
 from codex_responses import install_responses, model_messages, translate
 from codex_tool_protocol import ToolRegistry, json_arguments, wire_name
 
@@ -82,6 +82,46 @@ class NativeProtocolTests(unittest.TestCase):
         bridged = normalize_code_mode_calls([call("exec_command", original)], registry)[0]
         source = json.loads(bridged["function"]["arguments"])["input"]
         self.assertEqual(json.loads(source.removeprefix("text(await tools.exec_command(").removesuffix("));")), original)
+
+    def test_native_patch_payload_is_exact_and_permission_gated(self):
+        section = ("### `apply_patch`\nNative file editor.\n\nexec tool declaration:\n"
+                   "```ts\ndeclare const tools: { apply_patch(input: string): Promise<unknown>; };\n```")
+        spec = dict(EXEC, description=EXEC["description"] + "\n\n" + section)
+        out, registry = self.translate_tools([spec])
+        self.assertTrue(registry.code_mode_patch)
+        self.assertIn("literal patch", out["tools"][0]["function"]["description"])
+        line = '+Unicode 雪 😀 \u2028 \u2029, C:\\Users\\Dillon, "quotes", ' + chr(96) + chr(36) + '{x}' + chr(96) + ' {"a":"\\\\b"}'
+        for newline in ("\n", "\r\n"):
+            patch_text = newline.join(["*** Begin Patch", "*** Add File: fixture.txt", line,
+                                      "+", "+" + "x" * 131072, "*** End Patch", ""])
+            original = call("run_js", {"input": patch_text})
+            converted = normalize_code_mode_calls([original], registry)[0]
+            self.assertEqual(converted["id"], original["id"])
+            source = json.loads(converted["function"]["arguments"])["input"]
+            self.assertEqual(json.loads(source.removeprefix("text(await tools.apply_patch(").removesuffix("));")), patch_text)
+            registry.validate_call(converted)
+            self.assertNotIn("exec_command", source)
+            self.assertEqual(json.loads(original["function"]["arguments"])["input"], patch_text)
+        for invalid in ("*** Begin Patch\n+truncated", "*** Begin Patch\n+\ud800\n*** End Patch"):
+            with self.assertRaises(ValueError):
+                normalize_code_mode_calls([call("run_js", {"input": invalid})], registry)
+        for declaration in (EXEC, dict(spec, description=spec["description"].replace("input: string", "args: object")),
+                            dict(spec, description=spec["description"] + "\n\n" + section)):
+            _, disabled = self.translate_tools([declaration])
+            self.assertFalse(disabled.code_mode_patch)
+            with self.assertRaises(ValueError):
+                normalize_code_mode_calls([call("run_js", {"input": patch_text})], disabled)
+        direct = {"type": "custom", "name": "apply_patch"}
+        _, direct_registry = self.translate_tools([spec, direct])
+        self.assertFalse(direct_registry.code_mode_patch)
+        native = call("apply_patch", {"input": patch_text})
+        self.assertIs(normalize_code_mode_calls([native], direct_registry)[0], native)
+        direct_registry.validate_call(native)
+        # Ordinary JS remains byte-for-byte unchanged, including a literal patch string.
+        js = call("run_js", {"input": patch_source(patch_text)})
+        self.assertIs(normalize_code_mode_calls([js], registry)[0], js)
+        with self.assertRaises(ValueError):
+            direct_registry.validate_call(call("apply_patch", {"input": "\ud800"}))
 
     def test_fallback_rejects_arguments_pragmas_and_ambiguity(self):
         _, reg = self.translate_tools([NS])
