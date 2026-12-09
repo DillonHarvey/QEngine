@@ -6,6 +6,7 @@ outer tool markers are token identities supplied by Detok. Parameter markup is
 ordinary text, so standalone delimiter lines inside a raw value are reserved.
 """
 import json
+import math
 import re
 
 from content_markers import OUT_MARK, mark, unmark
@@ -37,16 +38,28 @@ def _nonfinite(_):
     raise EnvelopeError("non-finite number in JSON argument")
 
 
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise EnvelopeError("non-finite number in JSON argument")
+    return number
+
+
 def _typed_value(value, schema):
     kind = schema.get("type") if isinstance(schema, dict) else None
     if kind == "string":
         return value
     try:
-        return json.loads(value, object_pairs_hook=_reject_duplicates, parse_constant=_nonfinite)
+        return json.loads(value, object_pairs_hook=_reject_duplicates, parse_constant=_nonfinite,
+                          parse_float=_finite_float)
     except json.JSONDecodeError:
         if kind and "string" not in (kind if isinstance(kind, list) else [kind]):
             raise EnvelopeError("invalid JSON for a typed argument") from None
         return value
+    except EnvelopeError:
+        raise
+    except (ValueError, RecursionError):
+        raise EnvelopeError("JSON argument exceeds decoder limits") from None
 
 
 def parse_body(block, schemas):

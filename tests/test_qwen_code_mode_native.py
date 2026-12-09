@@ -67,6 +67,16 @@ class NativeEnvelopes(unittest.TestCase):
         self.assertEqual(parse_batch(envelope(JS, [("input", scripts[1])], newline="\r\n"), SCHEMAS)[0]
                          ["arguments"]["input"], scripts[1])
 
+    def test_unrepresentable_json_is_a_safe_envelope_error(self):
+        schemas = {WAIT: {"properties": {"arg": {"type": "number"}}}}
+        too_long = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        cases = ["1e9999", "-Infinity", "[" * 1200]
+        if too_long:
+            cases.append("9" * (too_long + 1))
+        for raw in cases:
+            with self.assertRaises(EnvelopeError):
+                parse_batch(envelope(WAIT, [("arg", raw)]), schemas)
+
     def test_batch_is_atomic(self):
         good = envelope(JS, [("input", "text(1)")])
         wait = envelope(WAIT, [("cell_id", "123")])
