@@ -16,6 +16,10 @@ Incremental declarations and partial tool results follow the owning conversation
 
 [Protocol audit, compatibility matrix, test commands and limitations](docs/codex-code-mode-acceptance.md) · [Tool transport](docs/codex-tool-protocol.md) · [Model profile](docs/codex-profile.md)
 
+## Model picker compatibility
+
+The Codex catalog now exposes only the flexible loaded checkpoint in the model picker. Its existing fixed-effort aliases are marked `hide` (the upstream 0.174.0 protocol maps only `list` to `show_in_picker`), remain accepted by the API, and stay hidden when merging old and new replica catalogs. Profile refresh migrates old fixed selections to the main slug with the same reasoning effort. Regression coverage includes both Qwen families, all six alias migrations, profile idempotence, API routing and mixed-version replica visibility. The new regression cases require CI execution; the interactive Windows picker has not been tested in this environment.
+
 ## Verification and measurements
 
 * [Windows and Ubuntu CPU and official Codex 0.174.0 interoperability](https://github.com/DillonHarvey/QEngine/actions/runs/48231231505) passed on both platforms. The client executed JavaScript in its own host, yielded and resumed a cell, replayed its result, and completed an app-server goal. Request captures agree on the declaration shapes, call identities and replay sequence. The controlled inference output makes this an interoperability measurement.

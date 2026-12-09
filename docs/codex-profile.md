@@ -2,7 +2,7 @@
 
 The Codex branch serves a normal OpenAI model list at `GET /v1/models` and a Codex model catalog at `GET /v1/codex/models`. Requests to `/v1/models?client_version=...` also return the Codex catalog. The catalog uses the loaded engine's fitted per-sequence context window, not its aggregate KV capacity. Replica mode uses the smallest context of the responding replicas.
 
-For loaded Qwen4 and Qwen3.8 checkpoints the Codex base slug supports none, low, medium, high, xhigh and max. The catalog exposes a flexible base model plus fixed-effort aliases of that same checkpoint. These aliases do not load separate model weights. The flexible model defaults to xhigh when supported. Fixed aliases override stale reasoning values in a request. Unknown Responses model IDs return model_not_found.
+For loaded Qwen4 and Qwen3.8 checkpoints the Codex base slug supports none, low, medium, high, xhigh and max. The Codex picker lists only the flexible base model; its reasoning submenu contains all six efforts. Fixed-effort aliases of the same checkpoint remain in the catalog with Codex visibility `hide` for API and old-session compatibility. They do not load separate model weights. The flexible model defaults to xhigh when supported. Fixed aliases override stale reasoning values in a request. Unknown Responses model IDs return model_not_found.
 
 Default Codex budgets (1k = 1024 tokens):
 
@@ -24,7 +24,7 @@ python server/codex_profile.py
 codex --profile qwen
 ```
 
-Use `/model` in Codex to choose the base model and its reasoning level or a fixed preset. Restart Codex after a checkpoint or context change. The helper reads the live catalog, writes `qwen.models.json` and `qwen.config.toml` in CODEX_HOME (default ~/.codex), and sets reasoning xhigh when available, automatic summaries, actual context, and a conservative auto-compaction threshold (80 percent of the context). It leaves unrelated settings intact, backs up changed configuration files, and migrates only the obsolete inline qwen profile. It does not change credentials, sandbox, or approval policy. Hosted web search and Responses WebSockets are disabled for this local provider. A fresh Codex installation must support named profile files (0.134 or newer).
+Use `/model` in Codex to choose the base model and then its reasoning level. Refreshing an old profile with a selected fixed alias migrates it to the base slug while preserving its effective reasoning level in normal and plan mode. Restart Codex after a checkpoint or context change. The helper reads the live catalog, writes `qwen.models.json` and `qwen.config.toml` in CODEX_HOME (default ~/.codex), and sets reasoning xhigh when available, automatic summaries, actual context, and a conservative auto-compaction threshold (80 percent of the context). It leaves unrelated settings intact, backs up changed configuration files, and migrates only the obsolete inline qwen profile. It does not change credentials, sandbox, or approval policy. Hosted web search and Responses WebSockets are disabled for this local provider. A fresh Codex installation must support named profile files (0.134 or newer).
 
 To supervise server startup and refresh the profile when the fitted context is known:
 
@@ -44,6 +44,6 @@ The Codex client owns discovery, execution and permissions. Do not disable MCP s
 
 Validate with fresh hey sessions, local read-only commands, MCP discovery/execution, concurrent calls, subagents and /goal. Compare actual logical input tokens, not just cached input. CPU tests simulate the model; real Windows/CUDA/Codex validation is required before claiming a token reduction.
 
-The native Windows single-server startup refreshes the local Qwen profile on a loopback port 8080. The profile preserves a valid selected model alias, reasoning preference, reasoning-summary setting and provider-specific options when refreshed. Set `QENGINE_CODEX_AUTO_PROFILE=0` to opt out of server-side refresh. A supervised launch with `--home` updates only the requested profile directory.
+The native Windows single-server startup refreshes the local Qwen profile on a loopback port 8080. The profile preserves valid model and reasoning preferences, reasoning-summary settings and provider-specific options when refreshed; hidden fixed-effort aliases migrate to the base model. Set `QENGINE_CODEX_AUTO_PROFILE=0` to opt out of server-side refresh. A supervised launch with `--home` updates only the requested profile directory.
 
 See the pinned source matrix, CPU host checks and Windows live test commands in the [Code Mode acceptance guide](codex-code-mode-acceptance.md).

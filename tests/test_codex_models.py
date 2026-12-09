@@ -82,7 +82,25 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(aliases["qwen4-off"], "none")
         self.assertFalse(c["models"][0]["supports_reasoning_effort_updates"])
 
-    def test_refresh_keeps_valid_selection_and_provider_options(self):
+    def test_picker_lists_only_primary_for_both_qwen_families(self):
+        for rules in (QWEN4_RULES, QWEN_RULES):
+            catalog, aliases = model_catalog("qwen", rules, 1048576)
+            visible = [m for m in catalog["models"] if m["visibility"] == "list"]
+            self.assertEqual([m["slug"] for m in visible], ["qwen"])
+            self.assertEqual([level["effort"] for level in visible[0]["supported_reasoning_levels"]],
+                             ["none", "low", "medium", "high", "xhigh", "max"])
+            hidden = {m["slug"]: m for m in catalog["models"] if m["visibility"] == "hide"}
+            self.assertEqual(set(hidden), set(aliases))
+            for slug, effort in aliases.items():
+                self.assertTrue(hidden[slug]["supported_in_api"])
+                self.assertEqual(hidden[slug]["default_reasoning_level"], effort)
+            with tempfile.TemporaryDirectory() as d:
+                home = Path(d)
+                install_profile(catalog, home)
+                saved = json.loads((home / "qwen.models.json").read_text())
+                self.assertEqual(saved, catalog)
+
+    def test_refresh_migrates_alias_and_preserves_provider_options(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             catalog, _ = model_catalog("test-qwen", QWEN4_RULES, 1048576)
@@ -95,13 +113,49 @@ class CatalogTests(unittest.TestCase):
             install_profile(catalog, home)
             self.assertEqual(path.read_bytes(), first)
             data = tomllib.loads(first.decode())
-            self.assertEqual(data["model"], "test-qwen-low")
+            self.assertEqual(data["model"], "test-qwen")
             self.assertEqual(data["model_reasoning_effort"], "low")
+            self.assertEqual(data["plan_mode_reasoning_effort"], "low")
             self.assertEqual(data["model_reasoning_summary"], "detailed")
             self.assertTrue(data["hide_agent_reasoning"])
             provider = data["model_providers"]["qengine_local"]
             self.assertEqual(provider["request_max_retries"], 2)
             self.assertEqual(provider["stream_idle_timeout_ms"], 170000)
+
+    def test_refresh_migrates_every_fixed_alias_and_preserves_flexible_efforts(self):
+        catalog, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            profile = home / "qwen.config.toml"
+            saved = home / "qwen.models.json"
+            for slug, effort in aliases.items():
+                old_catalog = {"models": [dict(m, visibility="list") for m in catalog["models"]]}
+                saved.write_text(json.dumps(old_catalog), encoding="utf-8")
+                profile.write_text(f'model = "{slug}"\nmodel_reasoning_effort = "xhigh"\n'
+                                   'plan_mode_reasoning_effort = "high"\n', encoding="utf-8")
+                install_profile(catalog, home)
+                config = tomllib.loads(profile.read_text())
+                self.assertEqual(config["model"], "qwen4")
+                self.assertEqual(config["model_reasoning_effort"], effort)
+                self.assertEqual(config["plan_mode_reasoning_effort"], effort)
+                self.assertEqual(json.loads(saved.read_text()), catalog)
+                before = profile.read_bytes()
+                install_profile(catalog, home)
+                self.assertEqual(profile.read_bytes(), before)
+            profile.write_text('model = "qwen4"\nmodel_reasoning_effort = "medium"\n'
+                               'plan_mode_reasoning_effort = "max"\n', encoding="utf-8")
+            install_profile(catalog, home)
+            config = tomllib.loads(profile.read_text())
+            self.assertEqual(config["model_reasoning_effort"], "medium")
+            self.assertEqual(config["plan_mode_reasoning_effort"], "max")
+
+    def test_mixed_replica_catalogs_do_not_reveal_hidden_aliases(self):
+        current, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
+        old = {"models": [dict(m, visibility="list") for m in current["models"]]}
+        for catalogs in ([old, current], [current, old]):
+            merged = merge_replica_catalogs(catalogs)
+            self.assertEqual(merged, current)
+        self.assertTrue(all(m["visibility"] == "list" for m in old["models"]))
 
     def test_qwen38_and_openai_list(self):
         c, aliases = model_catalog("qwen38", QWEN_RULES, 262144)

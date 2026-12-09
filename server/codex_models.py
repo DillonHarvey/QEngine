@@ -56,12 +56,12 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
         output = CODEX_MAX_OUTPUT_LIMIT if e == "max" else CODEX_OUTPUT_LIMIT
         return f"{thinking:,} thinking tokens; {output:,} total generation tokens (default limits)."
 
-    def entry(slug, name, options, effort, priority, description):
+    def entry(slug, name, options, effort, priority, description, *, visibility="list"):
         return {
             "slug": slug, "display_name": name, "description": description,
             "default_reasoning_level": effort,
             "supported_reasoning_levels": [{"effort": e, "description": describe(e)} for e in options],
-            "shell_type": "shell_command", "visibility": "list", "supported_in_api": True,
+            "shell_type": "shell_command", "visibility": visibility, "supported_in_api": True,
             "priority": priority, "availability_nux": None, "upgrade": None,
             "base_instructions": BASE_INSTRUCTIONS,
             "model_messages": {"instructions_template": BASE_INSTRUCTIONS},
@@ -86,8 +86,11 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
         for i, effort in enumerate(levels, 1):
             slug = model_name + "-" + ("off" if effort == "none" else effort)
             aliases[slug] = effort
+            # Codex already displays these efforts under the primary model.
+            # Keep legacy slugs resolvable, but never list them as separate models.
             models.append(entry(slug, model_name + " / " + ("Off" if effort == "none" else effort.upper()),
-                                (effort,), effort, i, "Same loaded checkpoint; fixed " + effort + " reasoning."))
+                                (effort,), effort, i, "Same loaded checkpoint; fixed " + effort + " reasoning.",
+                                visibility="hide"))
     return {"models": models}, aliases
 
 
@@ -134,6 +137,11 @@ def merge_replica_catalogs(catalogs):
             continue
         other = [m[slug] for m in by_slug]
         new = copy.deepcopy(item)
+        # Never re-expose a hidden compatibility alias during a mixed-version rollout.
+        if any(m.get("visibility") == "none" for m in other):
+            new["visibility"] = "none"
+        elif any(m.get("visibility") == "hide" for m in other):
+            new["visibility"] = "hide"
         for field in ("context_window", "max_context_window", "auto_compact_token_limit"):
             new[field] = min(m[field] for m in other)
         new["input_modalities"] = [m for m in item["input_modalities"]

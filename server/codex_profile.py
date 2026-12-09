@@ -111,8 +111,18 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
             if key not in profile:
                 profile.add(key, copy.deepcopy(value))
 
-    # Keep a user's selected alias if the current checkpoint still serves it.
+    # Migrate a formerly visible fixed-effort alias to the flexible primary model.
+    # Both effort settings used to be overridden by the fixed slug on the server.
     selected = next((m for m in models if m["slug"] == profile.get("model")), primary)
+    fixed = selected["default_reasoning_level"]
+    primary_efforts = {level["effort"] for level in primary["supported_reasoning_levels"]}
+    alias_slug = primary["slug"] + "-" + ("off" if fixed == "none" else fixed)
+    if (selected["slug"] == alias_slug and selected.get("visibility") == "hide"
+            and [level["effort"] for level in selected["supported_reasoning_levels"]] == [fixed]
+            and fixed in primary_efforts):
+        selected = primary
+        profile["model_reasoning_effort"] = fixed
+        profile["plan_mode_reasoning_effort"] = fixed
     efforts = {level["effort"] for level in selected["supported_reasoning_levels"]}
     for key in ("model_reasoning_effort", "plan_mode_reasoning_effort"):
         if profile.get(key) not in efforts:
