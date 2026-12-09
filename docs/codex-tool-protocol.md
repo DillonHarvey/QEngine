@@ -34,3 +34,12 @@ Open `/v1/codex/diagnostics` on the inference endpoint or the Codex tool transpo
 | Failed / disconnected streams | Failed terminal responses and streams that ended before their terminal frame was delivered. |
 
 The Flash KV archive checks its native build, model, layout and exact token prefix. Qwen4 adds a signature of the effective tokenizer, chat template, parser layout version, checkpoint configuration and shard metadata. Changing tools changes the rendered token sequence at the point of divergence. A new signature leaves existing archives in place under ordinary eviction policy. The first request with a new signature may need a cold prefill.
+
+
+## Replay and replica behavior
+
+Codex 0.174 sends `thread-id` and `session-id`. The adapter scopes stored responses to the thread when both are present. Responses continuations and compaction requests carrying `previous_response_id` use the owning worker. Parallel call results identify their originating call position in the Qwen prompt even when the client returns them out of order. Multiple notifications from a running JavaScript cell retain the same call ID.
+
+Durable replicas share scoped compaction snapshots in `codex-compaction/` under the configured disk cache. The opaque snapshot includes the live incremental catalog. Replay checks the owning scope before rendering the summary. Generic content references use a separate store. With no disk cache, a compaction reference names its originating worker and expires when that worker restarts. Requests combining memory-only references from different workers receive a replay-required error. Earlier unscoped `qe_compact_v1` references remain readable where their original content store is available.
+
+Default Codex incremental notices withdraw or replace client tool declarations. The adapter understands the release's bundled notice wording. Arbitrary catalog wording overrides can require client redeclaration to convey an equivalent change. Host-owned discovery, asynchronous cell execution, tool permissions, and JavaScript syntax/runtime errors remain client responsibilities. QEngine checks the exec pragma, freeform envelope and function arguments. It does not evaluate JavaScript or independently validate arbitrary client freeform grammars.

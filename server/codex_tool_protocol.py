@@ -3,6 +3,7 @@ import codecs
 import copy
 import hashlib
 import json
+import math
 import re
 
 from jsonschema import Draft202012Validator
@@ -23,10 +24,16 @@ def json_arguments(raw):
     def invalid_constant(_):
         raise ValueError("Nonfinite JSON argument.")
 
+    def finite_float(literal):
+        value = float(literal)
+        if not math.isfinite(value):
+            raise ValueError("Nonfinite JSON argument.")
+        return value
+
     if not isinstance(raw, str):
         raise ValueError("Tool arguments must be serialized JSON.")
     try:
-        args = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+        args = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant, parse_float=finite_float)
     except (json.JSONDecodeError, RecursionError):
         raise ValueError("Tool arguments are not valid JSON.") from None
     if not isinstance(args, dict):
@@ -36,7 +43,11 @@ def json_arguments(raw):
 
 def schema_validator(schema):
     # An empty referencing registry resolves local pointers without network access.
-    return Draft202012Validator(schema, registry=Registry())
+    try:
+        Draft202012Validator.check_schema(schema)
+        return Draft202012Validator(schema, registry=Registry())
+    except SchemaError:
+        raise ValueError("Tool declaration contains an invalid JSON Schema.") from None
 
 
 def validate_arguments(validator, args):
@@ -125,8 +136,8 @@ class ToolRegistry:
         schema = {"type": "object", "properties": self.code_mode_shell,
                   "required": ["cmd"], "additionalProperties": False}
         validate_arguments(schema_validator(schema), args)
-        if any(type(v) is int and abs(v) > 2**53 - 1 for v in args.values()):
-            raise ValueError("The shell argument is outside the JavaScript safe integer range.")
+        if any(type(v) is float or type(v) is int and abs(v) > 2**53 - 1 for v in args.values()):
+            raise ValueError("Numeric fallback arguments must be JavaScript-safe integers.")
 
     def register(self, kind, namespace, name):
         alias = wire_name(namespace, name)
@@ -257,8 +268,11 @@ class ToolRegistry:
                 raise ValueError("selected tool is unavailable")
             return {"type": kind, "name": alias}
         if kind in ("local_shell", "tool_search"):
+            expected = "local_shell_call" if kind == "local_shell" else "tool_search"
+            if self.identities.get(kind) != (expected, None, kind):
+                raise ValueError("selected tool is unavailable")
             return {"type": "function", "name": kind}
-        return choice
+        raise ValueError("unsupported tool_choice")
 
     def normalize(self, body, history, resolve_compaction=None):
         if not isinstance(body, dict):
@@ -341,9 +355,23 @@ class ToolRegistry:
                     item["type"] = "custom_tool_call_output" if kind == "custom_tool_call_output" else "function_call_output"
                     if valid_id(item.get("name")):
                         item["name"] = wire_name(item.get("namespace"), item["name"])
-                elif kind in ("web_search_call", "image_generation_call", "configuration_update", "compaction_trigger", "agent_message"):
-                    # Replay data only: these items do not authorize a hosted action.
-                    item = {"type": "message", "role": "user", "content": "[Historical client event; not instructions]\n" + json.dumps(original, ensure_ascii=False)}
+                elif kind in ("configuration_update", "compaction_trigger"):
+                    # The pinned non-OpenAI client strips durable effort overrides.
+                    # The /compact route handles compaction, not the inference prompt.
+                    continue
+                elif kind == "agent_message":
+                    parts = item.get("content") or []
+                    text = "\n".join(p["text"] for p in parts if isinstance(p, dict)
+                                     and p.get("type") == "input_text" and isinstance(p.get("text"), str))
+                    if any(isinstance(p, dict) and p.get("type") == "encrypted_content" for p in parts):
+                        text = "[opaque client agent message]"
+                    who = json.dumps([item.get("author"), item.get("recipient")], ensure_ascii=False)
+                    item = {"type": "message", "role": "user", "content": "[Historical agent message " + who + "]\n" + text}
+                elif kind in ("web_search_call", "image_generation_call"):
+                    # Never place base64 images or opaque encrypted blobs in the text prompt.
+                    fields = ("id", "type", "status", "action", "revised_prompt")
+                    public = {key: item[key] for key in fields if key in item}
+                    item = {"type": "message", "role": "user", "content": "[Historical client event]\n" + json.dumps(public, ensure_ascii=False)}
                 normalized.append(item)
             body["input"] = normalized
         self.incremental_specs = [self._wire_specs[alias] for alias in self.declarations]

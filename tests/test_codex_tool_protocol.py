@@ -129,6 +129,8 @@ class ProtocolTests(unittest.TestCase):
             async def chunks():
                 d = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_m", "function": {"name": wire_name("files", "read"), "arguments": '{"path":"café"}'}},
                                                            {"index": 1, "id": "call_extra", "function": {"name": wire_name("files", "read"), "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}
+                if len(seen) > 1:
+                    d = {"choices": [{"delta": {"content": "Received"}, "finish_reason": "stop"}]}
                 data = ("data: " + json.dumps(d, ensure_ascii=False) + "\r\n\r\ndata: [DONE]\r\n\r\n").encode()
                 for i in range(len(data)):
                     yield data[i:i+1]
@@ -145,7 +147,9 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(json.loads(items[0]["arguments"])["path"], "café")
             res2 = client.post("/v1/responses", json={"previous_response_id": events[-1]["response"]["id"], "input": [{"type": "function_call_output", "tool_call_id": items[0]["id"], "output": "ok"}], "stream": True, "tools": [ns("files")]})
             self.assertEqual(res2.status_code, 200)
+            self.assertIn("event: response.completed", res2.text)
             self.assertEqual(seen[-1]["messages"][-1]["tool_call_id"], "call_m")
+            self.assertEqual(seen[-1]["messages"][-1]["_qe_codex_result_position"], 1)
 
     def test_client_discovery_emits_native_call(self):
         async def chat(req):

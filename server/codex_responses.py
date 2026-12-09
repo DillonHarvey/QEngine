@@ -39,15 +39,13 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
         version, _, key = ref.partition(":")
         if version not in ("qe_compact_v1", "qe_compact_v2"):
             raise ValueError("unsupported compaction payload")
-        if compact_store is None:
-            raw = resolve(key)
-        else:
-            try:
-                raw = compact_store.get(key)
-            except ValueError:
-                raw = resolve(key)  # Legacy replica-local content before shared compaction.
+        # v1 is an explicitly shareable legacy text reference. v2 lives in a
+        # separate store and cannot be read by relabeling its key as v1/input_text_ref.
         if version == "qe_compact_v1":
-            return {"summary": raw}
+            return {"summary": resolve(key)}
+        if compact_store is None:
+            raise ValueError("scoped compaction store unavailable")
+        raw = compact_store.get(key)
         snapshot = json.loads(raw)
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("summary"), str):
             raise ValueError("invalid compaction payload")
@@ -61,15 +59,15 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
     messages.extend(copy.deepcopy(history))
     pending_reasoning = []
     call_aliases = {alias: cid for m in history for alias, cid in m.get('_qe_codex_call_aliases', {}).items()}
-    known_call_ids = {call["id"] for m in history for call in m.get("tool_calls", [])}
-    def pending_calls():
-        pending = {}
-        for message in messages:
-            for call in message.get("tool_calls") or []:
-                pending[call["id"]] = call
-            if message.get("role") == "tool":
-                pending.pop(message.get("tool_call_id"), None)
-        return pending
+    groups = {}
+    pending = {}
+    for message in history:
+        batch = message.get("tool_calls") or []
+        for position, call in enumerate(batch, 1):
+            groups[call["id"]] = (batch, position)
+            pending[call["id"]] = call
+        if message.get("role") == "tool":
+            pending.pop(message.get("tool_call_id"), None)
     def valid_id(value):
         return isinstance(value, str) and bool(value.strip())
     items = body.get("input", [])
@@ -91,21 +89,28 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
                 cid = item.get("id")
             if not valid_id(cid):
                 raise ValueError("function call requires call_id or item id")
-            if cid in known_call_ids:
+            if cid in groups:
                 raise ValueError("duplicate tool call ID")
-            known_call_ids.add(cid)
             if valid_id(item.get("id")):
                 if item["id"] in call_aliases:
                     raise ValueError("duplicate tool item ID")
                 call_aliases[item["id"]] = cid
-            args = item.get("arguments", json.dumps({"input": item.get("input", "")}))
-            if not isinstance(args, str):
-                raise ValueError("tool arguments must be a string")
+            if kind == "custom_tool_call":
+                if "arguments" in item or not isinstance(item.get("input"), str):
+                    raise ValueError("replayed custom_tool_call requires raw string input")
+                args = json.dumps({"input": item["input"]}, ensure_ascii=False)
+            else:
+                args = item.get("arguments")
+                if not isinstance(args, str):
+                    raise ValueError("replayed function_call requires serialized arguments")
             call = {"id": cid, "type": "function", "function": {"name": item["name"], "arguments": args}}
             if messages and messages[-1].get("tool_calls"):
                 messages[-1]["tool_calls"].append(call)
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+            batch = messages[-1]["tool_calls"]
+            groups[cid] = (batch, len(batch))
+            pending[cid] = call
             if valid_id(item.get("id")):
                 messages[-1].setdefault("_qe_codex_call_aliases", {})[item["id"]] = cid
             if pending_reasoning:
@@ -114,7 +119,6 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
         elif kind in ("function_call_output", "custom_tool_call_output"):
             cid = item.get("call_id")
             if not valid_id(cid):
-                pending = pending_calls()
                 # Only recover an identity from this request/history, never another agent.
                 ref = item.get("tool_call_id") or item.get("callId") or item.get("id")
                 ref = call_aliases.get(ref, ref) if valid_id(ref) else None
@@ -148,7 +152,13 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
                 cid = call_aliases.get(cid, cid)
             val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
             val = output_content(val)
-            messages.append({"role": "tool", "tool_call_id": cid, "content": remember_text(val)})
+            result_message = {"role": "tool", "tool_call_id": cid, "content": remember_text(val)}
+            if cid in groups:
+                group, position = groups[cid]
+                if len(group) > 1:
+                    result_message["_qe_codex_result_position"] = position
+            pending.pop(cid, None)
+            messages.append(result_message)
             if "_qe_codex_tools" in item:
                 messages[-1].update({k: item[k] for k in ("_qe_codex_tools", "_qe_codex_discovery") if k in item})
         elif kind == "message":
@@ -310,13 +320,15 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
     except (OSError, __import__("sqlite3").Error):
         content_store = ContentStore()
 
-    compact_store = content_store
-    shared = os.getenv("QE_REPLICA_COMPACTION_DIR") if os.getenv("QE_REPLICA_ID") else None
-    if shared:
-        try:
-            compact_store = ContentStore(shared)
-        except (OSError, sqlite3.Error):
-            log.warning("Shared compaction storage unavailable; using replica-local references.")
+    worker = os.getenv("QE_REPLICA_ID")
+    shared = os.getenv("QE_REPLICA_COMPACTION_DIR") if worker else None
+    compact_dir = shared or (os.path.join(cache_dir, "codex-compaction") if cache_dir else None)
+    try:
+        compact_store = ContentStore(compact_dir)
+    except (OSError, sqlite3.Error):
+        shared = None
+        compact_store = ContentStore()
+        log.warning("Durable compaction storage unavailable; using replica-local memory.")
 
     @app.post("/v1/cache/content")
     async def register_content(req: Request):
@@ -335,8 +347,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         except (OSError, ValueError, RuntimeError, __import__('sqlite3').Error) as ex:
             print(f'response disk history disabled: {ex}', flush=True)
     def close_stores():
-        if compact_store is not content_store:
-            compact_store.close()
+        compact_store.close()
         content_store.close()
         if durable is not None:
             durable.close()
@@ -467,14 +478,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             return JSONResponse({"error": {"message": "compaction did not finish; retain original context", "type": "server_error"}}, status_code=502)
         # QEngine-specific opaque reference, not OpenAI ciphertext. Missing/evicted content fails explicitly.
         try:
-            if context.scope or registry.incremental_specs or registry.exec_notices:
+            if worker or context.scope or registry.incremental_specs or registry.exec_notices:
                 payload = {"scope": context.scope, "summary": summary,
                            "catalog": registry.incremental_specs, "exec_notices": registry.exec_notices}
                 ref = "qe_compact_v2:" + compact_store.put(json.dumps(payload, ensure_ascii=False))
             else:
-                ref = "qe_compact_v1:" + compact_store.put(summary)
-            worker = os.getenv("QE_REPLICA_ID")
-            if worker and compact_store is content_store:
+                ref = "qe_compact_v1:" + content_store.put(summary)
+            if worker and not shared:
                 ref = "qe_r" + worker + ":" + ref
         except (ValueError, sqlite3.Error, OSError) as ex:
             return JSONResponse({"error": {"message": "compaction storage failed", "type": "server_error"}}, status_code=503)
@@ -576,6 +586,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             log.warning("Codex response failed (%s)", getattr(ex, "code", "server_error"))
             return dict(base, status="failed", output=list(output), usage=usage(u),
                         error={"code": getattr(ex, "code", "server_error"), "message": str(ex)})
+        prior_call_ids = {call["id"] for msg in translated["messages"] for call in (msg.get("tool_calls") or [])}
         def check_calls(calls, text, finish, malformed, attempt):
             # A truncated structured item never becomes executable. Validate parse
             # state first so no corrupt raw fragment reaches the legacy bridge.
@@ -586,6 +597,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 normalized = normalize_code_mode_calls(calls, registry)
                 validate_turn(text, normalized, finish, translated)
                 for call in normalized:
+                    if call["id"] in prior_call_ids:
+                        raise ValueError("Generated call ID was already used in this conversation.")
                     registry.validate_call(call)
                 items = [call_item(c) for c in normalized]
                 bridged = sum(a is not b for a, b in zip(calls, normalized))

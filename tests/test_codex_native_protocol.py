@@ -159,6 +159,10 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertNotIn("SCHEMA_PRIVATE_SENTINEL", json.dumps(requests[-1]["messages"]))
             body = {"input": compact["output"], "tools": [SEARCH]}
             self.assertEqual(c.post("/v1/responses", headers=b, json=body).status_code, 400)
+            key = compact["output"][0]["encrypted_content"].removeprefix("qe_compact_v2:")
+            for forged in ([{"type": "compaction", "encrypted_content": "qe_compact_v1:" + key}],
+                           [{"role": "user", "content": [{"type": "input_text_ref", "content_id": key}]}]):
+                self.assertEqual(c.post("/v1/responses", headers=b, json={"input": forged}).status_code, 400)
             r = c.post("/v1/responses", headers=a, json=body)
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual({t["function"]["name"] for t in requests[-1]["tools"]}, {"read", "tool_search"})
@@ -190,6 +194,24 @@ class NativeProtocolTests(unittest.TestCase):
                 self.assertEqual([i["name"] for i in r.json()["output"]], ["wait"])
                 self.assertEqual(requests[-1]["messages"][:-1], requests[-2]["messages"])
             self.assertEqual(replies, [])
+
+    def test_replayed_output_order_and_opaque_control_data(self):
+        prior = {"type": "function_call", "name": "read", "call_id": "call_first", "arguments": "{}"}
+        items = [prior, dict(prior, call_id="call_second"),
+                 {"type": "function_call_output", "call_id": "call_second", "output": "B"},
+                 {"type": "function_call_output", "call_id": "call_first", "output": "A"},
+                 {"type": "agent_message", "author": "a", "recipient": "b", "content": [
+                     {"type": "encrypted_content", "encrypted_content": "OPAQUE_SENTINEL"}]},
+                 {"type": "image_generation_call", "status": "completed", "result": "IMAGE_SENTINEL"},
+                 {"type": "configuration_update", "reasoning": {"effort": "xhigh"}}]
+        out, _ = translate({"input": items, "reasoning": {"effort": "low"}})
+        results = [m for m in out["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["_qe_codex_result_position"] for m in results], [2, 1])
+        self.assertEqual([m["content"] for m in results], ["B", "A"])
+        self.assertNotIn("SENTINEL", json.dumps(out["messages"]))
+        self.assertEqual(out["reasoning_effort"], "low")
+        with self.assertRaisesRegex(ValueError, "raw string input"):
+            translate({"input": [dict(prior, type="custom_tool_call", input="abc")]})
 
     def test_host_async_notify_and_final_replay_keep_same_call(self):
         prior = {"type": "custom_tool_call", "id": "ctc_1", "name": "run_js",
