@@ -4613,13 +4613,11 @@ def build_app(gen: Generator, args):
         tools = body.get("tools")
         kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                      off=gen.effort_rules.off))
-        kw.pop("qwen_code_mode", None)  # supplied only by the internal Responses tool registry
         code_exec = getattr(req, "qe_code_mode_exec", None) if TOOL_FORMAT == "qwen" else None
         if code_exec:
-            mode = {"exec": code_exec, "shell": bool(getattr(req, "qe_code_mode_shell", None)),
-                    "wait": getattr(req, "qe_code_mode_wait", None),
-                    "discovery": getattr(req, "qe_code_mode_discovery", False)}
-            kw["qwen_code_mode"] = gen.marks.protect(mode) if getattr(gen, "marks", None) else mode
+            from qwen_tool_envelope import prompt_tools
+            tools = prompt_tools(tools, code_exec, getattr(req, "qe_code_mode_shell", None),
+                                 getattr(req, "qe_code_mode_wait", None), getattr(req, "qe_code_mode_discovery", False))
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:

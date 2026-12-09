@@ -23,7 +23,11 @@ jobs:
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v
+      - name: Fetch the official Qwen4 tokenizer and template at a pinned revision
+        run: python tests/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
       - run: python tests/test_qwen_code_mode_native.py -v
+        env:
+          QE_CODEX_TEST_TOKENIZER: ${{ runner.temp }}/qwen4/tokenizer.json
       - run: python tests/test_codex_native_protocol.py -v
       - run: python tests/test_codex_release_fixture.py -v
       - run: python tests/test_codex_diagnostics.py -v
@@ -65,9 +69,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m pip install fastapi uvicorn tomlkit==0.13.3 jsonschema==4.26.0
+      - run: python -m pip install numpy tokenizers==0.22.2 Jinja2 fastapi uvicorn tomlkit==0.13.3 jsonschema==4.26.0
       - run: npm install -g @openai/codex@0.174.0
-      - run: python tests/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json
+      - uses: actions/checkout@v4
+        with:
+          ref: 8cfa757575e2bfc15e0539130675bd8ea0e0014e
+          path: prompt-baseline
+      - run: python tests/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
+      - run: python tests/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json --prompt-fixture "${{ runner.temp }}/codex-test-requests.json"
+      - name: Compare initial and replay token counts with the checkpoint template
+        run: python tests/codex_prompt_tokens.py compare prompt-baseline "${{ runner.temp }}/qwen4" "${{ runner.temp }}/codex-test-requests.json"
+      - name: Remove the transient isolated requests
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/codex-test-requests.json"
       - run: python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
       - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
       - uses: actions/upload-artifact@v4

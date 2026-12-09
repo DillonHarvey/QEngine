@@ -63,7 +63,7 @@ def stream(delta, finish):
     return StreamingResponse(chunks(), media_type="text/event-stream")
 
 
-def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False):
+def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None):
     executable = shutil.which(codex)
     if not executable:
         raise RuntimeError("Codex CLI not found: " + codex)
@@ -72,13 +72,16 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
         raise RuntimeError(f"Expected Codex {expected_version}, found {version}")
 
     app = FastAPI()
-    captures, steps = [], []
+    captures, steps, requests = [], [], []
     catalog, _ = model_catalog("qwen-smoke", QWEN4_RULES, 131072, tool_mode="code_mode_only")
 
     @app.middleware("http")
     async def capture_request(request: Request, call_next):
         if request.method == "POST" and request.url.path == "/v1/responses":
-            captures.append(sanitized_shape(await request.json()))
+            body = await request.json()
+            captures.append(sanitized_shape(body))
+            if prompt_fixture:
+                requests.append(body)
         return await call_next(request)
 
     async def inference(request):
@@ -152,6 +155,8 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
         if capture:
             Path(capture).write_text(json.dumps({"version": version, "requests": captures}, indent=2) + "\n",
                                      encoding="utf-8")
+        if prompt_fixture:
+            Path(prompt_fixture).write_text(json.dumps(requests, ensure_ascii=False), encoding="utf-8")
         expected_steps = ["custom", "goal"] if goal else ["custom", "wait", "replay"]
         if run.returncode or steps != expected_steps or FINAL not in run.stdout:
             # The test uses an isolated synthetic workspace and CODEX_HOME.
@@ -171,5 +176,6 @@ if __name__ == "__main__":
     parser.add_argument("--capture", help="write sanitized structural request captures")
     parser.add_argument("--no-environment", action="store_true", help="exercise a read-only app-server thread without filesystem environments")
     parser.add_argument("--goal", action="store_true", help="exercise the public thread/goal/set app-server flow")
+    parser.add_argument("--prompt-fixture", help="transient isolated synthetic smoke requests for local token counts")
     args = parser.parse_args()
-    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal)
+    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture)

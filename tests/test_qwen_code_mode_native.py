@@ -13,7 +13,7 @@ from app import Parser, Template, tool_calls_or_text
 from content_markers import mark
 from grammar import Constraint, allowed
 from qwen_code_constraint import CodeModeMatcher
-from qwen_tool_envelope import EnvelopeError, parse_batch, tool_schemas
+from qwen_tool_envelope import EnvelopeError, parse_batch, prompt_tools, tool_schemas
 from think_budget import ThinkControl
 
 JS = "qe_code_exec"
@@ -101,15 +101,15 @@ class NativeEnvelopes(unittest.TestCase):
         tmpl = Template(str(ROOT / "server/templates/qwen38_syssafe.jinja"))
         msgs = [{"role": "user", "content": "hello"}]
         def render(**mode):
-            return tmpl.render(msgs, TOOLS, enable_thinking=False, qwen_code_mode=mode)
-        base = render(exec=JS)
-        self.assertIn(JS + " in the function envelope", base)
+            return tmpl.render(msgs, prompt_tools(TOOLS, **mode), enable_thinking=False)
+        base = render(exec_name=JS)
+        self.assertIn("Use the native function envelope", base)
         self.assertNotIn("tools.exec_command", base)
-        full = render(exec=JS, shell=True, discovery=True, wait=WAIT)
+        full = render(exec_name=JS, shell=True, discovery=True, wait=WAIT)
         for needle in ("tools.exec_command", "ALL_TOOLS.filter", "call " + WAIT):
             self.assertIn(needle, full)
-        self.assertEqual(full, render(exec=JS, shell=True, discovery=True, wait=WAIT))
-        self.assertNotIn("JavaScript orchestration", tmpl.render(msgs, TOOLS))
+        self.assertEqual(full, render(exec_name=JS, shell=True, discovery=True, wait=WAIT))
+        self.assertNotIn("Use the native function envelope", tmpl.render(msgs, TOOLS))
 
 
 class NativeMasks(unittest.TestCase):
@@ -236,8 +236,9 @@ class NativeMasks(unittest.TestCase):
         path = os.environ.get("QE_CODEX_TEST_TOKENIZER")
         if not path:
             self.skipTest("set QE_CODEX_TEST_TOKENIZER to the checkpoint tokenizer.json")
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(path)
+        from model_profile import Profile
+        # Match production's Qwen4 tokenizer path, including decoder and pre-tokenizer patches.
+        tok, _, _ = Profile(Path(path).parent).tokenizer()
         eos = tok.token_to_id("<|im_end|>")
         c = Constraint(CodeModeMatcher(tok, [eos], TOOLS, JS, None, True, False), [eos])
         self.mask = np.zeros((8, (tok.get_vocab_size() + 31) // 32), dtype=np.uint32)

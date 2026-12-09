@@ -138,3 +138,24 @@ def tool_schemas(tools, exec_name=None, shell=None):
         schema = schemas[exec_name]
         schemas[exec_name] = {**schema, "properties": {**shell, **schema.get("properties", {})}}
     return schemas
+
+def prompt_tools(tools, exec_name, shell=None, wait=None, discovery=False):
+    """Qwen4 uses its checkpoint template. Carry Code Mode guidance in the tool it renders."""
+    guidance = ("Use the native function envelope with exactly <parameter=input> and raw JavaScript between its"
+                " framing newlines. Keep envelope delimiters off standalone lines. Invoke nested tools by their"
+                " advertised names and arguments. Return results with the advertised host helpers.")
+    if shell:
+        guidance += ' Example input: text(await tools.exec_command({cmd: "hostname"}));'
+        guidance += ' For independent operations use Promise.all and text(results).'
+    if discovery:
+        guidance += ' For discovery use text(ALL_TOOLS.filter(t => /repository/i.test(t.name))).'
+    if wait:
+        guidance += " When a cell yields, call " + wait + " with the returned cell_id."
+    rendered = []
+    for tool in tools:
+        fn = tool["function"]
+        if fn["name"] == exec_name:
+            fn = {**fn, "description": (fn.get("description") or "") + "\n\n" + guidance}
+            tool = {**tool, "function": fn}
+        rendered.append(tool)
+    return rendered
