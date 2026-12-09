@@ -21,6 +21,7 @@ from codex_completion import (TurnError, retries, validate_turn, accumulate_usag
                               validate_call_envelopes, validate_request_options)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
+from codex_error_recovery import recovery_guidance
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance, is_raw_patch
 
 def error(message, param=None):
@@ -705,6 +706,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         retried_invalid = False
         code_mode = registry.code_mode_exec is not None
         progress_prefixes = legacy_progress_prefixes(translated)
+        recovery = recovery_guidance(translated["messages"], registry)
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
@@ -727,6 +729,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     note = repeated_progress_note(payload["messages"])
                     if note:
                         payload["messages"].append({"role": "developer", "content": note})
+                if recovery:
+                    payload["messages"].append({"role": "developer", "content": recovery})
                 if correction:
                     # Qwen's template renders in-place developer messages as system
                     # messages. Keep the original prefix and persisted history intact.

@@ -123,6 +123,28 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(reqs[0]["max_tokens"], 2)
         self.assertEqual(ev[-1]["type"], "response.failed")
 
+    def test_host_failure_guidance_preserves_response_contract(self):
+        inputs = [{"type": "message", "role": "user", "content": "edit file"},
+                  {"type": "function_call", "name": "shell", "call_id": "call_old", "arguments": "{}"},
+                  {"type": "function_call_output", "call_id": "call_old",
+                   "output": "Permission denied: private path", "success": False, "exit_code": 1}]
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming), patch.dict(os.environ, {"QE_CODEX_ERROR_RECOVERY": "1"}):
+                replies = ([lambda: chunks([{"content": "Blocked by permissions."}])] if streaming
+                           else [lambda: result("Blocked by permissions.")])
+                reqs, response = self.run_case(replies, streaming=streaming, extra={"input": inputs})
+                self.assertEqual(len(reqs), 1)
+                self.assertIn("Permission denied: private path", reqs[0]["messages"][-2]["content"])
+                note = reqs[0]["messages"][-1]["content"]
+                self.assertIn("permission_denied", note)
+                self.assertNotIn("private path", note)
+                if streaming:
+                    self.assertEqual(response[-1]["type"], "response.completed")
+                    self.assertFalse(any(e["type"] == "response.function_call_arguments.delta" for e in response))
+                else:
+                    self.assertEqual(response.json()["status"], "completed")
+                    self.assertEqual(response.json()["output"][0]["content"][0]["text"], "Blocked by permissions.")
+
     def test_length_is_incomplete_no_partial_tool(self):
         _, ev = self.run_case([lambda: chunks([{"tool_calls": [dict(CALL, function={"name": "shell", "arguments": "{"})]}], "length")])
         self.assertEqual(ev[-1]["type"], "response.incomplete")

@@ -3,6 +3,7 @@ import json
 import re
 
 from codex_tool_protocol import json_arguments, validate_utf8_text
+from codex_error_recovery import validation_recovery
 
 
 def _shell_properties(description):
@@ -216,7 +217,7 @@ def normalize_code_mode_calls(calls, registry):
 def retry_guidance(registry, translated, reason):
     """Ephemeral, value-free feedback from the failed validation."""
     names = ", ".join(t["function"]["name"] for t in translated.get("tools", []))
-    note = "The previous generation was rejected before dispatch. " + reason
+    note = "The previous generation was rejected before dispatch. " + reason + " " + validation_recovery(reason)
     choice = translated.get("tool_choice")
     if choice == "none":
         return note + " Respond with ordinary text."

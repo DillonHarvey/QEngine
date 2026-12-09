@@ -16,6 +16,16 @@ QEngine can translate an old shell call only when the client declares the nested
 
 An invalid call can receive a short correction and up to two Code Mode retries by default. A short preamble is buffered so an invalid batch can be retried without repeating visible text. Once text is visible, failure produces a terminal event. Set `QE_CODEX_EMPTY_RETRIES` to a value from 0 through 3 to select the retry budget. A length or content-filter stop produces an incomplete response and discards partial tools.
 
+### P1: intelligent recovery from client outcomes
+
+Enabled by default; set `QE_CODEX_ERROR_RECOVERY=0` to disable outcome guidance. The server classifies the latest matched client tool results, including Codex 0.174.0 Code Mode script status headers, unified-exec process headers and structured nested shell results, explicit failure metadata, and recognizable argument/patch/permission errors. Stable categories select short recovery instructions without copying argument values, file contents, process IDs, or agent IDs into guidance. The original result and its call ID, status, exit code, and media remain unchanged. The guidance is appended only to the current model request; it is not persisted or sent as a fabricated tool result. It requires no additional inference.
+
+A yielded cell or process must be polled via its exact returned identity using a currently advertised operation. A failed edit requires readback before retry. Port conflicts require read-only ownership discovery. Permission denials must not be bypassed. Unknown failures remain explicit and require diagnosis, not blind retries. Tool choice and the client's permission/approval boundary remain authoritative. Unmatched historical data, old results after a new user turn, and successful shell output are not treated as failures. Detection is bounded to 96 recent messages and eight latest matched results; not every MCP implementation exposes structured failures. Code Mode may return arbitrary printed text; only recognized host envelopes and bounded failure evidence are classified. This is advisory, not a JavaScript parser or a second execution scheduler.
+
+Actual model output exhaustion still produces the standard Responses incomplete status with `max_output_tokens`; QEngine does not invent a checkpoint or dispatch a truncated call. Codex owns continuation. For truncated tool output the model receives guidance to retain confirmed progress, checkpoint through the available client workflow and request narrower output. Pre-dispatch validation retries also receive category-specific guidance within the existing retry budget.
+
+CPU fixtures: `python tests/test_codex_error_recovery.py -v` and `python tests/test_codex_completion.py -v`. Live behavior must be checked with the installed CLI and checkpoint.
+
 ## Observability
 
 Open `/v1/codex/diagnostics` on the inference endpoint or the Codex tool transport panel on the dashboard. Counts start at server startup.

@@ -251,3 +251,8 @@ P0 Windows user report: scripted HTTP produced three completed adapter responses
 
 
 P0 follow-up: 2660d39 passed both platform CPU jobs and Ubuntu interoperability; Windows job 148298210787 still failed the host gate and recorded cleanup sharing violations (winerror 32). User's retained local fixture gave a complete report: exact 38,420-byte replay, zero invalid calls, one first-attempt native patch; host failed to write absolute target and shell relative readback raised FileNotFoundError, target unchanged, payload missing. Root cause remains unproven. Acceptance now explicitly binds the same new workspace with --cd and --add-dir, passes declared shell workdir, and records a read-only relative/absolute visibility preflight before the native patch. Added optional --fixture-parent and an independent non-temp Windows CI case, without weakening sandbox settings or modifying production files/permissions. New CI and real Windows gate pending.
+
+
+## P1 — Intelligent error recovery
+
+Added request-local classification and actionable recovery guidance for matched Codex client outcomes. Uses the pinned CLI 0.174.0 Code Mode status header and unified-exec response formats; preserves raw results, permissions, current catalog, standard incomplete responses and existing bounded validation retries. Enabled by default (QE_CODEX_ERROR_RECOVERY=0 disables outcome guidance). Added CPU classification and streaming/nonstreaming integration fixtures to the Windows/Linux workflow. **Verification gate:** fixtures authored; hosted CI and real Windows/Qwen4/DFlash2 behavioral measurements pending. No live speedup or pass claimed.
