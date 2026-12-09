@@ -155,8 +155,10 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
                 cid = item.get("id")
             if not valid_id(cid):
                 raise ValueError("function call requires call_id or item id")
-            if cid in groups or cid in call_aliases and call_aliases[cid] != cid:
-                raise ValueError("duplicate or ambiguous tool call ID")
+            if cid in groups:
+                raise ValueError("duplicate tool call ID")
+            if cid in call_aliases and call_aliases[cid] != cid:
+                raise ValueError("ambiguous tool call ID")
             if valid_id(item.get("id")):
                 if item["id"] in call_aliases or item["id"] in groups:
                     raise ValueError("duplicate or ambiguous tool item ID")

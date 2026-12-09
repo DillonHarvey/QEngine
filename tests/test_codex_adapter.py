@@ -1,4 +1,5 @@
 """CPU-only Codex adapter regression tests."""
+import json
 import os
 import sys
 import tempfile
