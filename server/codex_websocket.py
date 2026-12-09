@@ -9,6 +9,7 @@ import re
 
 from fastapi import Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
+from codex_prompt_prefix import RenderedPrefixCache
 
 log = logging.getLogger(__name__)
 TERMINAL = {"response.completed", "response.incomplete", "response.failed"}
@@ -30,6 +31,21 @@ def error_event(message, *, code="invalid_request_error", status=400, param=None
                       "code": code, "message": message, "param": param}}
 
 
+class ParsedResponseRequest(Request):
+    """The WebSocket JSON frame has already been decoded and validated."""
+    def __init__(self, scope, receive, body):
+        super().__init__(scope, receive)
+        self.parsed = body
+
+    async def json(self):
+        return self.parsed
+
+    async def body(self):
+        # Only needed by non-native consumers. The Responses adapter uses
+        # the measured original frame byte count, not a re-serialization.
+        return json.dumps(self.parsed, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def install_websocket(app, responses, metrics):
     if not websocket_enabled():
         return
@@ -48,6 +64,7 @@ def install_websocket(app, responses, metrics):
         active = asyncio.Semaphore(MAX_ACTIVE)
         lanes = {}
         records = OrderedDict()   # lane -> latest successful response (including store=false)
+        prefixes = RenderedPrefixCache()
         tasks = set()
         pending_bytes = 0
         record_bytes = 0
@@ -97,9 +114,8 @@ def install_websocket(app, responses, metrics):
                                 websocket_continuations=int(body.get("previous_response_id") is not None),
                                 websocket_warmups=int(body.get("generate") is False),
                                 websocket_wire_bytes=size)
-                    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-                    # Present a request-local HTTP-compatible interface to the
-                    # adapter and its disconnect watcher; no loopback HTTP hop.
+                    # Present the already parsed object directly to the adapter.
+                    # No redundant JSON encoding/decoding or synthetic body frame.
                     scope = dict(ws.scope, type="http", method="POST",
                                  path="/v1/responses", raw_path=b"/v1/responses",
                                  query_string=b"", http_version="1.1",
@@ -108,17 +124,15 @@ def install_websocket(app, responses, metrics):
                     scope["qe_ws_save"] = lambda record: save(lane, record)
                     scope["qe_ws_native_events"] = True
                     scope["qe_ws_wire_bytes"] = size
-                    delivered = False
+                    scope["qe_ws_prompt_prefix_cache"] = prefixes
+                    scope["qe_ws_prompt_lane"] = lane
 
                     async def receive():
-                        nonlocal delivered
-                        if not delivered:
-                            delivered = True
-                            return {"type": "http.request", "body": payload, "more_body": False}
                         await disconnected.wait()
                         return {"type": "http.disconnect"}
 
-                    req = Request(scope, receive)
+                    metrics.add(websocket_parsed_requests=1)
+                    req = ParsedResponseRequest(scope, receive, body)
                     result = await responses(req)
                     if isinstance(result, JSONResponse):
                         data = json.loads(result.body)
@@ -224,4 +238,5 @@ def install_websocket(app, responses, metrics):
                 task.cancel()
             await asyncio.gather(*tuple(tasks), return_exceptions=True)
             records.clear()
+            prefixes.clear()
             metrics.add(websocket_active_connections=-1)

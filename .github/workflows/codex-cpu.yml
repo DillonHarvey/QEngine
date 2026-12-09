@@ -24,6 +24,7 @@ jobs:
       - run: python tests/test_codex_replica_websocket.py -v
       - run: python tests/test_codex_fast_summary.py -v
       - run: python tests/test_codex_native_warmup.py -v
+      - run: python tests/test_codex_prompt_prefix.py -v
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v

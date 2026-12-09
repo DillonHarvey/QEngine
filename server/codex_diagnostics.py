@@ -46,6 +46,11 @@ COUNTERS = (
     "websocket_gpu_warmups", "websocket_warmup_rows", "websocket_warmup_cached",
     "websocket_warmup_computed", "websocket_gpu_warmup_errors", "websocket_protocol_only_warmups",
     "kv_retention_grants", "kv_retention_refused",
+    "websocket_parsed_requests", "response_prepare_calls", "response_prepare_ns",
+    "response_save_calls", "response_save_ns", "ephemeral_record_saves",
+    "prompt_build_calls", "prompt_build_ns", "prompt_encode_calls", "prompt_encode_ns",
+    "prompt_prefix_hits", "prompt_prefix_tokens", "prompt_ram_segment_tokens",
+    "prompt_disk_segment_tokens", "prompt_generated_segment_tokens", "prompt_new_tokenized_tokens",
 )
 
 

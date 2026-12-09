@@ -1340,6 +1340,7 @@ class Generator:
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
         self.seg_cache = collections.OrderedDict()
         self.seg_tokens = 0
+        self.seg_epoch = 0  # invalidate rendered prefix snapshots when a segment is evicted
         self.disk_segments = None
         if getattr(args, 'disk_cache', None):
             try:
@@ -1704,7 +1705,7 @@ class Generator:
             hard_exit(75)
 
     def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True,
-               codex_prefix=False):
+               codex_prefix=False, prefix_cache=None, prefix_key=None, measure_codex=False):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
         each kind of subagent keep returning to their own sequence slot. ids.hint = position of
         the first user turn (end of the system part). track: a generation request (not a token
@@ -1814,7 +1815,11 @@ class Generator:
                 os.makedirs(d, exist_ok=True)
                 with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                     f.write(mk.restore(text) if mk is not None else text)
-            ids = self.encode(text)
+            if prefix_cache is not None or measure_codex:
+                ids = self.encode(text, prefix_cache=prefix_cache if not images else None,
+                                  prefix_key=prefix_key, measure=measure_codex)
+            else:
+                ids = self.encode(text)
             if codex_prefix and getattr(self.profile, "q35", False) and not images:
                 from codex_history import shared_prefix_hint
                 # AGENTS.md may be a leading user turn rather than system text.
@@ -1975,7 +1980,7 @@ class Generator:
                     if x is None or x.get("state") != "prefill":
                         continue
                     done = max(pos - p0, 0)
-                    x["prefill_tok"], x["prefill_total"] = done, max(len(j.ids) - p0, 0)
+                    x["prefill_tok"], x["prefill_total"] = done, max(getattr(j, "prefill_rows", len(j.ids)) - p0, 0)
                     x["prefill_tps"] = done / max(now - x["t_p"], 1e-6)
             except Exception:
                 pass
@@ -2015,44 +2020,73 @@ class Generator:
                           f"the prompt (HF #50, --drop-empty-turns 0 keeps them)", flush=True)
         return messages
 
-    def encode(self, text):
-        """Tokenize chat text segment by segment (each starts with <|im_start|>, an atomic special
-        token, so the result equals tokenizing the whole text) with a cache: every turn of a long
-        conversation only tokenizes its new messages (84K tokens: ~85 ms -> <1 ms). A segment with
-        content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
+    def encode(self, text, *, prefix_cache=None, prefix_key=None, measure=False):
+        """Exact atomic-segment tokenization; optionally skip already verified rendered prefix.
+
+        The checkpoint template still decides the complete prompt. A cache hit
+        copies only previously encoded token IDs, not historical messages.
+        """
+        t0 = time.perf_counter_ns() if measure else 0
         ids = Ids()
         ids.leading_user_starts = []
         user_seen = assistant_seen = False
         mk = getattr(self, "marks", None)
+        ram_tokens = disk_tokens = generated_tokens = new_tokens = prefix_tokens = 0
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
-            for i, part in enumerate(text.split(sm)):
+            # Only use the fast path with the already-supported atomic Qwen
+            # boundary and its content-marker protection.
+            if sm != "<|im_start|>" or mk is None:
+                prefix_cache = None
+            epoch = getattr(self, "seg_epoch", 0)
+            identity = (id(self.tok), id(mk), sm, epoch)
+            entry = prefix_cache.get(prefix_key, text, sm, identity) if prefix_cache is not None else None
+            offset = 0
+            if entry is not None:
+                offset = len(entry.text)
+                ids.extend(entry.tokens)
+                ids.hint = entry.hint
+                ids.leading_user_starts = list(entry.leading_users)
+                user_seen, assistant_seen = entry.user_seen, entry.assistant_seen
+                prefix_tokens = len(ids)
+            tail = text[offset:]
+            parts = tail.split(sm)
+            cut = text.rfind(sm) if prefix_cache is not None else -1
+            snapshot = None
+            for i, part in enumerate(parts):
                 seg = part if i == 0 else sm + part
                 if not seg:
                     continue
+                if cut >= 0 and i == len(parts) - 1 and i > 0:
+                    snapshot = (len(ids), ids.hint, user_seen, assistant_seen, tuple(ids.leading_user_starts))
                 t = self.seg_cache.get(seg)
-                prot = mk is not None and SENT in seg
                 if t is None:
+                    prot = mk is not None and SENT in seg
                     if not prot and seg.startswith("<|im_start|>assistant") and seg.endswith("<|im_end|>\n"):
                         generated = self.gen_turns.get(turn_key(seg))
                         if generated is not None:
                             t = list(generated) + self.im_end_nl
+                            generated_tokens += len(t)
                     if t is None:
-                        disk = getattr(self, 'disk_segments', None)
+                        disk = getattr(self, "disk_segments", None)
                         t = disk.get(seg, protected=prot) if disk is not None else None
                         if t is None:
                             t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                            new_tokens += len(t)
                             if disk is not None:
                                 disk.put(seg, t, protected=prot)
+                        else:
+                            disk_tokens += len(t)
                     self.seg_cache[seg] = t
                     self.seg_tokens += len(t)
                     while self.seg_tokens > 2_000_000 and self.seg_cache:
                         _, old = self.seg_cache.popitem(last=False)
                         self.seg_tokens -= len(old)
+                        self.seg_epoch = getattr(self, "seg_epoch", 0) + 1
                 else:
+                    ram_tokens += len(t)
                     self.seg_cache.move_to_end(seg)
-                # Actual template boundaries only: literal markers have been protected.
-                # A first-user position of zero is valid, not an unset hint.
+                # Real template boundaries; literal markers are protected.
                 if seg.startswith(sm + "assistant"):
                     assistant_seen = True
                 if seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user")):
@@ -2062,6 +2096,21 @@ class Generator:
                     if not assistant_seen:
                         ids.leading_user_starts.append(len(ids))
                 ids.extend(t)
+            if prefix_cache is not None:
+                if epoch != getattr(self, "seg_epoch", 0) or snapshot is None:
+                    prefix_cache.discard(prefix_key)
+                elif entry is None or cut != offset:
+                    # All constituent segment entries are still live. If
+                    # the segment LRU evicts any entry, its epoch changes
+                    # and the next request takes the ordinary encoding path.
+                    prefix_cache.put(prefix_key, text[:cut], ids, *snapshot, identity)
+        metrics = getattr(self, "codex_metrics", None)
+        if measure and metrics is not None:
+            metrics.add(prompt_encode_ns=time.perf_counter_ns() - t0,
+                        prompt_encode_calls=1, prompt_prefix_hits=int(prefix_tokens > 0),
+                        prompt_prefix_tokens=prefix_tokens, prompt_ram_segment_tokens=ram_tokens,
+                        prompt_disk_segment_tokens=disk_tokens, prompt_generated_segment_tokens=generated_tokens,
+                        prompt_new_tokenized_tokens=new_tokens)
         return ids
 
     def remember(self, affinity, prompt, out):
@@ -4743,15 +4792,25 @@ def build_app(gen: Generator, args):
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
+        is_codex = getattr(req, "qe_codex_response", False)
+        prompt_start = time.perf_counter_ns()
         try:
+            prompt_options = {}
+            if is_codex:
+                prompt_options["measure_codex"] = True
+                if env_int("QE_CODEX_RENDERED_PREFIX", 1):
+                    prompt_options["prefix_cache"] = req.scope.get("qe_ws_prompt_prefix_cache")
+                    prompt_options["prefix_key"] = req.scope.get("qe_ws_prompt_lane")
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"),
                                   track=not (warm_only or auxiliary),
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
-                                  codex_prefix=getattr(req, "qe_codex_initial_prefix", False))
+                                  codex_prefix=getattr(req, "qe_codex_initial_prefix", False), **prompt_options)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
                                 status_code=400)
         t_pr1 = time.time()
+        if is_codex and getattr(gen, "codex_metrics", None) is not None:
+            gen.codex_metrics.add(prompt_build_calls=1, prompt_build_ns=time.perf_counter_ns() - prompt_start)
         if gen.too_long(ids):
             # OpenAI's wording: harnesses detect an overlong prompt by it (verifiers / AutomationBench end the rollout
             # cleanly and score it instead of aborting it, LiteLLM raises ContextWindowExceededError)

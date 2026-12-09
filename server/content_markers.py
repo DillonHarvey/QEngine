@@ -33,6 +33,9 @@ OUT_MARK in the decoded text (the model wrote U+FDD1) is escaped (OUT_LIT), so o
 import json
 import re
 import threading
+import os
+import sys
+from collections import OrderedDict
 
 SENT = "﷐"  # Unicode noncharacters: never in real text
 OUT_MARK = "﷑"
@@ -87,9 +90,38 @@ class Markers:
         self._plain, self._mu = None, threading.Lock()
         self.protected = 0  # strings with a whole marker replaced (diagnostics)
         self.edges = 0  # edge sentinels set (diagnostics)
+        self._protect_cache = OrderedDict()
+        self._protect_bytes = 0
+        self._protect_budget = 16 << 20 if os.environ.get("QE_MARKER_MEMO", "1") != "0" else 0
+        self._protect_lock = threading.Lock()
 
     # ---- input
     def protect_str(self, s):
+        # Protecting long tool outputs and AGENTS.md repeatedly scans the
+        # entire string. Memoize only exact immutable input strings within a
+        # fixed budget; marker maps are immutable for this tokenizer.
+        if self._protect_budget and 512 <= len(s) <= self._protect_budget // 4:
+            with self._protect_lock:
+                if s in self._protect_cache:
+                    value, _ = self._protect_cache[s]
+                    self._protect_cache.move_to_end(s)
+                    return value
+            value = self._protect_str(s)
+            size = sys.getsizeof(s) + (sys.getsizeof(value) if value is not s else 0) + 128
+            if size <= self._protect_budget:
+                with self._protect_lock:
+                    old = self._protect_cache.pop(s, None)
+                    if old is not None:
+                        self._protect_bytes -= old[1]
+                    self._protect_cache[s] = (value, size)
+                    self._protect_bytes += size
+                    while self._protect_bytes > self._protect_budget:
+                        _, victim = self._protect_cache.popitem(last=False)
+                        self._protect_bytes -= victim[1]
+            return value
+        return self._protect_str(s)
+
+    def _protect_str(self, s):
         if self.rx.search(s):
             self.protected += 1
             s = self.rx.sub(lambda m: self.code[m.group(0)], s)

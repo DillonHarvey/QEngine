@@ -7,6 +7,7 @@ import copy
 import sqlite3
 import logging
 import os
+import sys
 from codex_history import HistoryError, prepare_history, session_scope, compaction_owner
 
 log = logging.getLogger(__name__)
@@ -20,6 +21,21 @@ from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retr
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
+
+def resident_json_size(value):
+    """Conservative resident size for bounded connection-local JSON objects.
+
+    Avoid encoding every historical tool result on every store=false turn.
+    Container overhead and shared references are counted conservatively;
+    durable response storage retains its existing serialized byte budget.
+    """
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(resident_json_size(k) + resident_json_size(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return size + sum(resident_json_size(v) for v in value)
+    return size
+
 
 def model_messages(messages):
     """Render replay metadata for every model template without modifying saved history."""
@@ -431,19 +447,25 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         local_save = req.scope.get("qe_ws_save") if req is not None else None
         if body.get("store", True) is False and local_save is None:
             return
+        save_start = time.perf_counter_ns()
         history = copy.deepcopy(translated["messages"])
         if body.get("instructions") and history:
             history.pop(0)
         if assistant is not None:
             history.append(copy.deepcopy(assistant))
         replay = context.record_metadata(response["output"])
-        size = len(json.dumps([history, response, replay]).encode("utf-8"))
+        if body.get("store", True) is False:
+            size = resident_json_size((history, response, replay))
+        else:
+            size = len(json.dumps([history, response, replay]).encode("utf-8"))
         if size > 128 * 1024 * 1024:
             return
         record = (history, response, size, replay)
         if local_save is not None:
             local_save(record)
         if body.get("store", True) is False:
+            metrics.add(response_save_calls=1, response_save_ns=time.perf_counter_ns() - save_start,
+                        ephemeral_record_saves=1)
             return
         if durable is not None:
             durable.put(response["id"], history, response, replay)
@@ -452,6 +474,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         while len(records) > 256 or record_bytes > 128 * 1024 * 1024:
             _, old = records.popitem(last=False)
             record_bytes -= old[2]
+        metrics.add(response_save_calls=1, response_save_ns=time.perf_counter_ns() - save_start)
 
     @app.get("/v1/codex/summaries/{response_id}")
     async def retrieve_summary(response_id: str, req: Request):
@@ -538,6 +561,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
     @app.post("/v1/responses")
     async def responses(req: Request):
         native_events = req.scope.get("qe_ws_native_events", False)
+        prepare_start = time.perf_counter_ns()
         try:
             body = await req.json()
             unavailable = check_model(body)
@@ -561,6 +585,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if wire_bytes is None:
                 wire_bytes = len(await req.body())
             trace_context(context, translated, wire_bytes, body)
+            metrics.add(response_prepare_calls=1, response_prepare_ns=time.perf_counter_ns() - prepare_start)
             if not (native_events and body.get("generate") is False):
                 metrics.begin(context.scope, body, translated, registry, wire_bytes)
                 req.scope["qe_codex_metrics_scope"] = context.scope

@@ -152,3 +152,7 @@ regression uses an actual client/router/worker close handshake. Added the live
 GPU warmup, replay parity and latency acceptance script. The earlier catalog
 shape and TestClient cancellation regressions were identified from CI; the
 corrected branch requires a fresh CI run and actual GPU acceptance.
+
+### Sustained Codex performance — CPU hot path
+
+Added a bounded connection-local rendered-prefix memo after authoritative template rendering. It validates exact text, atomic boundary, tokenizer/marker identity and segment-cache epoch before copying token IDs; changes or eviction use normal encoding. Marker protection now memoizes exact long strings. Native WebSocket requests use the already decoded frame directly instead of re-serializing it; ephemeral history accounting avoids encoding accumulated transcripts on every tool turn. Diagnostics measure CPU prompt construction/encoding, prefix-token reuse, segment sources, request preparation and history saves separately from actual GPU KV hits. Added CPU regression coverage. The supplied 4K, 32K and 128K live results passed 13/13 warmups (one remaining input row, matching greedy replay, 39 retention grants); these precede this change and do not establish a CPU optimization speedup.
