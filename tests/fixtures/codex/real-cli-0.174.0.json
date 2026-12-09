@@ -146,6 +146,230 @@
           "call_id": "call_cli_wait"
         }
       ]
+    ],
+    "nested_parent": [
+      [
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        }
+      ],
+      [
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_1"
+        }
+      ],
+      [
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_2"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_2"
+        }
+      ],
+      [
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_2"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_2"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_3"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_3"
+        },
+        {
+          "type": "agent_message"
+        }
+      ]
+    ],
+    "nested_child": [
+      [
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "message",
+          "role": "user"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_1"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "exec",
+          "call_id": "call_nested_2"
+        },
+        {
+          "type": "custom_tool_call_output",
+          "call_id": "call_nested_2"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "message",
+          "role": "developer"
+        },
+        {
+          "type": "agent_message"
+        }
+      ]
     ]
   },
   "also_observed_with_app_server": [
@@ -207,5 +431,10 @@
       "type": "function",
       "name": "request_user_input"
     }
-  ]
+  ],
+  "nested_evidence": {
+    "workflow_run": 48232242106,
+    "source_commit": "e9f7752eeaba1153b05e26f50f3b923a0c3b18f3",
+    "description": "Real deferred MCP discovery, read-only invocation and forked Codex child. Child and parent arrivals may interleave across platforms."
+  }
 }
