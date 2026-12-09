@@ -69,18 +69,20 @@ def stream(delta, finish):
 def isolated_temp():
     # The real app-server can briefly leave a plugin clone child behind at
     # shutdown. Retry cleanup of this disposable directory, not the test.
-    temp = tempfile.mkdtemp(prefix="qe-codex-smoke-")
+    temp = tempfile.TemporaryDirectory(prefix="qe-codex-smoke-")
     try:
-        yield temp
+        yield temp.name
     finally:
-        for attempt in range(30):
+        for attempt in range(50):
             try:
-                shutil.rmtree(temp)
+                # TemporaryDirectory also clears read-only Git pack attributes
+                # on Windows; plain shutil.rmtree does not.
+                temp.cleanup()
                 break
             except FileNotFoundError:
                 break
             except OSError:
-                if attempt == 29:
+                if attempt == 49:
                     raise
                 time.sleep(.2)
 
