@@ -1,0 +1,18 @@
+# Conservative content identity of the native implementation. Python, docs and
+# the Git revision are not dependencies of stored native recurrent/KV bytes.
+function(qe_native_cache_identity root config out)
+  file(GLOB_RECURSE native RELATIVE "${root}" LIST_DIRECTORIES false "${root}/src/*")
+  list(FILTER native INCLUDE REGEX "\\.(c|cc|cpp|cxx|cu|h|hh|hpp|cuh|inl|inc)$")
+  list(APPEND native CMakeLists.txt cmake/native_cache_identity.cmake server/qe_capi.h)
+  list(SORT native)
+  set(material "qengine-native-cache-abi-v1\n${config}\n")
+  foreach(path IN LISTS native)
+    if(NOT EXISTS "${root}/${path}")
+      message(FATAL_ERROR "Missing native cache compatibility input: ${path}")
+    endif()
+    file(SHA256 "${root}/${path}" digest)
+    string(APPEND material "${path}:${digest}\n")
+  endforeach()
+  string(SHA256 fingerprint "${material}")
+  set(${out} "${fingerprint}" PARENT_SCOPE)
+endfunction()

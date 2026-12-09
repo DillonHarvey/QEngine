@@ -117,3 +117,7 @@ The table lists the GitHub branch hashes in delivery order. The final report-onl
 ### Native containment and archive admission
 
 Constrained steps default to MTP proposals, with DFlash2 still available for ordinary decoding. Experimental constrained DFlash and zero-draft constrained batching have explicit opt-ins. The verifier rejects non-finite or invalid acceptance before history publication; the optional discard API releases cancelled/incomplete branches without disk admission. Parked replies cannot be persisted as completed turns. Live numerical parity remains unverified.
+
+### Native cache identity
+
+Native archive compatibility is now keyed by source content and compiler/architecture configuration, plus existing model, layout and prompt signatures, not the repository commit. Incompatible generations live in separate fingerprinted subdirectories so the new cache cannot evict legacy archives. This deliberately does not import old unproven native states. The configured disk budget applies per compatibility namespace; retain or remove older directories only after review. Added a CPU CMake identity test.

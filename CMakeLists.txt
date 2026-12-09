@@ -76,14 +76,19 @@ if(id STREQUAL "" OR id STREQUAL "unknown")
     endif()
   endif()
 endif()
+include("${SRC}/cmake/native_cache_identity.cmake")
+qe_native_cache_identity("${SRC}" "${ABI_CONFIG}|${CONFIG}" native_id)
 file(MAKE_DIRECTORY "${OUT}/gen")
 file(WRITE "${OUT}/qe_build.txt.tmp" "${id}\n")
-file(WRITE "${OUT}/qe_build_id.h.tmp" "#define QE_BUILD_ID \"${id}\"\n")
+file(WRITE "${OUT}/qe_build_id.h.tmp" "#define QE_BUILD_ID \"${id}\"\n#define QE_NATIVE_CACHE_ID \"${native_id}\"\n")
 execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OUT}/qe_build.txt.tmp" "${OUT}/qe_build.txt")
 execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OUT}/qe_build_id.h.tmp" "${OUT}/gen/qe_build_id.h")
 ]=])
+# Include effective compiler/architecture configuration, not the Git revision.
+string(SHA256 QE_ABI_CONFIG "${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CUDA_COMPILER_ID}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_HOST_COMPILER}|${CMAKE_CUDA_ARCHITECTURES}|${CMAKE_BUILD_TYPE}|${CMAKE_CUDA_FLAGS}|${CMAKE_CUDA_FLAGS_RELEASE}|${CMAKE_CUDA_FLAGS_DEBUG}|${CMAKE_CUDA_FLAGS_RELWITHDEBINFO}|${CMAKE_CUDA_FLAGS_MINSIZEREL}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|${CMAKE_CXX_FLAGS_DEBUG}|${CMAKE_CXX_FLAGS_RELWITHDEBINFO}|${CMAKE_CXX_FLAGS_MINSIZEREL}")
 add_custom_target(qe_build_id ALL
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR} "-DFORCED=${QE_GIT_HASH}"
+          "-DABI_CONFIG=${QE_ABI_CONFIG}" "-DCONFIG=$<CONFIG>"
           -P ${CMAKE_BINARY_DIR}/qe_build_id.cmake
   BYPRODUCTS ${CMAKE_BINARY_DIR}/qe_build.txt ${CMAKE_BINARY_DIR}/gen/qe_build_id.h
   COMMENT "build id" VERBATIM)

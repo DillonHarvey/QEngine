@@ -67,6 +67,7 @@
 #include "../gpu_diag.h"
 
 using namespace flash;
+extern "C" const char* qe_internal_cache_id();
 
 namespace {
 std::vector<std::string> split(const std::string& s, char c) {
@@ -2817,7 +2818,7 @@ struct FE {
     std::string dk_fingerprint(const std::string& model) {
         std::ostringstream fp;
         char rp[PATH_MAX];
-        fp << "qfk2|build " << qe_internal_build_id() << "|" << (realpath(model.c_str(), rp) ? rp : model.c_str());
+        fp << "qfk2|native-cache " << qe_internal_cache_id() << "|" << (realpath(model.c_str(), rp) ? rp : model.c_str());
         if (const char* signature = env_str("QE_PROMPT_CACHE_SIGNATURE")) fp << "|prompt " << signature;
         std::vector<std::string> files;
         if (DIR* d = opendir(model.c_str())) {
@@ -2839,8 +2840,16 @@ struct FE {
         char y[48];
         snprintf(y, sizeof y, "|yarn %.17g", yarn_factor());
         fp << y;
-        for (const char* v : {"FLASH_NGRAM", "FLASH_ROUTE", "FLASH_ROUTER8", "FLASH_MTP_FT"})
+        for (const char* v : {"FLASH_NGRAM", "FLASH_ROUTE", "FLASH_ROUTER8", "FLASH_MTP_FT",
+                              "FLASH_DFLASH", "FLASH_DFLASH_W4", "FLASH_DFLASH_MTPKV",
+                              "FLASH_DFLASH_CONSTRAINED", "FLASH_ROPE_ACC", "FLASH_HEAD_INT8", "FLASH_HEAD4R"})
             if (const char* x = env_str(v)) fp << "|" << v << "=" << x;
+        if (const char* draft = env_str("FLASH_DFLASH_MODEL")) {
+            struct stat st;
+            fp << "|drafter " << draft;
+            if (stat(draft, &st) == 0) fp << ":" << st.st_size << ":" << st.st_mtime;
+        }
+        fp << "|dflash-loaded " << W[0]->dfl_on();
         for (int r = 0; r < ng; r++) {
             std::vector<Worker::Piece> a, b, c;
             W[r]->kv_pieces_at(0, 0, period, a);
@@ -2870,7 +2879,15 @@ struct FE {
             fprintf(stderr, "[qflash] WARNING: disk cache off for this run: %s. Conversations do not survive a restart; everything else works as usual\n", why.c_str());
         };
         if (!budget) return off("it needs the host archive (FLASH_KV_ARCHIVE_GB or the host-RAM plan gave it 0)");
-        dk_dir = dir;
+        // Keep legacy and incompatible generations outside the new writer's
+        // LRU and shared-block garbage collector. The full fingerprint in
+        // every manifest is still checked; the directory hash is only routing.
+        dk_fp = dk_fingerprint(model);
+        char ns[40];
+        snprintf(ns, sizeof ns, "/kv-%016llx",
+                 (unsigned long long)kvd::hash_bytes(dk_fp.data(), dk_fp.size()));
+        dk_dir = std::string(dir) + ns;
+        fprintf(stderr, "[qflash] cache namespace %s (older namespaces preserved)\n", dk_dir.c_str());
         for (size_t i = 1; i <= dk_dir.size(); i++)  // (mkdir -p; an error shows at the lock file)
             if (i == dk_dir.size() || dk_dir[i] == '/') mkdir(dk_dir.substr(0, i).c_str(), 0755);
         dk_lock = open((dk_dir + "/.qfk.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -2886,7 +2903,6 @@ struct FE {
         fprintf(stderr, "[qflash] disk cache: %s persistence\n", dk_shared ? "shared-block V4" : dk_incremental ? "incremental V3" : "legacy full-file V2");
         if (dk_eager) fprintf(stderr, "[qflash] disk cache: eager (--disk-eager): every conversation is written after each reply once archived\n");
         dk_load_ms = env_double("FLASH_DISK_LOAD_S", dk_load_ms / 1000.0) * 1000.0;
-        dk_fp = dk_fingerprint(model);
         int other = 0, bad = 0, unfit = 0;
         if (DIR* d = opendir(dk_dir.c_str())) {
             while (dirent* de = readdir(d)) {

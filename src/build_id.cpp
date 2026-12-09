@@ -5,3 +5,5 @@
 #include "qe_build_id.h"
 
 extern "C" __attribute__((visibility("hidden"))) const char* qe_internal_build_id() { return QE_BUILD_ID; }
+
+extern "C" __attribute__((visibility("hidden"))) const char* qe_internal_cache_id() { return QE_NATIVE_CACHE_ID; }
