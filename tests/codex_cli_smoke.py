@@ -1,5 +1,6 @@
 """Real Codex client and JS host against QEngine's HTTP adapter with scripted inference."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -62,6 +63,26 @@ def stream(delta, finish):
             yield "data: " + json.dumps({"choices": [choice]}) + "\n\n"
         yield "data: [DONE]\n\n"
     return StreamingResponse(chunks(), media_type="text/event-stream")
+
+
+@contextmanager
+def isolated_temp():
+    # The real app-server can briefly leave a plugin clone child behind at
+    # shutdown. Retry cleanup of this disposable directory, not the test.
+    temp = tempfile.mkdtemp(prefix="qe-codex-smoke-")
+    try:
+        yield temp
+    finally:
+        for attempt in range(30):
+            try:
+                shutil.rmtree(temp)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                if attempt == 29:
+                    raise
+                time.sleep(.2)
 
 
 def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None, nested=False):
@@ -128,7 +149,7 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
 
     install_responses(app, inference, "qwen-smoke", models={"qwen-smoke"})
 
-    with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
+    with isolated_temp() as temp, socket.socket() as sock:
         project, home = Path(temp) / "project", Path(temp) / "home"
         project.mkdir()
         sock.bind(("127.0.0.1", 0))

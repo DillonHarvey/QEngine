@@ -121,3 +121,7 @@ Constrained steps default to MTP proposals, with DFlash2 still available for ord
 ### Native cache identity
 
 Native archive compatibility is now keyed by source content and compiler/architecture configuration, plus existing model, layout and prompt signatures, not the repository commit. Incompatible generations live in separate fingerprinted subdirectories so the new cache cannot evict legacy archives. This deliberately does not import old unproven native states. The configured disk budget applies per compatibility namespace; retain or remove older directories only after review. Added a CPU CMake identity test.
+
+### Live regression recovery gate
+
+Added tests/codex_live_regression.py and docs/codex-live-regression.md. The synthetic gate checks bare xhigh greeting termination and distinct exact outputs under mixed-length concurrent requests; it verifies actual server flags and emits a content-free JSON report. Native numerical root cause remains open pending live GPU runs. Fixed two CI fixtures: provide realistic completion-token usage for the atomic retry test, and retry disposable-directory cleanup after real Codex app-server plugin subprocess shutdown. Codex loop-guard thinking must not expand the total client response budget. Record effective output limits and discard outcomes without prompt content.

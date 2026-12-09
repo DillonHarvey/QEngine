@@ -57,7 +57,8 @@ def call(name, args, cid="call_1"):
 
 def answer(calls=(), text=""):
     return {"choices": [{"message": {"role": "assistant", "content": text, "tool_calls": list(calls)},
-                         "finish_reason": "tool_calls" if calls else "stop"}]}
+                         "finish_reason": "tool_calls" if calls else "stop"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}}
 
 
 class NativeProtocolTests(unittest.TestCase):

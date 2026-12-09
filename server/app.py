@@ -3213,7 +3213,8 @@ class Job:
         # slot that the reply does not have, and the next turn would miss the live end (resume
         # from the prompt-end checkpoint and recompute the whole reply)
         guard = getattr(self.ids, "guard", None)
-        if guard and guard.get("think") and self.p.get("max_tokens") and g.think_ids.ok:
+        if (guard and guard.get("think") and self.p.get("max_tokens") and g.think_ids.ok
+                and not self.p.get("codex_response")):
             # the client sized max_tokens for an answer and never asked for reasoning: those tokens come on top (as far
             # as the context has room: ThinkControl plans its close from max_new, not from the slot, so the limit must
             # not pass the slot end, or the reply ends there inside <think>)
@@ -3801,6 +3802,11 @@ class Job:
             discard = bool(self.p.get("codex_response") and (
                 self.cancelled() or getattr(self, "shut", False) or self.finish != "stop"
                 or getattr(self, "codex_guard_reason", None) or (not call and not unmark(ans).strip())))
+            if self.p.get("codex_response"):
+                print(f"[codex] generation slot={self.slot} prompt={len(self.ids)} cached={self.reused} "
+                      f"generated={self.stats['completion_tokens']} limit={self.max_new} finish={self.finish} "
+                      f"guard={getattr(self, 'codex_guard_reason', None) or '-'} discarded={discard} "
+                      f"cancelled={bool(self.cancelled())}", flush=True)
             if not discard and getattr(self, "det", None) and not getattr(self.ids, "mm", None) and (
                     not self.cut or getattr(self, "keep", None) is not None):
                 keep_out = self.det.ids if not self.cut else self.det.ids[:self.keep]

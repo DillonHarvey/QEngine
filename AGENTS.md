@@ -9,3 +9,7 @@ Use the tagged OpenAI Codex implementation as the wire protocol authority. Keep 
 Keep prompt construction deterministic. Preserve exact custom input, namespace, call ID and output item ID through replay. Only share compatible token prefixes across independent requests. Record CPU fixture results separately from live checkpoint results. Update PROGRESS.md when a verification gate changes.
 
 Qwen4 normally loads `chat_template.jinja` from the checkpoint. Exercise the effective `Profile.tokenizer()` and that template when changing prompt construction. The sanitized Codex 0.174.0 fixture records real HTTP replay and declared host tools. Use the Windows acceptance procedure for first-attempt generation, DFlash2 and post-restart KV measurements.
+
+## Live inference regression gate
+
+Read docs/codex-live-regression.md before enabling experimental constrained DFlash2 or always-on Code Mode grammar by default. Preserve existing cache namespaces. Never interpret mock inference or CUDA compilation as a live correctness result. Record bounded live GPU runs and exact failing settings in PROGRESS.md.
