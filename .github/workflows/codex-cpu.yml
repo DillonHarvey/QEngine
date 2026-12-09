@@ -55,6 +55,8 @@ jobs:
         with:
           node-version: '22'
       - run: node tests/test_dashboard.js
+      - run: python tests/test_gpu_identity.py -v
+      - run: python tests/test_gpu_telemetry.py -v
       - run: python tests/test_cache_routing.py -v
       - run: python tests/test_parser_chunks.py
       - run: python tests/test_sched.py
@@ -149,4 +151,34 @@ jobs:
             codex-phase1-cpu.json
             codex-p0-file-edit-cpu.json
             codex-p0-windows-workspace.json
+          if-no-files-found: warn
+
+  windows-full-access-fixture:
+    # Independent diagnostic for the user's actual Code Mode Only setup. The
+    # restricted interoperability matrix above remains required and unchanged.
+    # Never run this on an external fork; use only the synthetic local server.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install numpy tokenizers==0.22.2 Jinja2 fastapi uvicorn websockets==15.0.1 tomlkit==0.13.3 jsonschema==4.26.0
+      - run: npm install -g @openai/codex@0.174.0
+      - name: Scripted native patch with explicit full access (no live model)
+        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --full-access --effort none --timeout 60 --report codex-p0-windows-full-access.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codex-windows-full-access-fixture
+          path: codex-p0-windows-full-access.json
           if-no-files-found: warn
