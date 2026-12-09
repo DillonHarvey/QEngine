@@ -102,3 +102,68 @@ def checked_result(result):
             or msg.get("tool_calls") is not None and not isinstance(msg["tool_calls"], list)):
         raise TurnError("invalid_model_response", "QEngine returned a malformed assistant message.")
     return choice, checked_usage(result.get("usage"))
+
+
+MESSAGE_PHASES = frozenset(("commentary", "partial_answer", "final_answer"))
+NONFINAL_PHASES = frozenset(("commentary", "partial_answer"))
+
+
+def checked_phase(value):
+    if value is not None and (not isinstance(value, str) or value not in MESSAGE_PHASES):
+        raise TurnError("invalid_model_phase", "QEngine returned an unsupported assistant message phase.")
+    return value
+
+
+# A narrow legacy fallback, not a classifier of arbitrary prose. Require
+# a prior occurrence of the same generic narration attached to a tool call
+# in the current task; otherwise the unphased provider remains authoritative.
+_LEGACY_PROGRESS = (
+    "i need to investigate this further. let me check the details.",
+    "i need to investigate this further.",
+    "let me check the details.",
+)
+
+
+def legacy_progress_prefixes(translated):
+    if os.environ.get("QE_CODEX_PROGRESS_GUIDANCE", "1") == "0":
+        return ()
+    messages = translated.get("messages") or []
+    if (not messages or messages[-1].get("role") != "tool"
+            or not translated.get("tools") or translated.get("tool_choice") not in (None, "auto")):
+        return ()
+    found = set()
+    for m in reversed(messages[-32:]):
+        if m.get("role") == "user":
+            break
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        if m.get("phase") in ("partial_answer", "final_answer"):
+            continue
+        text = m.get("content")
+        if isinstance(text, list) and all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in text):
+            text = "".join(p["text"] for p in text)
+        if isinstance(text, str):
+            text = " ".join(text.casefold().split())
+            found.update(prefix for prefix in _LEGACY_PROGRESS if text.startswith(prefix))
+    return tuple(sorted(found))
+
+
+def progress_candidate(text, prefixes):
+    value = " ".join(text.casefold().split())
+    return bool(value) and any(prefix.startswith(value) for prefix in prefixes)
+
+
+def resolve_message_phase(text, calls, finish, explicit=None, progress_prefixes=()):
+    """Preserve known phases; never treat explicit nonterminal text as completion."""
+    explicit = checked_phase(explicit)
+    if finish in ("length", "content_filter"):
+        return explicit if explicit in NONFINAL_PHASES else None
+    if calls:
+        if explicit == "final_answer":
+            raise TurnError("conflicting_model_phase", "QEngine declared a final answer while requesting additional tools.", True)
+        return explicit or "commentary"
+    if explicit in NONFINAL_PHASES or (explicit is None and isinstance(text, str)
+            and " ".join(text.casefold().split()) in progress_prefixes):
+        raise TurnError("nonterminal_model_response",
+                        "QEngine stopped after nonterminal progress text without an executable continuation.", True)
+    return explicit or "final_answer"

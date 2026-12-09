@@ -137,6 +137,29 @@ class CodexTests(unittest.TestCase):
                                          "output": "notification"}]}, history=next_out["messages"])
         self.assertEqual(final["messages"][-1]["tool_call_id"], "call_a")
 
+    def test_tool_result_status_is_part_of_replay_identity(self):
+        from codex_history import fingerprint, prepare_history, HistoryError
+        pending = {"type": "function_call_output", "call_id": "call_a", "output": "same", "status": "in_progress"}
+        finished = dict(pending, status="completed")
+        self.assertNotEqual(fingerprint([pending]), fingerprint([finished]))
+        self.assertNotEqual(fingerprint([pending]), fingerprint([dict(pending, status="failed")]))
+        self.assertEqual(fingerprint([finished]), fingerprint([{k: v for k, v in finished.items() if k != "status"}]))
+        message = {"type": "message", "id": "msg_final", "role": "assistant", "content": "answer"}
+        initial = prepare_history({"input": [pending]}, None, {})
+        record = ([], {"output": [message]}, 0, initial.record_metadata([message]))
+        self.assertEqual(prepare_history({"input": [pending, message]}, record, {}).mode, "full_replay")
+        with self.assertRaises(HistoryError):
+            prepare_history({"input": [finished, message]}, record, {})
+
+    def test_partial_answer_replay_keeps_same_assistant_tool_message(self):
+        out, _ = translate({"input": [
+            {"role": "assistant", "phase": "partial_answer", "content": "Verified one part."},
+            {"type": "function_call", "name": "shell", "call_id": "call_next", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_next", "output": "result"}]})
+        self.assertEqual(len(out["messages"]), 2)
+        self.assertEqual(out["messages"][0]["phase"], "partial_answer")
+        self.assertEqual(out["messages"][0]["tool_calls"][0]["id"], "call_next")
+
     def test_fragmented_parallel_calls(self):
         calls = {}
         merge_call_delta(calls, {"index": 0, "id": "call_a", "function": {"name": "shell", "arguments": "{\"cmd\":"}})

@@ -32,9 +32,13 @@ def normalized_item(item, semantic=False):
     # Ignore transport fields not used in rendering, never text whitespace.
     item = dict(item)
     kind = item.setdefault("type", "message")
-    if kind in ("message", "function_call", "custom_tool_call", "reasoning",
-                "function_call_output", "custom_tool_call_output"):
+    if kind in ("message", "function_call", "custom_tool_call", "reasoning"):
         item.pop("status", None)
+    elif kind in ("function_call_output", "custom_tool_call_output", "mcp_tool_call_output"):
+        # Completed/omitted are equivalent. Pending, failed and cancelled
+        # results affect continuation state and must not hash as completed.
+        if item.get("status") in (None, "completed"):
+            item.pop("status", None)
     if semantic:
         item.pop("id", None)
     if kind == "message":

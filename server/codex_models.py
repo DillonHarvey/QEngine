@@ -27,7 +27,9 @@ BASE_INSTRUCTIONS = (
     "tools and small targeted edits to temporary helper scripts when possible. "
     "Keep progress updates specific and brief; do not repeat generic investigation messages. "
     "Higher reasoning effort is a ceiling, not a requirement to exhaust the budget. "
-    "Once the requested change is verified, give the result rather than continuing unrelated checks."
+    "Once the requested change is verified, give the result rather than continuing unrelated checks. "
+    "If work remains, issue the next necessary tool call instead of ending on progress narration. "
+    "If blocked, report the actual blocker and unfinished work."
 )
 
 

@@ -37,6 +37,7 @@ COUNTERS = (
     "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls",
     "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
+    "nonterminal_response_attempts", "nonterminal_response_retries",
     "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
     "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
     "generated_tokens", "retry_generated_tokens", "tool_generation_tokens", "generation_guard_stops",

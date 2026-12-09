@@ -253,6 +253,95 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(events[-1]["response"]["error"]["code"], "invalid_model_stream")
                 self.assertFalse(any(e["type"] == "response.function_call_arguments.delta" for e in events))
 
+    def test_explicit_phase_preserved_with_tools(self):
+        for streaming in (False, True):
+            for phase in ("commentary", "partial_answer"):
+                with self.subTest(streaming=streaming, phase=phase):
+                    def backend():
+                        if streaming:
+                            return chunks([{"phase": phase, "content": "Evidence obtained."},
+                                           {"tool_calls": [CALL]}], "tool_calls")
+                        value = result("Evidence obtained.", [CALL], "tool_calls")
+                        value["choices"][0]["message"]["phase"] = phase
+                        return value
+                    _, response = self.run_case([backend], streaming=streaming)
+                    out = response[-1]["response"]["output"] if streaming else response.json()["output"]
+                    self.assertEqual(out[0]["phase"], phase)
+                    self.assertEqual(out[1]["call_id"], "call_good")
+                    if streaming:
+                        first = next(e["item"] for e in response if e["type"] == "response.output_item.added")
+                        self.assertEqual(first["phase"], phase)
+
+    def test_nonfinal_text_only_retries_before_dispatch(self):
+        for streaming in (False, True):
+            for phase in ("commentary", "partial_answer"):
+                with self.subTest(streaming=streaming, phase=phase):
+                    def backend():
+                        if streaming:
+                            return chunks([{"content": "Investigating.", "phase": phase}])
+                        value = result("Investigating.")
+                        value["choices"][0]["message"]["phase"] = phase
+                        return value
+                    def good():
+                        return chunks([{"tool_calls": [CALL]}], "tool_calls") if streaming else result(calls=[CALL], finish="tool_calls")
+                    requests, response = self.run_case([backend, good], streaming=streaming)
+                    self.assertEqual(len(requests), 2)
+                    self.assertIn("valid continuation", requests[-1]["messages"][-1]["content"])
+                    out = response[-1]["response"]["output"] if streaming else response.json()["output"]
+                    self.assertEqual(out[0]["call_id"], "call_good")
+
+    def test_final_phase_with_tool_is_rejected_atomically(self):
+        for streaming in (False, True):
+            def backend():
+                if streaming:
+                    return chunks([{"phase": "final_answer", "tool_calls": [CALL]}], "tool_calls")
+                value = result(calls=[CALL], finish="tool_calls")
+                value["choices"][0]["message"]["phase"] = "final_answer"
+                return value
+            _, response = self.run_case([backend], streaming=streaming, retry=0)
+            if streaming:
+                self.assertEqual(response[-1]["type"], "response.failed")
+                self.assertEqual(response[-1]["response"]["error"]["code"], "conflicting_model_phase")
+                self.assertFalse(any(e["type"] == "response.function_call_arguments.delta" for e in response))
+            else:
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["error"]["code"], "conflicting_model_phase")
+
+    def test_stream_phase_cannot_change(self):
+        _, events = self.run_case([lambda: chunks([{"phase": "commentary", "content": "Progress."},
+                                                   {"phase": "final_answer", "content": "Done."}])])
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["error"]["code"], "invalid_model_phase")
+
+    def test_legacy_repeated_progress_is_not_final_answer(self):
+        phrase = "I need to investigate this further. Let me check the details."
+        items = [{"role": "user", "content": "Edit a file"},
+                 {"role": "assistant", "phase": "commentary", "content": phrase},
+                 {"type": "function_call", "name": "shell", "call_id": "old", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "old", "output": "file contents"}]
+        for streaming in (False, True):
+            def backend():
+                return chunks([{"content": phrase[:18]}, {"content": phrase[18:]}]) if streaming else result(phrase)
+            def good():
+                return chunks([{"content": "The file was updated."}]) if streaming else result("The file was updated.")
+            requests, response = self.run_case([backend, good], streaming=streaming, extra={"input": items})
+            self.assertEqual(len(requests), 2)
+            out = response[-1]["response"]["output"] if streaming else response.json()["output"]
+            self.assertEqual(out[0]["content"][0]["text"], "The file was updated.")
+        # No history evidence of the loop: do not classify arbitrary answers.
+        requests, events = self.run_case([lambda: chunks([{"content": phrase}])])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(events[-1]["type"], "response.completed")
+
+    def test_usage_total_and_nullable_details(self):
+        _, events = self.run_case([lambda: chunks([{"content": "ok"}], usage={
+            "prompt_tokens": 10, "completion_tokens": 2,
+            "prompt_tokens_details": None, "completion_tokens_details": None})])
+        usage = events[-1]["response"]["usage"]
+        self.assertEqual(usage["total_tokens"], 12)
+        self.assertEqual(usage["input_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual(usage["output_tokens_details"]["reasoning_tokens"], 0)
+
     def test_parser_fallback_is_not_answer(self):
         async def body():
             yield 'data: {"qe_tool_parse_error":true,"choices":[{"delta":{"content":"broken tool"}}]}\n\n'

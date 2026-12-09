@@ -129,7 +129,10 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
                           'text(23 * 17); text(await tools[t.name]({status:"complete"}));')
             call = {"index": 0, "id": "call_cli_smoke", "type": "function",
                     "function": {"name": spec["name"], "arguments": json.dumps({"input": script})}}
-            return stream({"tool_calls": [call]}, "tool_calls")
+            delta = {"tool_calls": [call]}
+            if not (no_environment or goal):
+                delta.update(content="Preparing a JavaScript check.", phase="commentary")
+            return stream(delta, "tool_calls")
         if len(steps) == 1 and outputs and outputs[-1]["tool_call_id"] == "call_cli_smoke":
             if goal:
                 assert "391" in json.dumps(outputs[-1]["content"]), "Real host did not compute the goal result"
@@ -143,11 +146,14 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
             steps.append("wait")
             call = {"index": 0, "id": "call_cli_wait", "type": "function",
                     "function": {"name": wait, "arguments": json.dumps({"cell_id": cell[1]})}}
-            return stream({"tool_calls": [call]}, "tool_calls")
+            delta = {"tool_calls": [call]}
+            if not no_environment:
+                delta.update(content="The host yielded a cell; the result is pending.", phase="partial_answer")
+            return stream(delta, "tool_calls")
         if (len(steps) == 2 and outputs and outputs[-1]["tool_call_id"] == "call_cli_wait"
                 and RESULT in json.dumps(outputs[-1]["content"])):
             steps.append("replay")
-            return stream({"content": FINAL}, "stop")
+            return stream({"content": FINAL, "phase": "final_answer"}, "stop")
         raise AssertionError("Missing or incorrect real host output")
 
     install_responses(app, inference, "qwen-smoke", models={"qwen-smoke"})

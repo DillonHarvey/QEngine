@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +120,37 @@ class WebSocketTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("event: response.completed", response.text)
         self.assertEqual(self.client.get("/v1/codex/diagnostics").json()["active_requests"], 0)
+
+    def test_http_missing_previous_response_uses_replay_error(self):
+        r = self.client.post("/v1/responses", json={"model": "test", "input": "replay",
+                                                    "previous_response_id": "resp_missing"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["error"]["code"], "previous_response_not_found")
+
+    def test_disconnect_closes_inference_and_releases_request(self):
+        closed = threading.Event()
+        app = FastAPI()
+
+        async def chat(req):
+            async def chunks():
+                try:
+                    yield 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                    await asyncio.Future()
+                finally:
+                    closed.set()
+            return StreamingResponse(chunks(), media_type="text/event-stream")
+
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/responses", headers={"thread-id": "cancel"}) as ws:
+                create(ws, input="cancel me")
+                while ws.receive_json()["type"] != "response.output_text.delta":
+                    pass
+            self.assertTrue(closed.wait(5), "inference iterator not closed on disconnect")
+            stats = client.get("/v1/codex/diagnostics").json()
+            self.assertEqual(stats["active_requests"], 0)
+            self.assertEqual(stats["websocket_active_connections"], 0)
+            self.assertEqual(stats["completed_responses"], 0)
 
     def test_browser_origin_denied(self):
         with self.assertRaises(WebSocketDisconnect):

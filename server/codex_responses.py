@@ -15,7 +15,9 @@ from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
-from codex_completion import TurnError, retries, validate_turn, accumulate_usage, checked_result, checked_usage
+from codex_completion import (TurnError, retries, validate_turn, accumulate_usage, checked_result,
+                              checked_usage, checked_phase, resolve_message_phase, NONFINAL_PHASES,
+                              legacy_progress_prefixes, progress_candidate)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
@@ -144,8 +146,8 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
             if messages and messages[-1].get("tool_calls"):
                 messages[-1]["tool_calls"].append(call)
             elif (messages and messages[-1].get("role") == "assistant"
-                    and messages[-1].get("phase") == "commentary"):
-                # Codex splits commentary and calls into wire items. Qwen renders
+                    and messages[-1].get("phase") in NONFINAL_PHASES):
+                # Codex splits nonfinal text and calls into wire items. Qwen renders
                 # them as one assistant message, just as server-stored history does.
                 messages[-1]["tool_calls"] = [call]
             else:
@@ -643,7 +645,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 metrics.begin(context.scope, body, translated, registry, wire_bytes)
                 req.scope["qe_codex_metrics_scope"] = context.scope
         except HistoryError as ex:
-            if native_events and ("not found" in str(ex) or "another session" in str(ex)):
+            if "not found" in str(ex) or "another session" in str(ex):
                 return JSONResponse({"error": {"message": "Previous response not found; replay input items",
                     "type": "invalid_request_error", "param": "previous_response_id",
                     "code": "previous_response_not_found"}}, status_code=400)
@@ -655,6 +657,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         correction = None
         retried_invalid = False
         code_mode = registry.code_mode_exec is not None
+        progress_prefixes = legacy_progress_prefixes(translated)
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
@@ -785,19 +788,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if trace:
                 print(f"[codex] tokens mode={context.mode} context={total} "
                       f"kv_cached={cached} prefill_computed={max(0, total-cached)}", flush=True)
-            return {"input_tokens": total, "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
+            generated = u.get("completion_tokens", 0)
+            return {"input_tokens": total, "output_tokens": generated,
+                    "total_tokens": total + generated,
+                    "input_tokens_details": {"cached_tokens": 0, **(u.get("prompt_tokens_details") or {})},
+                    "output_tokens_details": {"reasoning_tokens": 0, **(u.get("completion_tokens_details") or {})}}
         def message(content, phase=None):
             item = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
             if phase:
                 item["phase"] = phase
             return item
 
-        def message_phase(calls, finish):
-            # Do not mark interrupted text as a final answer. An ordinary
-            # validated response with tools is commentary, not task completion.
-            if finish in ("stop", "tool_calls"):
-                return "commentary" if calls else "final_answer"
-            return None
         def terminal(output, u, finish):
             reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish)
             metrics.add(incomplete_responses=int(bool(reason)), completed_responses=int(not reason),
@@ -820,17 +821,18 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 metrics.add(first_attempt_tool_call_slots=size,
                             first_attempt_valid_native_tool_calls=valid_native if attempt == 0 else 0)
 
-        def check_calls(calls, text, finish, malformed, attempt):
+        def check_calls(calls, text, finish, malformed, attempt, explicit_phase=None):
             # A truncated structured item never becomes executable. Validate parse
             # state first so no corrupt raw fragment reaches the legacy bridge.
             if malformed or finish in ("length", "content_filter"):
                 if calls or malformed:
                     count_tool_batch(max(1, len(calls)), 0, attempt)
                 validate_turn(text, calls, finish, translated, malformed)
-                return [], []
+                return [], [], resolve_message_phase(text, [], finish, explicit_phase)
             try:
                 normalized = normalize_code_mode_calls(calls, registry)
                 validate_turn(text, normalized, finish, translated)
+                phase = resolve_message_phase(text, normalized, finish, explicit_phase, progress_prefixes)
                 for call in normalized:
                     if call["id"] in prior_call_ids:
                         raise ValueError("Generated call ID was already used in this conversation.")
@@ -842,9 +844,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 metrics.add(validated_calls=len(items), native_js_calls=native, bridge_calls=bridged,
                             first_attempt_native_calls=native if attempt == 0 else 0,
                             discovery_calls=sum(i["type"] == "tool_search_call" for i in items))
-                return normalized, items
+                return normalized, items, phase
             except TurnError as ex:
-                if ex.code == "invalid_model_tool_call":
+                if ex.code == "invalid_model_tool_call" or calls:
                     count_tool_batch(max(1, len(calls)), 0, attempt)
                 raise
             except (ValueError, KeyError, TypeError) as ex:
@@ -852,6 +854,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 reason = str(ex) if type(ex) is ValueError else "Malformed tool envelope."
                 raise TurnError("invalid_model_tool_call", reason, True) from ex
         def invalid_attempt(ex):
+            if ex.code in ("nonterminal_model_response", "conflicting_model_phase"):
+                metrics.add(nonterminal_response_attempts=1)
             if ex.code == "invalid_model_tool_call":
                 metrics.add(invalid_tool_attempts=1, unknown_tool_attempts=int(
                     str(ex) == "The generated tool is unavailable."))
@@ -862,6 +866,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 metrics.add(tool_retries=1, retried_tool_turns=int(not retried_invalid))
                 retried_invalid = True
                 correction = retry_guidance(registry, translated, str(ex))
+            elif ex.code in ("nonterminal_model_response", "conflicting_model_phase"):
+                metrics.add(nonterminal_response_retries=1)
+                correction = (
+                    "The previous generation did not provide a valid continuation or terminal answer. "
+                    "If the requested work remains, issue the next necessary available tool call. "
+                    "If the work is complete or blocked, provide the actual result or explain the blocker. "
+                    "Do not return an investigation announcement alone or claim unfinished work is done."
+                )
             log.warning("Codex empty/invalid response: %s; %s request %d/%d", ex.code,
                         "correcting tool protocol and retrying" if correction else "resampling",
                         attempt + 1, retry_limit)
@@ -887,7 +899,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 u = accumulate_usage(first_usage, current_usage, spent)
                 calls = msg.get("tool_calls") or []
                 try:
-                    calls, items = check_calls(calls, msg.get("content"), finish, result.get("qe_tool_parse_error", False), attempt)
+                    calls, items, phase = check_calls(calls, msg.get("content"), finish,
+                                                      result.get("qe_tool_parse_error", False), attempt,
+                                                      msg.get("phase"))
                 except TurnError as ex:
                     invalid_attempt(ex)
                     if ex.retry and attempt < retry_limit and remaining > 0:
@@ -904,7 +918,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     msg.pop("tool_calls", None)
                 if result.get("qe_tool_parse_error"):
                     msg["content"] = ""
-                phase = message_phase(calls, finish)
+                msg.pop("phase", None)
                 if isinstance(msg.get("content"), str) and msg["content"].strip():
                     output = [message(msg["content"], phase)] + items
                     if phase:
@@ -942,6 +956,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             try:
                 for attempt in range(retry_limit + 1):
                     mid, finished, finish, reasoning = None, False, None, ""
+                    explicit_phase = None
                     text, calls, current_usage, malformed = "", {}, {}, False
                     attempt_accounted = False
                     if not isinstance(stream, StreamingResponse):
@@ -981,6 +996,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                 if finish is not None and (c.get("finish_reason") is not None or
                                         any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))):
                                     raise TurnError("invalid_model_stream", "QEngine emitted additional generation after a finish reason.")
+                                incoming_phase = checked_phase(delta.get("phase"))
+                                if incoming_phase is not None:
+                                    if explicit_phase is not None and explicit_phase != incoming_phase:
+                                        raise TurnError("invalid_model_phase", "Assistant message phase changed during streaming.")
+                                    explicit_phase = incoming_phase
                                 if c.get("finish_reason") is not None:
                                     finish = c["finish_reason"]
                                 reasoning += delta.get("reasoning_content") or ""
@@ -990,8 +1010,12 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                     text += part
                                     # Brief Code Mode preambles are buffered until the
                                     # tool batch is validated. Longer answers still stream.
-                                    if mid is None and text.strip() and (not code_mode or len(text) >= 1024):
-                                        mid = message("")
+                                    buffer_text = (code_mode or explicit_phase in NONFINAL_PHASES
+                                                   or (explicit_phase is None and progress_candidate(text, progress_prefixes)))
+                                    if mid is None and text.strip() and (not buffer_text or len(text) >= 1024):
+                                        # Explicit nonfinal phases are safe to announce. A final
+                                        # phase is only published after complete validation.
+                                        mid = message("", explicit_phase if explicit_phase in NONFINAL_PHASES else None)
                                         yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
                                         yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
                                         yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=text)
@@ -1014,7 +1038,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     u = accumulate_usage(first_usage, current_usage, spent)
                     calls = [calls[i] for i in sorted(calls)]
                     try:
-                        calls, items = check_calls(calls, text, finish, malformed, attempt)
+                        calls, items, phase = check_calls(calls, text, finish, malformed, attempt, explicit_phase)
                     except TurnError as ex:
                         invalid_attempt(ex)
                         # No retries after sending visible output, and no tools have been dispatched yet.
@@ -1034,7 +1058,6 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             output.append(mid)
                         yield event("response.failed", response=failed(ex, u, output))
                         return
-                    phase = message_phase(calls, finish)
                     if mid is None and text.strip():
                         mid = message("", phase)
                         yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
@@ -1096,7 +1119,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 if mid is not None and not any(i["id"] == mid["id"] for i in output):
                     mid["content"][0]["text"] = text
                     mid["status"] = "incomplete"
-                    mid.pop("phase", None)
+                    if mid.get("phase") == "final_answer":
+                        mid.pop("phase", None)
                     yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
                     yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
                     yield event("response.output_item.done", output_index=0, item=mid)

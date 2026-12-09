@@ -1,5 +1,6 @@
 """Native Responses WebSocket transport; share the HTTP adapter's validation and scheduler."""
 import asyncio
+import anyio
 from collections import OrderedDict
 import importlib.util
 import json
@@ -236,7 +237,14 @@ def install_websocket(app, responses, metrics):
             disconnected.set()
             for task in tuple(tasks):
                 task.cancel()
-            await asyncio.gather(*tuple(tasks), return_exceptions=True)
-            records.clear()
-            prefixes.clear()
-            metrics.add(websocket_active_connections=-1)
+            # A disconnect may cancel the enclosing ASGI scope while the
+            # inference iterator is closing. Give cancelled requests a chance
+            # to release scheduler/diagnostic state before discarding history.
+            with anyio.CancelScope(shield=True):
+                try:
+                    with anyio.move_on_after(5):
+                        await asyncio.gather(*tuple(tasks), return_exceptions=True)
+                finally:
+                    records.clear()
+                    prefixes.clear()
+                    metrics.add(websocket_active_connections=-1)
