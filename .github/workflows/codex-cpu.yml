@@ -64,7 +64,7 @@ jobs:
           repeat_prefix_unit.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\kv_hybrid_unit.cpp /Fe:kv_hybrid_unit.exe || exit /b 1
           kv_hybrid_unit.exe || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /utf-8 /Zc:preprocessor /Zc:__cplusplus /Isrc /Isrc\compat\win /FIsrc\compat\win\qe_win_compat.h tests\kv_disk_unit.cpp src\compat\win\qe_posix_win.cpp /Fe:kv_disk_unit.exe /link psapi.lib || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /utf-8 /Zc:preprocessor /Zc:__cplusplus /Isrc /Isrc\compat\win /FIqe_win_compat.h tests\kv_disk_unit.cpp src\compat\win\qe_posix_win.cpp /Fe:kv_disk_unit.exe /link psapi.lib || exit /b 1
           kv_disk_unit.exe
   interoperability:
     strategy:
