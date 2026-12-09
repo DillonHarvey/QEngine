@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import uvicorn
@@ -143,6 +144,8 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
                     cwd=project, env=env, capture_output=True, text=True, encoding="utf-8",
                     errors="replace", timeout=120,
                 )
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/codex/diagnostics", timeout=5) as response:
+                metrics = json.load(response)
         finally:
             server.should_exit = True
             thread.join(5)
@@ -153,7 +156,12 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
         if run.returncode or steps != expected_steps or FINAL not in run.stdout:
             # The test uses an isolated synthetic workspace and CODEX_HOME.
             raise AssertionError(f"CLI exit={run.returncode} steps={steps}\n{run.stdout[-1500:]}\n{run.stderr[-2000:]}")
-        print(f"Codex {version}: real host completed {steps}, returned the final answer")
+        observed = {key: metrics[key] for key in ("native_js_calls", "first_attempt_native_calls", "bridge_calls",
+                    "invalid_tool_attempts", "tool_retries", "stream_failures", "stream_disconnects", "validated_calls")}
+        assert observed == dict(native_js_calls=1, first_attempt_native_calls=1, bridge_calls=0,
+                                invalid_tool_attempts=0, tool_retries=0, stream_failures=0,
+                                stream_disconnects=0, validated_calls=1 if goal else 2), observed
+        print(f"Codex {version}: real host completed {steps}, returned the final answer. {observed}")
 
 
 if __name__ == "__main__":

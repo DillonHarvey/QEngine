@@ -52,10 +52,14 @@ def audit_calls(thread_id):
         raise RuntimeError("Expected one persisted rollout for the test thread")
     with paths[0].open(encoding="utf-8") as stream:
         return [entry["payload"] for line in stream if (entry := json.loads(line)).get("type") == "response_item"
-                and entry.get("payload", {}).get("type") in {"custom_tool_call", "function_call", "tool_search_call"}]
+                and entry.get("payload", {}).get("type") in {"custom_tool_call", "custom_tool_call_output", "function_call", "tool_search_call"}]
 
 
-def check_case(name, answer, expected, items, calls, workspace):
+def check_case(name, answer, expected, events, calls, workspace):
+    items = [e["item"] for e in events if e["type"] == "item.completed"]
+    generated = [c for c in calls if c["type"] != "custom_tool_call_output"]
+    if name in {"hello", "fresh", "resume"} and generated:
+        raise AssertionError("Expected a text-only turn without a new tool call")
     if expected.lower() not in answer.lower():
         raise AssertionError("Expected result missing from final message")
     scripts = [item.get("input", "") for item in calls if item["type"] == "custom_tool_call"]
@@ -73,8 +77,29 @@ def check_case(name, answer, expected, items, calls, workspace):
         raise AssertionError("No successful read-only fixture invocation")
     if name == "parallel" and not any(key in source for key in ("Promise.all(", "Promise.allSettled(")):
         raise AssertionError("No parallel JavaScript dispatch")
-    if name == "process" and not scripts:
-        raise AssertionError("No JavaScript processing")
+    if name in {"parallel", "process"}:
+        outputs = [i.get("aggregated_output", "") for i in items if i["type"] == "command_execution"
+                   and i.get("exit_code") == 0]
+        a, b = [(workspace / filename).read_text() for filename in ("a.txt", "b.txt")]
+        if not any(a in x and b in y for i, x in enumerate(outputs) for j, y in enumerate(outputs) if i != j):
+            raise AssertionError("Two distinct shell results containing the operands are required")
+        reply = any(expected in json.dumps(c.get("output")) for c in calls if c["type"] == "custom_tool_call_output")
+        if not reply:
+            raise AssertionError("Computed number missing in client JS output")
+    if name == "process" and not any("*" in s or "Math.imul(" in s for s in scripts):
+        raise AssertionError("Expected JavaScript arithmetic on the two client results")
+    if name == "parallel":
+        active, peak = set(), 0
+        for event in events:
+            item = event.get("item", {})
+            if item.get("type") == "command_execution":
+                if event["type"] == "item.started":
+                    active.add(item["id"])
+                elif event["type"] == "item.completed":
+                    active.discard(item["id"])
+                peak = max(peak, len(active))
+        if peak < 2:
+            raise AssertionError("No overlapping client shell executions observed")
     if name == "async" and not any(c.get("name") == "wait" and c["type"] == "function_call" for c in calls):
         raise AssertionError("Running cell was not resumed through wait")
     if name == "agents":
@@ -100,7 +125,7 @@ def cli_turn(codex, project, settings, prompt, timeout, thread_id=None):
     answers = [i["text"] for i in items if i["type"] == "agent_message"]
     if not answers:
         raise AssertionError("No assistant answer")
-    return identifier, answers[-1], items, events[-1]["usage"]
+    return identifier, answers[-1], events, events[-1]["usage"]
 
 
 def exercise(args, codex, project, fixture_path, model, report):
@@ -118,7 +143,7 @@ def exercise(args, codex, project, fixture_path, model, report):
             marker = "listing_" + nonce + ".txt"
             (project / marker).touch()
             (project / "input.txt").write_text(nonce, encoding="utf-8")
-            left, right = (secrets.randbelow(90000) + 10000 for _ in range(2))
+            left, right = secrets.randbelow(40000) + 10000, secrets.randbelow(40000) + 50000
             for filename, value in (("a.txt", left), ("b.txt", right)):
                 (project / filename).write_text(str(value))
             cases = [
@@ -130,8 +155,8 @@ def exercise(args, codex, project, fixture_path, model, report):
                 ("powershell", "Execute PowerShell to read $env:COMPUTERNAME and report the result.", os.environ["COMPUTERNAME"]),
                 ("discover", "Discover the QEngine acceptance read-only challenge lookup MCP tool by description. Report its callable name without invoking it.", fixture["tool"]),
                 ("mcp", "Discover and invoke the read-only QEngine acceptance challenge lookup. Report the value returned.", fixture["value"]),
-                ("parallel", "Use Promise.all to read a.txt and b.txt with concurrent shell calls and report their sum.", str(left + right)),
-                ("process", "Read a.txt and b.txt in two shell tool results, multiply the numbers in JavaScript and report the product.", str(left * right)),
+                ("parallel", "Use Promise.all with two independent PowerShell calls. Each must sleep 1 second, then read one file (a.txt or b.txt). Sum their numeric results in JavaScript, print the sum with text(), and report it.", str(left + right)),
+                ("process", "Read a.txt and b.txt in two shell tool results, multiply the numbers in JavaScript, print with text() and report the product.", str(left * right)),
                 ("async", "Start a JavaScript cell with a 1ms yield-time pragma, await a 350ms timer then text(17 * 29). Wait for that cell and report the number.", "493"),
                 ("agents", "Spawn a subagent to read input.txt, wait for its result, and relay its exact contents.", nonce),
                 ("goal", "", ""),
@@ -149,9 +174,13 @@ def exercise(args, codex, project, fixture_path, model, report):
                     else:
                         if name == "resume" and not resume_id:
                             raise AssertionError("Missing earlier successful read thread")
-                        tid, answer, items, usage = cli_turn(codex, project, settings, prompt, args.timeout,
+                        prior = audit_calls(resume_id) if name == "resume" else []
+                        tid, answer, events, usage = cli_turn(codex, project, settings, prompt, args.timeout,
                                                             resume_id if name == "resume" else None)
-                        check_case(name, answer, expected, items, audit_calls(tid), project)
+                        transcript = audit_calls(tid)
+                        if name == "resume" and (tid != resume_id or transcript[:len(prior)] != prior):
+                            raise AssertionError("Resumed thread identity or recorded history changed")
+                        check_case(name, answer, expected, events, transcript[len(prior):], project)
                         record["usage"] = usage
                         if name == "read":
                             resume_id = tid
