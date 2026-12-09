@@ -144,10 +144,8 @@ def prompt_tools(tools, exec_name, shell=None, wait=None, discovery=False):
     guidance = ("Use the native function envelope with exactly <parameter=input> and raw JavaScript between its"
                 " framing newlines. Keep envelope delimiters off standalone lines. Invoke nested tools by their"
                 " advertised names and arguments. Return results with the advertised host helpers.")
-    if any(t["function"]["name"] == exec_name and
-           "As a special input form" in t["function"].get("description", "") for t in tools):
-        guidance += (" Exception: for native file edits use the advertised raw Begin Patch/End Patch "
-                     "input form instead of JavaScript. Do not add fences or escape file contents.")
+    if any(t["function"]["name"] == "apply_patch" for t in tools):
+        guidance += " For workspace text edits call the separate apply_patch tool directly, not this JavaScript tool."
     if shell:
         guidance += ' Example input: text(await tools.exec_command({cmd: "hostname"}));'
         guidance += ' For independent operations use Promise.all and text(results).'

@@ -912,8 +912,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         raise ValueError("Generated call ID was already used in this conversation.")
                     registry.validate_call(call)
                 items = [call_item(c) for c in normalized]
-                patches = sum(a is not b and a["function"]["name"] == registry.code_mode_exec
-                              and is_raw_patch(json_arguments(a["function"]["arguments"]).get("input"))
+                patches = sum(a is not b and (
+                              a["function"]["name"] == registry.code_mode_patch_alias or
+                              (a["function"]["name"] == registry.code_mode_exec
+                               and is_raw_patch(json_arguments(a["function"]["arguments"]).get("input"))))
                               for a, b in zip(calls, normalized))
                 bridged = sum(a is not b for a, b in zip(calls, normalized)) - patches
                 native = sum(c["function"]["name"] == registry.code_mode_exec for c in normalized) - bridged - patches

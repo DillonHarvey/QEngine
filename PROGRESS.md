@@ -226,3 +226,8 @@ P0 verification: `be640dd` passed the Ubuntu and Windows CPU regression jobs and
 ## Codex profile schema migration
 
 The pinned upstream Codex 0.174.0 configuration schema omits `model_supports_reasoning_summaries` but retains `model_reasoning_summary` and `suppress_unstable_features_warning`. Profile refresh now removes the obsolete override after legacy migration, retains the catalog capability and explicit summary preferences, and uses the existing backup/atomic-write path. Code Mode and the global warning preference remain unchanged. Added named and legacy profile regression cases covering both stale boolean values, summary modes, user concurrency, unrelated config, backup creation and idempotence. Full CPU CI and local Windows CLI startup verification remain outstanding.
+
+
+## P0 live failure follow-up (reported trial 1)
+
+Live Windows xhigh HTTP case: 276 payload bytes, 29 requests, 25 accepted JS calls, zero native patches, one invalid attempt/retry, 151,149 generated tokens, 12 WebSocket requests, timeout, 620.266 seconds wall. Report proves no raw patch delivery, not the content of the model's JS calls or which requests advertised native patch. Added a dedicated model-visible apply_patch alias, gated on the canonical nested host signature, translated back to the existing exec wire item before validation/dispatch. Ordinary JS and direct declarations retain their original identities; forced named choices do not gain alternatives. Added availability/alias request counters and changed scripted real-client coverage to select the explicit alias. CI and live verification pending. Do not rerun the full six-case matrix until a short single case passes.

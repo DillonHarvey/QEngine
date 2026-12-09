@@ -131,6 +131,7 @@ class ToolRegistry:
         self.shell_update = None
         self.patch_update = None
         self.code_mode_patch = False
+        self.code_mode_patch_alias = None
         self._validators = {}
         self._wire_specs = {}
         self.incremental_specs = []

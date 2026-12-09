@@ -33,7 +33,7 @@ VERSION = "0.174.0"
 OLD = b"max_concurrent_threads_per_session = 5"
 NEW = b"max_concurrent_threads_per_session = 15"
 COUNTERS = ("requests", "validated_calls", "native_js_calls", "native_patch_calls",
-            "first_attempt_patch_calls", "bridge_calls",
+            "first_attempt_patch_calls", "native_patch_available_requests", "native_patch_alias_requests", "bridge_calls",
             "invalid_tool_attempts", "tool_retries", "nonterminal_response_attempts",
             "nonterminal_response_retries", "failed_responses", "incomplete_responses",
             "stream_failures", "stream_disconnects", "websocket_requests",
@@ -131,7 +131,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         if native_patch:
             prompt += (" Also create payload.txt with the exact UTF-8 contents between the following "
                        "markers, using LF line endings and preserving all whitespace. Use the advertised "
-                       "native raw patch input for file edits, not shell writes. Read-only shell inspection is allowed. "
+                       "apply_patch tool directly for file edits, not shell writes or JavaScript wrappers. Read-only shell inspection is allowed. "
                        "The markers are not file contents.\nPAYLOAD_START\n" +
                        payload.decode("utf-8") + "PAYLOAD_END\n")
         try:
@@ -199,7 +199,9 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         if delta["invalid_tool_attempts"] or delta["tool_retries"]:
             record.update(passed=False, failure_stage="model_envelope_or_adapter_validation")
         elif not delta["native_patch_calls"]:
-            record.update(passed=False, failure_stage="native_patch_not_selected_or_unavailable")
+            stage = ("native_patch_not_selected" if delta["native_patch_available_requests"] else
+                     "native_patch_not_advertised_or_unsupported_server")
+            record.update(passed=False, failure_stage=stage)
         elif not record.get("client_received_native_patch") or (scripted and not record.get("scripted_wire_payload_exact")):
             record.update(passed=False, failure_stage="delivery_or_client_replay")
         elif not record.get("file_bytes_exact"):
@@ -257,8 +259,10 @@ def scripted_server(native_patch=False):
             if not name:
                 raise AssertionError("Missing native Code Mode tool")
             if not previous:
+                if not any(t["function"]["name"] == "apply_patch" for t in body["tools"]):
+                    raise AssertionError("Model-visible native patch alias missing")
                 call = {"index": 0, "id": "call_p0_patch", "type": "function",
-                        "function": {"name": name, "arguments": json.dumps({"input": stress_patch(large=True)})}}
+                        "function": {"name": "apply_patch", "arguments": json.dumps({"input": stress_patch(large=True)})}}
                 return stream({"tool_calls": [call]}, "tool_calls")
             source = json.loads(previous[-1]["function"]["arguments"])["input"]
             prefix = "text(await tools.apply_patch("

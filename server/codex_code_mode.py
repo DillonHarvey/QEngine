@@ -90,7 +90,7 @@ def patch_source(patch):
 
 
 def configure_code_mode(translated, registry, custom):
-    """Identify the request's host tools. Do not add an alias or widen their schemas."""
+    """Expose request-local model affordances for existing host capabilities only."""
     functions = {tool["function"]["name"]: tool["function"] for tool in translated.get("tools", [])}
     candidates = []
     for alias in custom:
@@ -120,14 +120,33 @@ def configure_code_mode(translated, registry, custom):
             registry.code_mode_wait = name
     registry.code_mode_shell = _shell_properties(desc)
     patch_desc = desc if registry.patch_update is None else registry.patch_update
-    registry.code_mode_patch = (_patch_available(patch_desc) and "apply_patch" not in registry.declarations)
+    registry.code_mode_patch = (_patch_available(patch_desc) and "apply_patch" not in registry.identities)
     if registry.code_mode_patch:
+        # The real client owns only exec. This model-visible alias is translated
+        # into that exact declared wire identity before any item is published.
+        # Do not introduce an alternative when the client forced a named tool.
+        if choice in (None, "auto", "required"):
+            registry.code_mode_patch_alias = "apply_patch"
+            translated["tools"].append({"type": "function", "function": {
+                "name": "apply_patch",
+                "description": (
+                    "Edit workspace text files using the native Codex host. Prefer this tool for text edits. "
+                    "Supply one literal patch in input, starting with *** Begin Patch and ending with *** End Patch. "
+                    "No JSON quoting inside the input, no Markdown fences, no JavaScript or shell commands. "
+                    "Use + and - lines for changes; use *** Add File: or *** Update File: headers. "
+                    "Read the target first when its contents are unknown. Inspect the result, verify once, then finish. "
+                    "Do not repeat a possibly applied patch without checking the file. "
+                    "Example input:\\n*** Begin Patch\\n*** Update File: config.txt\\n@@\\n-old\\n+new\\n*** End Patch"
+                ).replace("\\n", "\n"),
+                "parameters": {"type": "object", "properties": {"input": {"type": "string"}},
+                               "required": ["input"], "additionalProperties": False}}})
         functions[alias]["description"] += (
-            "\nFor file edits, prefer the native host apply_patch. As a special input form, send the complete "
-            "literal patch starting with *** Begin Patch and ending with *** End Patch in the single input "
-            "parameter. QEngine safely calls the host apply_patch with that exact string. Do not wrap it in "
-            "JavaScript, Markdown, PowerShell, or a shell command. Inspect the result and verify the file. "
-            "For other operations use ordinary raw JavaScript. Never retry a possibly applied edit without readback.")
+            "\nFor workspace text edits use the separate apply_patch tool when present. "
+            "Do not generate PowerShell here-strings, shell file writes or JavaScript patch wrappers. "
+            "Use JavaScript for other host operations, such as reading files. "
+            "If a named tool choice restricts you to this tool, you may send a complete literal patch "
+            "starting with *** Begin Patch and ending with *** End Patch in the single input parameter. "
+            "Inspect the result and verify the file; never retry a possibly applied edit without readback.")
     if registry.shell_update is not None:
         registry.code_mode_shell = _shell_properties(registry.shell_update)
     # A declared direct tool has priority, even if a choice filter excludes it.
@@ -163,6 +182,13 @@ def normalize_code_mode_calls(calls, registry):
     for call in calls:
         f = call["function"]
         name = f["name"]
+        if name == registry.code_mode_patch_alias and registry.code_mode_patch_alias:
+            args = json_arguments(f["arguments"])
+            if set(args) != {"input"} or not isinstance(args["input"], str):
+                raise ValueError("Native apply_patch takes one literal string input.")
+            source = patch_source(args["input"])
+            normalized.append(dict(call, function={"name": exec_name, "arguments": json.dumps({"input": source})}))
+            continue
         if name != exec_name and (name != "exec_command" or not registry.code_mode_shell):
             normalized.append(call)
             continue
@@ -201,7 +227,10 @@ def retry_guidance(registry, translated, reason):
     if registry.code_mode_exec:
         note += " Call " + registry.code_mode_exec + " with just input containing raw JavaScript. Use the declared nested signatures."
         if registry.code_mode_patch:
-            note += " For file edits send a complete raw Begin Patch/End Patch input; no shell escaping."
+            note += (" For text edits call apply_patch with a complete literal Begin Patch/End Patch input."
+                     if registry.code_mode_patch_alias else
+                     " For text edits send a complete literal Begin Patch/End Patch input.")
+            note += " No shell escaping or Markdown fences."
         if registry.code_mode_shell:
             note += ' For shell commands, use text(await tools.exec_command({cmd:"..."})).'
     return note

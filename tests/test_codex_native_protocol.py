@@ -90,6 +90,8 @@ class NativeProtocolTests(unittest.TestCase):
         out, registry = self.translate_tools([spec])
         self.assertTrue(registry.code_mode_patch)
         self.assertIn("literal patch", out["tools"][0]["function"]["description"])
+        self.assertEqual(registry.code_mode_patch_alias, "apply_patch")
+        self.assertEqual(out["tools"][-1]["function"]["name"], "apply_patch")
         line = '+Unicode 雪 😀 \u2028 \u2029, C:\\Users\\Dillon, "quotes", ' + chr(96) + chr(36) + '{x}' + chr(96) + ' {"a":"\\\\b"}'
         for newline in ("\n", "\r\n"):
             patch_text = newline.join(["*** Begin Patch", "*** Add File: fixture.txt", line,
@@ -102,6 +104,8 @@ class NativeProtocolTests(unittest.TestCase):
             registry.validate_call(converted)
             self.assertNotIn("exec_command", source)
             self.assertEqual(json.loads(original["function"]["arguments"])["input"], patch_text)
+            explicit = normalize_code_mode_calls([call("apply_patch", {"input": patch_text})], registry)[0]
+            self.assertEqual(explicit, converted)
         for invalid in ("*** Begin Patch\n+truncated", "*** Begin Patch\n+\ud800\n*** End Patch"):
             with self.assertRaises(ValueError):
                 normalize_code_mode_calls([call("run_js", {"input": invalid})], registry)
@@ -128,7 +132,7 @@ class NativeProtocolTests(unittest.TestCase):
                    "```ts\ndeclare const tools: { apply_patch(input: string): Promise<unknown>; };\n```")
         spec = dict(EXEC, description=EXEC["description"] + "\n\n" + section)
         raw = '*** Begin Patch\n*** Add File: file.txt\n+雪 😀 C:\\test "json"\n+  \n*** End Patch\n'
-        original = call("run_js", {"input": raw}, "call_patch")
+        original = call("apply_patch", {"input": raw}, "call_patch")
         seen = []
         async def chat(req):
             seen.append(await req.json())
@@ -148,6 +152,8 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertEqual(json.loads(replay["function"]["arguments"])["input"], item["input"])
             metrics = client.get("/v1/codex/diagnostics").json()
             self.assertEqual(metrics["native_patch_calls"], 1)
+            self.assertEqual(metrics["native_patch_alias_requests"], 2)
+            self.assertEqual(metrics["native_patch_available_requests"], 2)
             self.assertEqual(metrics["first_attempt_patch_calls"], 1)
             self.assertEqual(metrics["bridge_calls"], 0)
             self.assertEqual(metrics["native_js_calls"], 0)

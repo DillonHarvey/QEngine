@@ -36,6 +36,7 @@ COUNTERS = (
     "requests", "direct_mode_requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
     "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
     "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls",
+    "native_patch_available_requests", "native_patch_alias_requests",
     "native_patch_calls", "first_attempt_patch_calls", "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
     "nonterminal_response_attempts", "nonterminal_response_retries",
@@ -88,6 +89,8 @@ class CodexDiagnostics:
                                top_level_tool_entries=len(body_tools), tool_definition_bytes=wire_size,
                                model_tool_count=len(model_tools), model_tool_definition_bytes=size(model_tools))
             self.totals.update(requests=1, direct_mode_requests=int(not registry.code_mode_delivery),
+                               native_patch_available_requests=int(registry.code_mode_patch),
+                               native_patch_alias_requests=int(registry.code_mode_patch_alias is not None),
                                active_requests=1, wire_bytes=wire_bytes,
                                tool_definition_bytes_total=wire_size, discovered_declarations=observed)
             self.totals["peak_active_requests"] = max(self.totals["peak_active_requests"], self.totals["active_requests"])

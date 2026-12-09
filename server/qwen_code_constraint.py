@@ -32,7 +32,8 @@ class CodeModeMatcher:
         self.root = {}
         for name in (choice["names"] if self.required else self.schemas):
             header = "\n<function=" + name + ">\n"
-            if name == exec_name:
+            if name == exec_name or (name == "apply_patch" and self.schemas[name].get("required") == ["input"]
+                                      and self.schemas[name].get("properties") == {"input": {"type": "string"}}):
                 header += "<parameter=input>\n"
             node = self.root
             for token in tok.encode(header, add_special_tokens=False).ids:
