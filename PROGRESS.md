@@ -263,3 +263,8 @@ P0: user's third non-temp scripted restricted report shows WinError 5 during abs
 ## P1 — intelligent repetition detection
 
 Implemented bounded task-local evidence comparison for commands, unchanged reads, tests, failed edits and agents, completed-plan investigation, commentary and replayed reasoning. Polls and transient failures are exempt; possible mutations and changed evidence invalidate stale observations. Guidance is render-only, enabled by default, and exposes aggregate diagnostics. Existing native generation safety guards and independent error recovery remain intact. See [policy, controls and limitations](docs/codex-repetition.md). Added CPU regression coverage and a Windows/Ubuntu CI entry; CI and live model results have not yet been verified by this implementation.
+
+
+## P0 verified Windows full-access host milestone
+
+User-provided f585104 scripted HTTP report passed native Windows Codex 0.174.0, Code Mode Only, danger-full-access, no Windows sandbox override. Elapsed 1.46 s; 38,420 exact payload bytes; all three files exact; all four workspace preflight checks true; one first-attempt native patch, two successful read-only shell calls, four requests, zero invalid attempts, retries, bridges or stream errors. This verifies the ordinary host permission configuration with scripted inference, not live Qwen generation, and does not resolve the restricted-token backend. Added a generation-only probe with simplified synthetic host catalog, auto tool choice, one live Responses request, 4096 output token cap and no execution. Canonical patch comparison deliberately excludes equivalent contextual hunks. Start simple then stress; CI and GPU probe pending. No production permissions changed.
