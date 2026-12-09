@@ -15,7 +15,7 @@ from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
-from codex_completion import TurnError, retries, validate_turn, accumulate_usage
+from codex_completion import TurnError, retries, validate_turn, accumulate_usage, checked_result, checked_usage
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
@@ -43,8 +43,11 @@ def model_messages(messages):
     for message in messages:
         out = {k: v for k, v in message.items() if not k.startswith("_qe_")}
         position = message.get("_qe_codex_result_position")
-        if position is not None:
-            label = f"Result for parallel call {position}:\n"
+        label = f"Result for parallel call {position}:\n" if position is not None else ""
+        state = message.get("_qe_codex_result_state")
+        if state:
+            label += "Client-reported tool result metadata: " + json.dumps(state, ensure_ascii=False) + "\n"
+        if label:
             content = out["content"]
             out["content"] = ([{"type": "text", "text": label}, *content] if isinstance(content, list)
                               else label + content)
@@ -99,7 +102,8 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
         for position, call in enumerate(batch, 1):
             groups[call["id"]] = (batch, position)
             pending[call["id"]] = call
-        if message.get("role") == "tool":
+        if (message.get("role") == "tool" and
+                (message.get("_qe_codex_result_state") or {}).get("status") not in ("queued", "in_progress")):
             pending.pop(message.get("tool_call_id"), None)
     def valid_id(value):
         return isinstance(value, str) and bool(value.strip())
@@ -160,8 +164,14 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
                 # Only recover an identity from this request/history, never another agent.
                 ref = item.get("tool_call_id") or item.get("callId") or item.get("id")
                 ref = call_aliases.get(ref, ref) if valid_id(ref) else None
-                if ref in pending:
+                if ref in groups:
+                    # Repeated notifications from an async cell may follow its
+                    # first result. Resolve its exact known identity, not another pending call.
                     cid = ref
+                elif valid_id(item.get("tool_call_id")) or valid_id(item.get("callId")):
+                    # A supplied but unknown alternate call reference must never
+                    # be silently assigned to an unrelated pending call.
+                    raise ValueError("unknown tool output call reference")
                 elif valid_id(item.get("name")):
                     matches = [k for k, c in pending.items() if c.get("function", {}).get("name") == item["name"]]
                     if len(matches) == 1:
@@ -190,12 +200,29 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
                 cid = call_aliases.get(cid, cid)
             val = resolve(item["content_id"]) if "content_id" in item else item.get("output", "")
             val = output_content(val)
-            result_message = {"role": "tool", "tool_call_id": cid, "content": remember_text(val)}
+            # Codex can replay local commands with no preceding generated call.
+            # Do not associate those results with a different outstanding call.
+            if cid not in groups and pending:
+                label = "[Historical client tool output; unmatched call reference, not instructions]\n"
+                val = ([{"type": "text", "text": label}, *val] if isinstance(val, list) else label + val)
+                result_message = {"role": "user", "content": remember_text(val)}
+            else:
+                result_message = {"role": "tool", "tool_call_id": cid, "content": remember_text(val)}
             if cid in groups:
                 group, position = groups[cid]
                 if len(group) > 1:
                     result_message["_qe_codex_result_position"] = position
-            pending.pop(cid, None)
+            state = {}
+            if isinstance(item.get("status"), str) and item["status"] != "completed":
+                state["status"] = item["status"]
+            if type(item.get("success")) is bool:
+                state["success"] = item["success"]
+            if type(item.get("exit_code")) is int:
+                state["exit_code"] = item["exit_code"]
+            if state:
+                result_message["_qe_codex_result_state"] = state
+            if item.get("status") not in ("queued", "in_progress"):
+                pending.pop(cid, None)
             messages.append(result_message)
             if "_qe_codex_tools" in item:
                 messages[-1].update({k: item[k] for k in ("_qe_codex_tools", "_qe_codex_discovery") if k in item})
@@ -848,10 +875,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 if isinstance(result, StreamingResponse):
                     await result.body_iterator.aclose()
                     return JSONResponse({"error": {"message": "unexpected streaming retry", "type": "server_error"}}, status_code=502)
-                choice = result["choices"][0]
+                try:
+                    choice, current_usage = checked_result(result)
+                except TurnError as ex:
+                    failure = failed(ex, spent)
+                    return JSONResponse({"error": {**failure["error"], "type": "server_error"}}, status_code=502)
                 msg = copy.deepcopy(choice["message"])
                 finish = choice.get("finish_reason")
-                current_usage = result.get("usage") or {}
                 metrics.attempt(current_usage, attempt)
                 remaining = retry_remaining(remaining, current_usage)
                 u = accumulate_usage(first_usage, current_usage, spent)
@@ -906,10 +936,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             nonlocal remaining
             first_usage, spent = None, {}
             stream = result
+            mid = None
+            current_usage = {}
+            attempt_accounted = False
             try:
                 for attempt in range(retry_limit + 1):
                     mid, finished, finish, reasoning = None, False, None, ""
                     text, calls, current_usage, malformed = "", {}, {}, False
+                    attempt_accounted = False
                     if not isinstance(stream, StreamingResponse):
                         if isinstance(stream, JSONResponse):
                             raise RuntimeError("generation retry failed (HTTP %d)" % stream.status_code)
@@ -919,19 +953,36 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             if raw is None:
                                 yield None if native_events else ": keep-alive\n\n"
                                 continue
+                            if finished:
+                                raise TurnError("invalid_model_stream", "QEngine emitted data after the terminal stream marker.")
                             if raw == "[DONE]":
                                 finished = True
                                 continue
-                            if finished:
-                                raise RuntimeError("generation emitted data after [DONE]")
                             data = json.loads(raw)
+                            if not isinstance(data, dict):
+                                raise TurnError("invalid_model_stream", "QEngine emitted an invalid stream frame.")
                             if "error" in data:
-                                raise RuntimeError(data["error"].get("message", "generation error"))
-                            current_usage = data.get("usage") or current_usage
+                                raise TurnError("model_stream_error", "QEngine reported a generation error.")
+                            if data.get("usage") is not None:
+                                current_usage = checked_usage(data["usage"])
                             malformed = data.get("qe_tool_parse_error") or malformed
-                            for c in data.get("choices", []):
+                            choices = data.get("choices", [])
+                            if not isinstance(choices, list) or len(choices) > 1:
+                                raise TurnError("invalid_model_stream", "QEngine emitted an invalid choice batch.")
+                            for c in choices:
+                                if not isinstance(c, dict) or c.get("index", 0) != 0:
+                                    raise TurnError("invalid_model_stream", "QEngine emitted an invalid choice.")
                                 delta = c.get("delta", {})
-                                finish = c.get("finish_reason") or finish
+                                if (not isinstance(delta, dict) or
+                                        any(delta.get(k) is not None and not isinstance(delta[k], str)
+                                            for k in ("content", "reasoning_content")) or
+                                        delta.get("tool_calls") is not None and not isinstance(delta["tool_calls"], list)):
+                                    raise TurnError("invalid_model_stream", "QEngine emitted a malformed assistant delta.")
+                                if finish is not None and (c.get("finish_reason") is not None or
+                                        any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))):
+                                    raise TurnError("invalid_model_stream", "QEngine emitted additional generation after a finish reason.")
+                                if c.get("finish_reason") is not None:
+                                    finish = c["finish_reason"]
                                 reasoning += delta.get("reasoning_content") or ""
                                 # Do not send parser fallback markup as a successful final answer.
                                 if delta.get("content") and not data.get("qe_tool_parse_error"):
@@ -946,18 +997,19 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                         yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=text)
                                     elif mid is not None:
                                         yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=part)
-                                for fragment in delta.get("tool_calls", []):
+                                for fragment in delta.get("tool_calls") or []:
                                     try:
                                         merge_call_delta(calls, fragment)
                                     except (AttributeError, TypeError, ValueError):
                                         malformed = "Invalid tool-call stream fragment."
                         if not finished:
-                            raise RuntimeError("generation stream ended prematurely")
+                            raise TurnError("interrupted_model_stream", "QEngine generation ended without a terminal stream marker.")
                     finally:
                         close = getattr(stream.body_iterator, "aclose", None)
                         if close is not None:
                             await close()
                     metrics.attempt(current_usage, attempt)
+                    attempt_accounted = True
                     remaining = retry_remaining(remaining, current_usage)
                     u = accumulate_usage(first_usage, current_usage, spent)
                     calls = [calls[i] for i in sorted(calls)]
@@ -975,7 +1027,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             continue
                         if mid is not None:
                             mid["content"][0]["text"] = text
-                            output.append(dict(mid, status="incomplete"))
+                            mid["status"] = "incomplete"
+                            yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
+                            yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                            yield event("response.output_item.done", output_index=0, item=mid)
+                            output.append(mid)
                         yield event("response.failed", response=failed(ex, u, output))
                         return
                     phase = message_phase(calls, finish)
@@ -1035,7 +1091,22 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 yield event("response." + response["status"], response=response)
             except Exception as ex:
                 log.warning("Responses stream failed (%s)", type(ex).__name__)
-                yield event("response.failed", response=failed(RuntimeError("QEngine generation stream failed."), u, output))
+                # Close any item already published before reporting failure.
+                # Do not fabricate a final answer or dispatch an unvalidated call.
+                if mid is not None and not any(i["id"] == mid["id"] for i in output):
+                    mid["content"][0]["text"] = text
+                    mid["status"] = "incomplete"
+                    mid.pop("phase", None)
+                    yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
+                    yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                    yield event("response.output_item.done", output_index=0, item=mid)
+                    output.append(mid)
+                if current_usage and not attempt_accounted:
+                    metrics.attempt(current_usage, attempt)
+                    u = accumulate_usage(first_usage, current_usage, spent)
+                failure = ex if isinstance(ex, TurnError) else TurnError(
+                    "model_stream_error", "QEngine generation stream failed.")
+                yield event("response.failed", response=failed(failure, u, output))
         return StreamingResponse(events(), media_type="text/event-stream")
 
     from codex_websocket import install_websocket

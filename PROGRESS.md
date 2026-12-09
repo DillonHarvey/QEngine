@@ -181,3 +181,8 @@ checkpoint and actual host KV coverage. Qwen4 short prompt disk eligibility
 defaults to one token (override remains available). Added a seven-case native
 CPU policy unit to both OS CI paths and explicit length-exhaustion live and
 restart checks. Isolated local C++ policy run: 7/7 cases passed. [Windows/Ubuntu CPU CI](https://github.com/DillonHarvey/QEngine/actions/runs/48271491577) and [tokenizer/direct-tool CI](https://github.com/DillonHarvey/QEngine/actions/runs/48271492604) passed for implementation commit `8dc7019`. [SM86 CUDA compile CI](https://github.com/DillonHarvey/QEngine/actions/runs/48271491906) was still in progress at this verification. Native DLL rebuild and real GPU validation remain outstanding; no live hardware pass is claimed.
+
+
+## Phase 1 — Responses API lifecycle hardening (9 December 2026)
+
+Baseline `707b1d9`: CPU/interoperability workflow [48274917574](https://github.com/DillonHarvey/QEngine/actions/runs/48274917574) and tokenizer/direct-tool workflow [48274917851](https://github.com/DillonHarvey/QEngine/actions/runs/48274917851) both succeeded. Audited against the pinned Codex 0.174.0 protocol. Added backend choice/usage validation, stream finish/terminal validation, incomplete-item closure on failure, and safer pending-call correlation and client-reported status/exit-code rendering. Added CPU regression cases; new commit CI pending. Resume by checking these jobs and then running live CLI acceptance. Outstanding: explicit phase-aware generation of partial answers, further host cancellation and multi-agent wait testing, and task-level completion (not equivalent to a protocol-completed response). No native engine, reasoning-budget, cache or permission changes in this increment.

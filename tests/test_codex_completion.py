@@ -208,6 +208,51 @@ class CompletionTests(unittest.TestCase):
         self.assertIn("workflow guidance", reqs[0]["messages"][-1]["content"])
         self.assertEqual(res.json()["output"][0]["phase"], "final_answer")
 
+    def test_nonstream_malformed_backend_is_explicit_failure(self):
+        cases = ({}, {"choices": []}, {"choices": [{"message": {"content": []}}]},
+                 {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": "bad"}})
+        for value in cases:
+            with self.subTest(value=value):
+                _, response = self.run_case([lambda: value], streaming=False)
+                self.assertEqual(response.status_code, 502)
+                self.assertIn(response.json()["error"]["code"],
+                              ("invalid_model_response", "invalid_model_usage"))
+
+    def test_interrupted_stream_closes_visible_item_without_final_phase(self):
+        _, events = self.run_case([lambda: chunks([{"content": "Partial text"}], done=False)])
+        terminal = events[-1]
+        self.assertEqual(terminal["type"], "response.failed")
+        self.assertEqual(terminal["response"]["error"]["code"], "interrupted_model_stream")
+        item = terminal["response"]["output"][0]
+        self.assertEqual(item["status"], "incomplete")
+        self.assertNotIn("phase", item)
+        self.assertEqual(item["content"][0]["text"], "Partial text")
+        self.assertEqual(terminal["response"]["usage"]["output_tokens"], 2)
+        self.assertEqual([e["type"] for e in events[-4:]],
+                         ["response.output_text.done", "response.content_part.done",
+                          "response.output_item.done", "response.failed"])
+        self.assertEqual(events[-2]["item"], item)
+
+    def test_malformed_or_extra_stream_frames_never_dispatch_tools(self):
+        frames = [
+            ["data: [DONE]\n\n", "data: [DONE]\n\n"],
+            ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+             'data: {"choices":[{"delta":{"content":"late"}}]}\n\n', "data: [DONE]\n\n"],
+            ['data: {"choices":[{"index":1,"delta":{"content":"invalid"}}]}\n\n',
+             "data: [DONE]\n\n"],
+            ['data: {"choices":[{"delta":{"tool_calls":"invalid"}}]}\n\n',
+             "data: [DONE]\n\n"],
+        ]
+        for values in frames:
+            with self.subTest(values=values):
+                async def body():
+                    for value in values:
+                        yield value
+                _, events = self.run_case([lambda: StreamingResponse(body(), media_type="text/event-stream")])
+                self.assertEqual(events[-1]["type"], "response.failed")
+                self.assertEqual(events[-1]["response"]["error"]["code"], "invalid_model_stream")
+                self.assertFalse(any(e["type"] == "response.function_call_arguments.delta" for e in events))
+
     def test_parser_fallback_is_not_answer(self):
         async def body():
             yield 'data: {"qe_tool_parse_error":true,"choices":[{"delta":{"content":"broken tool"}}]}\n\n'

@@ -18,3 +18,12 @@ A completed assistant message accompanying validated tool calls now carries `pha
 The model catalog also instructs the local assistant to reuse findings, consult authoritative schemas, group independent reads where appropriate, and stop when the requested change is verified. When at least three recent tool turns in the current task share the same short progress preamble, the adapter can append a bounded request-local developer note. This catches repetitive narration even when the individual tool calls/results differ. It does not reject calls, alter tool output, create additional inference, or persist new instructions into response history. Set `QE_CODEX_PROGRESS_GUIDANCE=0` to disable that note. Legitimate polling and new user tasks are not hard-limited.
 
 CPU regressions: `python tests/test_codex_completion.py -v`. A live Codex workload must still measure total commands, repeated preambles, first-attempt tool validity, completion correctness, and latency before claiming a speedup.
+
+
+## Phase 1: terminal lifecycle and tool result correlation
+
+Non-streaming inference replies must contain exactly one well-formed assistant choice. Invalid token accounting and malformed stream frames are rejected explicitly; a second terminal marker or generation after a finish reason cannot produce a successful response. An interrupted stream closes any already-published text item as incomplete before `response.failed`, includes reported usage when available, and never dispatches a partially assembled tool call. Failed responses are not stored as successful continuation state. No automatic transport retry is attempted after interruption because the consumed token budget or delivered side effects may be uncertain.
+
+Tool-result replay retains explicitly supplied status, success and exit-code metadata in the model view, without changing stored result text. A queued/in-progress result does not clear its pending identity. Explicit alternate references must match a known call; unrelated local outputs arriving alongside a pending generated call remain historical data rather than being attributed to that call. Codex still owns tool execution, waits, permissions and cancellation. The adapter does not claim that a successful response proves the user's overall task is complete. Long streaming text still uses an unknown phase until its completed item is available.
+
+Regression coverage: `python tests/test_codex_completion.py -v` and `python tests/test_codex_adapter.py -v`. Live Codex/GPU acceptance is required separately.

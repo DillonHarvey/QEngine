@@ -105,6 +105,38 @@ class CodexTests(unittest.TestCase):
             {"type": "function_call_output", "tool_call_id": "fc_b", "output": "ok"}]})
         self.assertEqual(out["messages"][-1]["tool_call_id"], "call_b")
 
+    def test_explicit_unknown_result_reference_not_assigned_to_pending_call(self):
+        calls = [{"type": "function_call", "name": "shell", "call_id": "call_a", "arguments": "{}"}]
+        with self.assertRaisesRegex(ValueError, "unknown tool output call reference"):
+            translate({"input": calls + [{"type": "function_call_output",
+                                          "tool_call_id": "unknown", "output": "local"}]})
+        out, _ = translate({"input": calls + [
+            {"type": "function_call_output", "call_id": "local_command", "output": "local result"},
+            {"type": "function_call_output", "output": "actual result"}]})
+        self.assertEqual(out["messages"][-2]["role"], "user")
+        self.assertIn("unmatched call reference", out["messages"][-2]["content"])
+        self.assertEqual(out["messages"][-1]["tool_call_id"], "call_a")
+
+    def test_async_tool_status_and_exit_code_are_preserved(self):
+        from codex_responses import model_messages
+        call = {"type": "function_call", "name": "shell", "id": "fc_a", "call_id": "call_a", "arguments": "{}"}
+        out, _ = translate({"input": [call, {"type": "function_call_output", "call_id": "call_a",
+                                             "status": "in_progress", "output": "working"}]})
+        # Continue the same stored call without losing its pending state.
+        next_out, _ = translate({"input": [{"type": "function_call_output", "output": "failed",
+                                             "status": "failed", "success": False, "exit_code": 7}]},
+                               history=out["messages"])
+        self.assertEqual(next_out["messages"][-1]["tool_call_id"], "call_a")
+        rendered = model_messages(next_out["messages"])
+        self.assertIn('"exit_code": 7', rendered[-1]["content"])
+        self.assertIn('"success": false', rendered[-1]["content"])
+        self.assertIn("failed", rendered[-1]["content"])
+        self.assertEqual(next_out["messages"][-1]["content"], "failed")
+        # A second explicit notification retains the same identity.
+        final, _ = translate({"input": [{"type": "function_call_output", "tool_call_id": "fc_a",
+                                         "output": "notification"}]}, history=next_out["messages"])
+        self.assertEqual(final["messages"][-1]["tool_call_id"], "call_a")
+
     def test_fragmented_parallel_calls(self):
         calls = {}
         merge_call_delta(calls, {"index": 0, "id": "call_a", "function": {"name": "shell", "arguments": "{\"cmd\":"}})

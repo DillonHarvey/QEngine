@@ -66,3 +66,39 @@ def accumulate_usage(first, current, spent):
         details["reasoning_tokens"] = details.get("reasoning_tokens", 0) + (spent.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
         out["completion_tokens_details"] = details
     return out
+
+
+def checked_usage(value):
+    """Validate backend token accounting before it reaches terminal events."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TurnError("invalid_model_usage", "QEngine returned invalid token usage.")
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "qe_tool_tokens"):
+        if key in value and (type(value[key]) is not int or value[key] < 0):
+            raise TurnError("invalid_model_usage", "QEngine returned invalid token usage.")
+    for key, field in (("prompt_tokens_details", "cached_tokens"),
+                       ("completion_tokens_details", "reasoning_tokens")):
+        details = value.get(key)
+        if details is not None and (not isinstance(details, dict) or
+                field in details and (type(details[field]) is not int or details[field] < 0)):
+            raise TurnError("invalid_model_usage", "QEngine returned invalid token details.")
+    return value
+
+
+def checked_result(result):
+    """The Responses adapter supports one assistant choice, not arbitrary chat JSON."""
+    if not isinstance(result, dict):
+        raise TurnError("invalid_model_response", "QEngine returned an invalid generation response.")
+    choices = result.get("choices")
+    if (not isinstance(choices, list) or len(choices) != 1 or
+            not isinstance(choices[0], dict)):
+        raise TurnError("invalid_model_response", "QEngine did not return one assistant choice.")
+    choice = choices[0]
+    msg = choice.get("message")
+    if (not isinstance(msg, dict) or msg.get("role", "assistant") != "assistant"
+            or msg.get("content") is not None and not isinstance(msg["content"], str)
+            or msg.get("reasoning_content") is not None and not isinstance(msg["reasoning_content"], str)
+            or msg.get("tool_calls") is not None and not isinstance(msg["tool_calls"], list)):
+        raise TurnError("invalid_model_response", "QEngine returned a malformed assistant message.")
+    return choice, checked_usage(result.get("usage"))
