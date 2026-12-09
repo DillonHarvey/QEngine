@@ -70,7 +70,7 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
             return EFFORT_DESCRIPTIONS[e]
         thinking = CODEX_THINKING_LIMITS[e]
         output = CODEX_MAX_OUTPUT_LIMIT if e == "max" else CODEX_OUTPUT_LIMIT
-        return f"{thinking:,} thinking tokens; {output:,} total generation tokens (default limits)."
+        return f"Up to {thinking:,} thinking tokens; {output:,} total generation tokens (default limits). Reason only as needed."
 
     def entry(slug, name, options, effort, priority, description, *, visibility="list"):
         return {

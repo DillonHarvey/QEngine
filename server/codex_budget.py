@@ -11,7 +11,8 @@ import os
 from threading import Lock
 import time
 
-from codex_guard import reasoning_limit, preset_effort
+from codex_guard import reasoning_limit, preset_effort, CODEX_THINKING_LIMITS
+from codex_reasoning import FAST_ACTIONS
 
 RECENT_LIMIT = 128
 NATIVE_STOPS = frozenset(("max_output_tokens", "context_limit", "engine_length",
@@ -97,19 +98,27 @@ def safe_native_details(usage):
     source = raw.get("thinking_budget_source")
     if isinstance(source, str):
         result["thinking_budget_source"] = source if source in (
-            "request", "default", "none", "codex_default", "loop_guard",
-            "disabled", "unavailable") or source in (
+            "request", "default", "none", "codex_default", "codex_ceiling",
+            "adaptive", "loop_guard", "disabled", "unavailable") or source in (
                 "effort:low", "effort:medium", "effort:high", "effort:xhigh",
                 "effort:max", "effort:none", "effort:minimal") else "other"
+    # A short adaptive attempt may use the remaining request ceiling on retry.
+    ceiling = _count(raw.get("thinking_ceiling"))
+    action = raw.get("adaptive_action")
+    cap = result["thinking_budget"]
+    if (source == "adaptive" and isinstance(action, str) and action in FAST_ACTIONS
+            and cap is not None and ceiling is not None
+            and 0 < cap < ceiling <= max(CODEX_THINKING_LIMITS.values())):
+        result.update(thinking_ceiling=ceiling, adaptive_action=action)
     forced = raw.get("thinking_close_reason")
     result["thinking_close_reason"] = forced if forced in ("budget", "max_tokens") else None
     return result
 
 
 def remaining_thinking(previous, usage):
-    """Only tighten retries when the native backend measured its real cap."""
+    """Share one measured ceiling across retries, including adaptive escalation."""
     details = safe_native_details(usage)
-    cap = details.get("thinking_budget")
+    cap = details.get("thinking_ceiling", details.get("thinking_budget"))
     if previous is not None:
         cap = previous if cap is None else min(previous, cap)
     if cap is None:
@@ -185,7 +194,7 @@ class BudgetLedger:
                            remaining_generation_capacity=available)
             row["remaining_generation_capacity"] = available
             row["remaining_output_tokens"] = max(0, attempt["requested_output_limit"] - generated)
-            cap = native.get("thinking_budget")
+            cap = native.get("thinking_ceiling", native.get("thinking_budget"))
             row["remaining_thinking_tokens"] = (max(0, cap - reasoning_tokens)
                                                 if cap is not None and reasoning_tokens is not None else None)
 

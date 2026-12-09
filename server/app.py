@@ -3566,6 +3566,10 @@ class Job:
                     thinking_budget_source=tc.src if tc is not None else (
                         "unavailable" if self.p.get("thinking") else "disabled"),
                     thinking_close_reason=tc.forced if tc is not None else None,
+                    **({"thinking_ceiling": self.p["adaptive_reasoning_ceiling"],
+                        "adaptive_action": self.p["adaptive_reasoning_action"]}
+                       if tc is not None and tc.src == "adaptive"
+                       and "adaptive_reasoning_ceiling" in self.p else {}),
                     stop_reason=native_stop_reason(self.finish, self.n, requested, room,
                                                    getattr(self, "codex_guard_reason", None),
                                                    cancelled=self.cancelled(), shutdown=getattr(self, "shut", False)))
@@ -4851,17 +4855,36 @@ def build_app(gen: Generator, args):
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
         is_codex = getattr(req, "qe_codex_response", False)
+        codex_qwen = is_codex and gen.effort_rules.name.startswith("qwen")
+        adaptive_action = adaptive_ceiling = None
+        adaptive = False
+        explicit_budget = budget_src in ("request", "off")
+        if codex_qwen:
+            from codex_reasoning import (enabled as adaptive_enabled, policy_messages,
+                                         standalone_action, selected_budget, first_attempt_budget)
+            budget, budget_src = selected_budget(
+                codex_effort, getattr(req, "qe_codex_greeting", False), budget, budget_src,
+                kw.get("enable_thinking") is not False)
+            if budget_src == "disabled":
+                kw["enable_thinking"] = False
+            adaptive = adaptive_enabled()
         prompt_start = time.perf_counter_ns()
         try:
+            messages = openai_messages(body["messages"])
+            if adaptive:
+                adaptive_action = standalone_action(messages)
+                messages = policy_messages(messages)
             prompt_options = {}
             if is_codex:
                 prompt_options["measure_codex"] = True
                 if env_int("QE_CODEX_RENDERED_PREFIX", 1):
                     prompt_options["prefix_cache"] = req.scope.get("qe_ws_prompt_prefix_cache")
                     prompt_options["prefix_key"] = req.scope.get("qe_ws_prompt_lane")
-            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"),
+            ids, aff = gen.prompt(messages, tools, kw, body.get("metadata"),
                                   track=not (warm_only or auxiliary),
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
+                                  guard_on=body.get("loop_guard") is not False,
+                                  guard_think=grammar is None and (
+                                      not codex_qwen or kw.get("enable_thinking") is not False),
                                   codex_prefix=getattr(req, "qe_codex_initial_prefix", False), **prompt_options)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
@@ -4883,13 +4906,14 @@ def build_app(gen: Generator, args):
                                            "code": "context_length_exceeded"}}, status_code=400)
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
             ids.guard = None
-        if (getattr(req, "qe_codex_response", False) and gen.effort_rules.name.startswith("qwen")
-                and budget is None and budget_src == "none" and kw.get("enable_thinking") is not False):
-            from codex_guard import reasoning_limit
-            budget = reasoning_limit(codex_effort, getattr(req, "qe_codex_greeting", False))
-            budget_src = "codex_default"
         # Apply the loop guard after the preset so it can only tighten the cap.
         budget, budget_src = guard_budget(ids, budget, budget_src)
+        if adaptive:
+            budget, budget_src, adaptive_ceiling = first_attempt_budget(
+                adaptive_action, budget, budget_src,
+                attempt=req.scope.get("qe_codex_budget_attempt"), tools=tools,
+                choice=body.get("tool_choice"), guarded=bool(getattr(ids, "guard", None)),
+                can_force=getattr(gen, "can_force", False), explicit=explicit_budget)
         stop = body.get("stop")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "min_p": body.get("min_p"), "seed": body.get("seed"),
@@ -4926,6 +4950,9 @@ def build_app(gen: Generator, args):
             params["codex_response"] = True
             params["codex_budget_id"] = req.scope.get("qe_codex_budget_id")
             params["codex_budget_attempt"] = req.scope.get("qe_codex_budget_attempt")
+            if adaptive_ceiling is not None:
+                params["adaptive_reasoning_ceiling"] = adaptive_ceiling
+                params["adaptive_reasoning_action"] = adaptive_action
         if getattr(req, "qe_codex_auxiliary", False):
             params["codex_auxiliary"] = True
         if logprobs is not None:

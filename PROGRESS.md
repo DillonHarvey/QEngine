@@ -234,3 +234,7 @@ Live Windows xhigh HTTP case: 276 payload bytes, 29 requests, 25 accepted JS cal
 
 
 Live P0 harness hardening: explicit availability diagnostics preflight; fail-fast on the first failed live case; 12-request and 16,384 completed-generation-token sampled limits for live native patch; abort on unexpected WebSocket traffic during HTTP, invalid tool attempt, response failure or server restart; bounded subprocess-tree kill using regular files rather than inherited pipes, with partial JSONL events retained in memory for sanitized counts. Unit coverage added for stop classification and timeout. These are acceptance-only limits and do not modify user profiles or production reasoning budgets. The original 620-second timeout and mixed global counters do not prove a specific process leak or transport configuration bug. New CI and live hardware verification remain pending.
+
+## P1 — Adaptive reasoning allocation
+
+Default-on Qwen next-action guidance for eight ranges; conservative first-attempt native thresholds for standalone listing, known-file reading and process checks. Selected ceilings and output limits remain, with measured unused allowance available for eligible validation retries. Stable render-only policy, bounded diagnostics, opt-out QE_CODEX_ADAPTIVE_REASONING=0 and Windows/Ubuntu CPU regression tests. See docs/codex-adaptive-reasoning.md. Live GPU reasoning savings, quality and post-upgrade cache measurements are not yet verified.
