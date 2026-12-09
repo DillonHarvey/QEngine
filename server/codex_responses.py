@@ -607,7 +607,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             # Count the first attempted tool batch once, even if the parser could
             # not recover a complete call or the whole batch is later resampled.
             nonlocal first_tool_batch_seen
-            if code_mode and not first_tool_batch_seen and size:
+            if registry.code_mode_delivery and not first_tool_batch_seen and size:
                 first_tool_batch_seen = True
                 metrics.add(first_attempt_tool_call_slots=size,
                             first_attempt_valid_native_tool_calls=valid_native if attempt == 0 else 0)

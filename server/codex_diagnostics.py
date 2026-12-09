@@ -67,10 +67,10 @@ class CodexDiagnostics:
                     observed += declaration_count(item.get("tools") or [])
         wire_size = size(body_tools)
         with self.lock:
-            self.latest = dict(last_request_ns=time.time_ns(), delivery_mode="code_mode" if registry.code_mode_exec else "direct",
+            self.latest = dict(last_request_ns=time.time_ns(), delivery_mode="code_mode" if registry.code_mode_delivery else "direct",
                                top_level_tool_entries=len(body_tools), tool_definition_bytes=wire_size,
                                model_tool_count=len(model_tools), model_tool_definition_bytes=size(model_tools))
-            self.totals.update(requests=1, direct_mode_requests=int(not registry.code_mode_exec),
+            self.totals.update(requests=1, direct_mode_requests=int(not registry.code_mode_delivery),
                                active_requests=1, wire_bytes=wire_bytes,
                                tool_definition_bytes_total=wire_size, discovered_declarations=observed)
             self.totals["peak_active_requests"] = max(self.totals["peak_active_requests"], self.totals["active_requests"])

@@ -86,6 +86,32 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(stats["direct_mode_requests"], 1)
         self.assertEqual(stats["invalid_tool_attempts"], 2)
 
+    def test_advertised_host_stays_code_mode_when_tool_choice_suppresses_exec(self):
+        async def chat(req):
+            self.assertIsNone(req.qe_code_mode_exec)
+            self.assertIsNone(req.qe_code_mode_shell)
+            text = (await req.json())["messages"][-1]["content"]
+            calls = ([{"id": "c", "type": "function", "function": {"name": "exec",
+                      "arguments": '{"input":"text(3)"}'}}] if text == "invoke" else [])
+            return {"choices": [{"message": {"content": "" if calls else "done", "tool_calls": calls},
+                                 "finish_reason": "tool_calls" if calls else "stop"}]}
+
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        offered = [EXEC, {"type": "function", "name": "wait", "parameters": {"type": "object"}}]
+        with patch.dict("os.environ", QE_CODEX_EMPTY_RETRIES="0"), TestClient(app) as client:
+            for choice in ("none", {"type": "allowed_tools", "mode": "auto",
+                                    "tools": [{"type": "function", "name": "wait"}]}):
+                for action, ok in [("reply", True), ("invoke", False)]:
+                    response = client.post("/v1/responses", json={"input": action, "tool_choice": choice, "tools": offered})
+                    self.assertEqual(response.is_success, ok)
+            stats = client.get("/v1/codex/diagnostics").json()
+        self.assertEqual(stats["delivery_mode"], "code_mode")
+        self.assertEqual(stats["direct_mode_requests"], 0)
+        self.assertEqual(stats["validated_calls"], 0)
+        self.assertEqual(stats["invalid_tool_attempts"], 2)
+        self.assertEqual(stats["first_attempt_tool_call_slots"], 2)
+
     def test_restore_requires_unique_prefix_and_only_first_request(self):
         report = {"probe_id": "unique-seed", "replicas": 1, "warm_probe": {"input": 100}}
         empty = {"requests": 0, "active_requests": 0, "instance_id": "new"}
@@ -105,7 +131,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_cancel_releases_session_and_request(self):
         stats = CodexDiagnostics()
-        reg = SimpleNamespace(code_mode_exec=None)
+        reg = SimpleNamespace(code_mode_delivery=False)
 
         async def client_disconnected(scope, receive, send):
             self.assertEqual(stats.snapshot()["active_identified_sessions"], 1)
@@ -143,7 +169,7 @@ class DiagnosticTests(unittest.TestCase):
         right = CodexDiagnostics(dflash_loaded=False)
         right.add(retried_tool_turns=2, recovered_tool_turns=1)
         for n, stats in enumerate((left, right)):
-            stats.begin("shared", {"tools": []}, {}, SimpleNamespace(code_mode_exec="exec" if n else None), n + 1)
+            stats.begin("shared", {"tools": []}, {}, SimpleNamespace(code_mode_delivery=bool(n)), n + 1)
         rows = [left.snapshot(), right.snapshot()]
         rows[1]["last_request_ns"] = rows[0]["last_request_ns"] + 1
         combined = merge_snapshots(rows, 2)

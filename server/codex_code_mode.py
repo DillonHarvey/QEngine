@@ -66,11 +66,9 @@ def _shell_properties(description):
 
 def configure_code_mode(translated, registry, custom):
     """Identify the request's host tools. Do not add an alias or widen their schemas."""
-    if translated.get("tool_choice") == "none":
-        return
     functions = {tool["function"]["name"]: tool["function"] for tool in translated.get("tools", [])}
     candidates = []
-    for alias in functions.keys() & custom:
+    for alias in custom:
         spec = registry.declarations[alias]
         grammar = (spec.get("format") or {}).get("definition", "")
         desc = spec.get("description") or ""
@@ -80,7 +78,14 @@ def configure_code_mode(translated, registry, custom):
             candidates.append(alias)
     if len(candidates) != 1:
         return
-    alias = registry.code_mode_exec = candidates[0]
+    alias = candidates[0]
+    # Delivery describes the host catalog even when this turn suppresses exec.
+    registry.code_mode_delivery = True
+    choice = translated.get("tool_choice")
+    if (choice == "none" or alias not in functions or
+            (isinstance(choice, dict) and choice["function"]["name"] != alias)):
+        return
+    registry.code_mode_exec = alias
     desc = registry.declarations[alias].get("description") or ""
     registry.code_mode_discovery = "ALL_TOOLS" in desc
     namespace = registry.identities[alias][1]

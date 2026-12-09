@@ -115,6 +115,7 @@ class ToolRegistry:
         self.identities = {}
         self.declarations = {}
         self.unsupported = []
+        self.code_mode_delivery = False
         self.code_mode_exec = None
         self.code_mode_shell = None
         self.code_mode_wait = None
