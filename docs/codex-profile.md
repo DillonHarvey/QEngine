@@ -22,3 +22,11 @@ python server/codex_profile.py --launch -- --model /path/to/checkpoint --port 80
 The launcher uses this mode and waits for the local catalog. It refuses an occupied API port rather than configuring against the wrong instance.
 
 The configured context is the actual served per-agent maximum. A requested 1M window may be smaller on the host. No catalog entry claims to switch to an unloaded checkpoint: select another checkpoint and restart the server to change weights. These changes do not replace the need for native CUDA and real Codex integration testing.
+
+## Compact Codex Code Mode (Qwen default)
+
+Qwen entries including all reasoning aliases advertise `tool_mode: code_mode_only` and `supports_search_tool: true`. The named Qwen profile enables Code Mode, the standalone host, and ranked tool discovery inside exec. Structured settings are preserved and global config is unchanged except for existing legacy-profile migration. Catalog refresh backs up the previous JSON.
+
+The Codex client owns discovery, execution and permissions. Do not disable MCP servers to reduce prompt size. Start a fresh Codex session after updating the server/profile. Strict Code Mode requires a working `codex-code-mode-host` companion. If necessary, deliberately start QEngine with `QENGINE_CODEX_TOOL_MODE=direct` for compatibility (or `code_mode` for optional Code Mode), restart the server and refresh the profile. Non-Qwen checkpoints retain their direct-mode default. Do not mix modes across replicas.
+
+Validate with fresh hey sessions, local read-only commands, MCP discovery/execution, concurrent calls, subagents and /goal. Compare actual logical input tokens, not just cached input. CPU tests simulate the model; real Windows/CUDA/Codex validation is required before claiming a token reduction.

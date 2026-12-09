@@ -1,5 +1,7 @@
 """CPU-only Codex model discovery, preset routing and profile installation."""
 import json
+import os
+from unittest.mock import patch
 import sys
 import tempfile
 import tomllib
@@ -13,6 +15,47 @@ from think_budget import QWEN4_RULES, QWEN_RULES
 from codex_responses import install_responses
 
 class CatalogTests(unittest.TestCase):
+    def test_compact_tool_mode_defaults_and_explicit_override(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for rules in (QWEN4_RULES, QWEN_RULES):
+                catalog, _ = model_catalog("qwen", rules, 1048576)
+                self.assertTrue(all(m["tool_mode"] == "code_mode_only" for m in catalog["models"]))
+                self.assertTrue(all(m["supports_search_tool"] for m in catalog["models"]))
+            direct, _ = model_catalog("qwen", QWEN4_RULES, 1048576, tool_mode="direct")
+            self.assertTrue(all(m["tool_mode"] == "direct" for m in direct["models"]))
+            self.assertTrue(all(not m["supports_search_tool"] for m in direct["models"]))
+            with self.assertRaises(ValueError):
+                model_catalog("qwen", QWEN4_RULES, 1048576, tool_mode="invalid")
+            with self.assertRaises(ValueError):
+                merge_replica_catalogs([catalog, direct])
+        with patch.dict(os.environ, {"QENGINE_CODEX_TOOL_MODE": "direct"}):
+            catalog, _ = model_catalog("qwen", QWEN4_RULES, 1048576)
+            self.assertEqual(catalog["models"][0]["tool_mode"], "direct")
+
+    def test_compact_profile_refresh_preserves_global_and_structured_features(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            root = '[features]\ncode_mode_only = false\n[features.code_mode]\nenabled = false\ndefault_exec_yield_time_ms = 1234\n'
+            (home / "config.toml").write_text(root, encoding="utf-8")
+            (home / "qwen.config.toml").write_text('[features.code_mode_host]\nenabled = false\ndisable_in_process_fallback = true\n', encoding="utf-8")
+            catalog, _ = model_catalog("qwen", QWEN4_RULES, 1048576, tool_mode="code_mode_only")
+            _, path = install_profile(catalog, home)
+            config = tomllib.loads(path.read_text())
+            features = config["features"]
+            self.assertTrue(features["code_mode"]["enabled"])
+            self.assertEqual(features["code_mode"]["default_exec_yield_time_ms"], 1234)
+            self.assertTrue(features["code_mode_host"]["enabled"])
+            self.assertTrue(features["code_mode_host"]["disable_in_process_fallback"])
+            self.assertTrue(features["code_mode_only"])
+            self.assertTrue(features["code_mode_tool_search"])
+            self.assertEqual((home / "config.toml").read_text(), root)
+            saved = home / "qwen.models.json"
+            saved.write_text(json.dumps({"models": []}), encoding="utf-8")
+            install_profile(catalog, home)
+            self.assertEqual(json.loads(saved.read_text()), catalog)
+            self.assertTrue(list(home.glob("qwen.models.json.qengine-*.bak")))
+            self.assertEqual((home / "config.toml").read_text(), root)
+
     def test_qwen4_catalog(self):
         c, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
         self.assertEqual([m["slug"] for m in c["models"]],

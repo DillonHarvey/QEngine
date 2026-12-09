@@ -5,6 +5,7 @@ legacy profile are modified. No login credentials or permissions are changed.
 """
 import argparse
 import copy
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -124,6 +125,25 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
     }.items():
         profile[key] = value
 
+    # Scope Code Mode to Qwen, not the global config. The catalog is authoritative.
+    mode = primary.get("tool_mode", "direct")
+    if mode in ("code_mode", "code_mode_only"):
+        if "features" not in profile:
+            profile["features"] = tomlkit.table()
+        features = profile["features"]
+        inherited = root.get("features", {}) if root is not None else {}
+        for key in ("code_mode", "code_mode_host"):
+            current = features.get(key, inherited.get(key))
+            if isinstance(current, Mapping):
+                # Preserve structured options, including yield and namespace rules.
+                if key not in features:
+                    features[key] = copy.deepcopy(current)
+                features[key]["enabled"] = True
+            else:
+                features[key] = True
+        features["code_mode_only"] = mode == "code_mode_only"
+        features["code_mode_tool_search"] = True
+
     if "model_providers" not in profile:
         profile["model_providers"] = tomlkit.table()
     provider = tomlkit.table()
@@ -139,7 +159,7 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
 
     profile_text = tomlkit.dumps(profile)
     tomlkit.parse(profile_text)
-    atomic_text(catalog_path, json.dumps({"models": models}, ensure_ascii=False, indent=2) + "\n")
+    atomic_text(catalog_path, json.dumps({"models": models}, ensure_ascii=False, indent=2) + "\n", backup=True)
     atomic_text(profile_path, profile_text, backup=True)
     # Migrate only the obsolete qwen entries; keep other providers, settings and profiles.
     if root is not None and (legacy is not None or root.get("profile") == "qwen"):
@@ -158,7 +178,8 @@ def refresh(base, home):
     primary, path = install_profile(catalog, home, base)
     print(f"[Codex] Updated {path}", flush=True)
     print(f"[Codex] {primary['slug']} | context {primary['context_window']:,} | "
-          f"reasoning {primary['default_reasoning_level']} | summaries auto", flush=True)
+          f"reasoning {primary['default_reasoning_level']} | summaries auto | "
+          f"tools {primary.get('tool_mode', 'direct')}", flush=True)
     print("[Codex] Open a new terminal: codex --profile qwen  (then /model)", flush=True)
     if not (shutil.which("codex") or shutil.which("codex.cmd")):
         print("[Codex] CLI not found on PATH. Install it separately before using the profile.", flush=True)

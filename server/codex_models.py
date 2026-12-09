@@ -4,6 +4,7 @@ Aliases select reasoning presets, never pretend another checkpoint is loaded.
 The normal OpenAI models list remains available to other clients.
 """
 import copy
+import os
 
 EFFORT_DESCRIPTIONS = {
     "none": "Thinking disabled; fastest direct answers.",
@@ -21,12 +22,22 @@ BASE_INSTRUCTIONS = (
 )
 
 
-def model_catalog(model_name, rules, context_window, modalities=("text",)):
+CODEX_TOOL_MODES = {"direct", "code_mode", "code_mode_only"}
+
+
+def model_catalog(model_name, rules, context_window, modalities=("text",), *, tool_mode=None):
     context = int(context_window)
     if context <= 0:
         raise ValueError("model context window must be positive")
     native = tuple(dict.fromkeys(e for e in rules.levels if e in EFFORT_DESCRIPTIONS and e != "none"))
     qwen = rules.name.startswith("qwen")
+    # The catalog overrides Codex feature flags. Default Qwen to compact,
+    # client-owned orchestration; retain an explicit compatibility escape hatch.
+    if tool_mode is None:
+        tool_mode = os.environ.get("QENGINE_CODEX_TOOL_MODE", "code_mode_only" if qwen else "direct")
+    if tool_mode not in CODEX_TOOL_MODES:
+        raise ValueError("QENGINE_CODEX_TOOL_MODE must be direct, code_mode or code_mode_only")
+    code_mode = tool_mode != "direct"
     levels = (("none",) if qwen else ()) + native
     if not levels:
         levels = ("none",)
@@ -52,9 +63,9 @@ def model_catalog(model_name, rules, context_window, modalities=("text",)):
             "context_window": context, "max_context_window": context,
             "auto_compact_token_limit": compact, "effective_context_window_percent": 95,
             "experimental_supported_tools": [], "input_modalities": list(modalities),
-            "supports_search_tool": False, "supports_experimental_context": False,
+            "supports_search_tool": code_mode, "supports_experimental_context": False,
             "supports_reasoning_effort_updates": False,  # effort is sent on each ordinary Responses request
-            "tool_mode": "direct", "include_apps_usage_instructions": False,
+            "tool_mode": tool_mode, "include_apps_usage_instructions": False,
             "additional_speed_tiers": [], "service_tiers": [],
         }
     models = [entry(model_name, model_name, levels, default, 0, "Loaded local checkpoint; selectable reasoning.")]
@@ -117,6 +128,9 @@ def merge_replica_catalogs(catalogs):
                                    if all(m in x["input_modalities"] for x in other)]
         new["supported_reasoning_levels"] = [level for level in item["supported_reasoning_levels"]
                                              if all(any(level["effort"] == l["effort"] for l in x["supported_reasoning_levels"]) for x in other)]
+        if any(m.get("tool_mode", "direct") != item.get("tool_mode", "direct") for m in other):
+            raise ValueError("replica Codex tool modes differ; configure the same QENGINE_CODEX_TOOL_MODE")
+        new["supports_search_tool"] = all(m.get("supports_search_tool", False) for m in other)
         options = [l["effort"] for l in new["supported_reasoning_levels"]]
         if new["default_reasoning_level"] not in options:
             if not options:
