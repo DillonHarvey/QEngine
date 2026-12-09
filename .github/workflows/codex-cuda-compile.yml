@@ -39,7 +39,11 @@ jobs:
       - name: Compile Qwen4 target objects for SM86
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
-          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.o CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.o
+          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.o CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.o CMakeFiles/qflash_q35.dir/src/flash/flash_seq.cu.o
+      - name: Build and run registered native tests
+        run: |
+          cmake --build build --parallel 2 --target comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit vmm_range_unit constrained_step_unit
+          ctest --test-dir build --output-on-failure
       - name: Check speculative row accounting
         run: |
           g++ -std=c++20 -O2 -Isrc tests/constrained_step_unit.cpp -o /tmp/constrained-step
@@ -65,6 +69,6 @@ jobs:
           set "CUDA_PATH=%RUNNER_TEMP%\cuda"
           set "PATH=%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe" "-DCUDAToolkit_ROOT=%CUDA_PATH%" || exit /b 1
-          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.obj CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.obj || exit /b 1
+          cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.obj CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.obj CMakeFiles/qflash_q35.dir/src/flash/flash_seq.cu.obj || exit /b 1
           cl /nologo /EHsc /std:c++20 /O2 /Isrc tests\constrained_step_unit.cpp /Fe:build\constrained_step_unit.exe || exit /b 1
           build\constrained_step_unit.exe

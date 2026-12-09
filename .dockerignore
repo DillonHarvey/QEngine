@@ -2,6 +2,7 @@
 # tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32
 *
 !CMakeLists.txt
+!cmake/
 !src/
 !server/
 !vectors/

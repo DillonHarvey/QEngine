@@ -779,13 +779,72 @@ def canonical_tools(tools):
 TOOL_FORMAT = "qwen"  # set from the model profile at startup ("glm": <arg_key> / <arg_value> pairs)
 
 
-def parse_tool_calls_glm(text, tools):
-    """GLM-5.3: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>"""
+def _tool_props(tools):
+    """name -> properties of the tool's parameter schema (None: the schema lists none)"""
     schemas = {}
     for t in tools or []:
         f = t.get("function", t)
         props = (f.get("parameters") or {}).get("properties")
         schemas[f.get("name")] = props if isinstance(props, dict) and props else None
+    return schemas
+
+
+def _schema_types(sch):
+    """The JSON types a parameter schema allows: its "type" (a name or a list), plus those of anyOf / oneOf branches"""
+    if not isinstance(sch, dict):
+        return set()
+    out = set()
+    for s in [sch] + [b for k in ("anyOf", "oneOf") if isinstance(sch.get(k), list) for b in sch[k]]:
+        t = s.get("type") if isinstance(s, dict) else None
+        out.update(x for x in (t if isinstance(t, list) else [t]) if isinstance(x, str))
+    return out
+
+
+_PY_TRUE, _PY_FALSE, _PY_NONE = {"true"}, {"false"}, {"none", "null"}
+
+
+def coerce_tool_arg(val, sch):
+    """[i100-toolbool] The value of one non-string tool parameter, written as text by the model, as the type its schema
+    declares (issue #100). JSON first, so whatever parsed before is unchanged. Text that is not JSON: models (Qwen4)
+    often write Python literals (True / False / None / [True, False] / {'a': 1}); those become the declared type only
+    when the schema allows it: true / false (any case) -> bool for boolean, None / null -> None for null or no declared
+    type, a Python list / dict literal (ast.literal_eval, never eval) -> list / dict for array / object. Anything else,
+    and every value of a parameter that allows string, stays text. Declared string parameters are never touched."""
+    if not isinstance(val, str):
+        return val
+    types = _schema_types(sch)
+    if types == {"string"}:
+        return val
+    try:
+        return json.loads(val)
+    except Exception:   # (ValueError; RecursionError on deep nesting)
+        pass
+    if "string" in types:   # text is a valid value: no guessing
+        return val
+    v = val.strip()
+    low = v.lower()
+    if "boolean" in types and (low in _PY_TRUE or low in _PY_FALSE):
+        return low in _PY_TRUE
+    if low in _PY_NONE and ("null" in types or not types):
+        return None
+    want = (list if "array" in types and v.startswith("[") else
+            dict if "object" in types and v.startswith("{") else None)
+    if want is not None:
+        import ast
+        try:
+            x = ast.literal_eval(v)
+            if isinstance(x, (list, tuple, dict)):  # a JSON round trip: tuples -> lists; bytes / sets / NaN -> text
+                x = json.loads(json.dumps(x, allow_nan=False))
+                if isinstance(x, want):
+                    return x
+        except Exception:   # (SyntaxError, ValueError, TypeError, RecursionError, MemoryError ...)
+            pass
+    return val
+
+
+def parse_tool_calls_glm(text, tools):
+    """GLM-5.3: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>"""
+    schemas = _tool_props(tools)
     calls = []
     if OUT_MARK in text:  # from Parser (master 99bce1ac): only the real <tool_call> / </tool_call> tokens delimit a call
         blocks = [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" +
@@ -802,13 +861,7 @@ def parse_tool_calls_glm(text, tools):
         args = {}
         for key, val in re.findall(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)(?:</arg_value>|$)", block, re.S):
             key = key.strip()
-            ptype = ((props or {}).get(key) or {}).get("type")
-            if ptype != "string":
-                try:
-                    val = json.loads(val)
-                except Exception:
-                    pass
-            args[key] = val
+            args[key] = coerce_tool_arg(val, (props or {}).get(key))
         calls.append({"name": name, "arguments": args})
     return calls
 
@@ -848,6 +901,7 @@ def parse_tool_calls_dsml(text, tools):
     """[shared-srv] DSV4: "\n\n<｜DSML｜ calls>" blocks (dsv4_chat.parse_completion); arguments as a dict"""
     import dsv4_chat
     calls = []
+    schemas = _tool_props(tools)
     t = unmark(text)
     t = t if t.startswith("\n\n") else "\n\n" + t.lstrip()  # (the parser's tool text starts at the block's tag)
     for c in dsv4_chat.parse_calls(t):  # per parameter: a value that is not JSON stays its raw string (review M4)
@@ -856,11 +910,10 @@ def parse_tool_calls_dsml(text, tools):
             if is_s:
                 args[k] = v
                 continue
-            try:
-                args[k] = json.loads(v)
-            except ValueError:
+            sch = (schemas.get(c["name"]) or {}).get(k)
+            args[k] = coerce_tool_arg(v, sch)
+            if args[k] is v and _schema_types(sch) != {"string"}:
                 diag("TOOL_ARG_RAW", f"{c['name']}.{k}: not JSON, kept as text ({v[:120]!r})")
-                args[k] = v
         calls.append({"name": c["name"], "arguments": args})
     return calls
 
@@ -876,11 +929,7 @@ def parse_tool_calls(text, tools):
     if TOOL_FORMAT == "inkling":  # [ink-srv-capi] <|content_invoke_tool_json|>{"name", "args"}<|end_message|>
         import inkling
         return inkling.parse_calls(text, tools)
-    schemas = {}  # name -> properties of its parameter schema (None: the schema lists none)
-    for t in tools or []:
-        f = t.get("function", t)
-        props = (f.get("parameters") or {}).get("properties")
-        schemas[f.get("name")] = props if isinstance(props, dict) and props else None
+    schemas = _tool_props(tools)  # name -> properties of its parameter schema (None: the schema lists none)
     calls = []
     if OUT_MARK in text:  # from Parser: only the real <tool_call> / </tool_call> tokens delimit a call
         blocks = [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" +
@@ -919,13 +968,7 @@ def parse_tool_calls(text, tools):
             if props is not None and key not in props:  # the client rejects unknown parameters
                 diag("TOOL_PARAM_DROPPED", f"{name}.{key} not in schema ({len(val)} chars)")
                 continue
-            ptype = ((props or {}).get(key) or {}).get("type")
-            if ptype != "string":
-                try:
-                    val = json.loads(val)
-                except Exception:
-                    pass
-            args[key] = val
+            args[key] = coerce_tool_arg(val, (props or {}).get(key))
         calls.append({"name": name, "arguments": args})
         params = next((t.get("function", t).get("parameters") or {} for t in tools or []
                        if t.get("function", t).get("name") == name), None)
@@ -946,9 +989,87 @@ def parse_tool_calls(text, tools):
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
 
 
-def turn_key(text):
-    # Whitespace is meaningful in code, indentation, and strings. Exact text only.
-    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+_TC_BLOCK = re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.S)
+_TC_XML = re.compile(r"\s*<function=([^>\n]+)>(.*)</function>\s*", re.S)
+_TC_XML_P = re.compile(r"\s*<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
+_TC_GLM_P = re.compile(r"\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+
+
+def _canon_value(v):
+    """A parameter value as rendered text: a JSON object / array with its keys sorted (the client re-serialized it),
+    anything else (strings, numbers, true / True, text that is not JSON) exactly as written"""
+    try:
+        x = json.loads(v)
+    except Exception:
+        return v
+    return json.dumps(_canon_json(x), ensure_ascii=False) if isinstance(x, (dict, list)) else v
+
+
+def _canon_params(pairs, body, pat):
+    """[(key, value)] sorted by key (stable), or None when the pairs do not cover the whole body (not a clean parse)"""
+    if "".join(m.group(0) for m in pat.finditer(body)).strip() != body.strip():
+        return None
+    return sorted(((k.strip(), _canon_value(v)) for k, v in pairs), key=lambda kv: kv[0])
+
+
+def _canon_call(body):
+    """One <tool_call> body with its argument keys in a canonical order (issue #101), None when it does not parse.
+    Forms: JSON ({"name", "arguments"}), Qwen XML (<function=..><parameter=..>), GLM (name<arg_key>..<arg_value>..)."""
+    b = body.strip()
+    if b.startswith("{"):
+        try:
+            x = json.loads(b)
+        except Exception:
+            return None
+        if isinstance(x, dict) and isinstance(x.get("arguments"), str):
+            try:
+                x = dict(x, arguments=json.loads(x["arguments"]))
+            except Exception:
+                return None
+        return json.dumps(_canon_json(x), ensure_ascii=False)
+    m = _TC_XML.fullmatch(body)
+    if m:
+        ps = _canon_params(_TC_XML_P.findall(m.group(2)), m.group(2), _TC_XML_P)
+        return None if ps is None else (f"<function={m.group(1).strip()}>" +
+                                        "".join(f"<parameter={k}>{v}</parameter>" for k, v in ps) + "</function>")
+    name, sep, rest = body.partition("<arg_key>")
+    if sep and "<" not in name:
+        rest = sep + rest
+        ps = _canon_params(_TC_GLM_P.findall(rest), rest, _TC_GLM_P)
+        return None if ps is None else (name.strip() +
+                                        "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in ps))
+    return None
+
+
+def canon_turn(text):
+    """[i101-turnkey] An assistant turn's text with each tool call's arguments in a canonical order: a client that
+    re-serializes `arguments` with its keys in another order sends back the same turn. Values are kept as written
+    (a changed value, or "True" vs true, still differs). The text unchanged when any call does not parse."""
+    if "<tool_call>" not in text:
+        return text
+    out, bad = [], False
+
+    def sub(m):
+        nonlocal bad
+        c = _canon_call(m.group(2))
+        if c is None:
+            bad = True
+            return m.group(0)
+        return m.group(1) + c + m.group(3)
+    out = _TC_BLOCK.sub(sub, text)
+    return text if bad else out
+
+
+def turn_key(text, *, exact=False):
+    """Keep exact Codex replay separate from optional standard-API tool-call canonicalization.
+    Whitespace outside JSON syntax (including code and string values) is significant."""
+    canonical = TURN_KEY_CANON and not exact and "<tool_call>" in text
+    if canonical:
+        text = canon_turn(text)
+    return hashlib.blake2b((b"canonical:" if canonical else b"exact:") + text.encode("utf-8"), digest_size=16).digest()
+
+
+TURN_KEY_CANON = os.environ.get("QE_TURN_KEY_CANON", "1") != "0"
 
 
 class Ids(list):
@@ -1406,6 +1527,9 @@ class Generator:
             mod, cls = prof.defaults["adapter"].split(":")
             self.engine = getattr(importlib.import_module(mod), cls)(args, vocab=prof.vocab_size)
         else:
+            # [dyn-slots-r45fix] (user 2026-12-09) 27B one card: without --max-ctx the engine loads DFlash2 and serves the
+            # largest context that fits next to it; an explicit --max-ctx keeps the asked context (MTP when DFlash2 does not fit)
+            os.environ["QE_CTX_AUTO"] = "0" if getattr(args, "max_ctx_given", True) else "1"
             self.engine = Engine(args.model, args.devices, args.max_ctx, getattr(args, "split", "") or "",
                                  lib_path=getattr(args, "engine_lib", None) or None,
                                  vocab=prof.vocab_size)
@@ -1819,7 +1943,7 @@ class Generator:
                 ids = self.encode(text, prefix_cache=prefix_cache if not images else None,
                                   prefix_key=prefix_key, measure=measure_codex)
             else:
-                ids = self.encode(text)
+                ids = self.encode(text, exact_turns=False)
             if codex_prefix and getattr(self.profile, "q35", False) and not images:
                 from codex_history import shared_prefix_hint
                 # AGENTS.md may be a leading user turn rather than system text.
@@ -2020,7 +2144,7 @@ class Generator:
                           f"the prompt (HF #50, --drop-empty-turns 0 keeps them)", flush=True)
         return messages
 
-    def encode(self, text, *, prefix_cache=None, prefix_key=None, measure=False):
+    def encode(self, text, *, prefix_cache=None, prefix_key=None, measure=False, exact_turns=True):
         """Exact atomic-segment tokenization; optionally skip already verified rendered prefix.
 
         The checkpoint template still decides the complete prompt. A cache hit
@@ -2028,6 +2152,7 @@ class Generator:
         """
         t0 = time.perf_counter_ns() if measure else 0
         ids = Ids()
+        ids.exact_turns = exact_turns
         ids.leading_user_starts = []
         user_seen = assistant_seen = False
         mk = getattr(self, "marks", None)
@@ -2039,7 +2164,7 @@ class Generator:
             if sm != "<|im_start|>" or mk is None:
                 prefix_cache = None
             epoch = getattr(self, "seg_epoch", 0)
-            identity = (id(self.tok), id(mk), sm, epoch)
+            identity = (id(self.tok), id(mk), sm, epoch, exact_turns)
             entry = prefix_cache.get(prefix_key, text, sm, identity) if prefix_cache is not None else None
             offset = 0
             if entry is not None:
@@ -2059,11 +2184,14 @@ class Generator:
                     continue
                 if cut >= 0 and i == len(parts) - 1 and i > 0:
                     snapshot = (len(ids), ids.hint, user_seen, assistant_seen, tuple(ids.leading_user_starts))
-                t = self.seg_cache.get(seg)
+                prot = mk is not None and SENT in seg
+                replay = not prot and seg.startswith("<|im_start|>assistant") and seg.endswith("<|im_end|>\n")
+                # Canonical aliases must never enter the exact replay cache.
+                seg_key = ("canonical-turn", seg) if replay and not exact_turns and TURN_KEY_CANON and "<tool_call>" in seg else seg
+                t = self.seg_cache.get(seg_key)
                 if t is None:
-                    prot = mk is not None and SENT in seg
-                    if not prot and seg.startswith("<|im_start|>assistant") and seg.endswith("<|im_end|>\n"):
-                        generated = self.gen_turns.get(turn_key(seg))
+                    if replay:
+                        generated = self.gen_turns.get(turn_key(seg, exact=exact_turns))
                         if generated is not None:
                             t = list(generated) + self.im_end_nl
                             generated_tokens += len(t)
@@ -2077,7 +2205,7 @@ class Generator:
                                 disk.put(seg, t, protected=prot)
                         else:
                             disk_tokens += len(t)
-                    self.seg_cache[seg] = t
+                    self.seg_cache[seg_key] = t
                     self.seg_tokens += len(t)
                     while self.seg_tokens > 2_000_000 and self.seg_cache:
                         _, old = self.seg_cache.popitem(last=False)
@@ -2085,7 +2213,7 @@ class Generator:
                         self.seg_epoch = getattr(self, "seg_epoch", 0) + 1
                 else:
                     ram_tokens += len(t)
-                    self.seg_cache.move_to_end(seg)
+                    self.seg_cache.move_to_end(seg_key)
                 # Real template boundaries; literal markers are protected.
                 if seg.startswith(sm + "assistant"):
                     assistant_seen = True
@@ -2148,7 +2276,13 @@ class Generator:
                 diag("REPLY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: divergence at +{l - np_}")
                 return
             dec = lambda t: self.tok.decode(list(t), skip_special_tokens=False)
-            diag("REPLY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: reply of {no} tok "
+            # [i101-turnkey] the same turn with its tool-call arguments in another key order (a re-prefill cost, not a
+            # changed reply): REPLY_REORDERED; anything else REPLY_CHANGED
+            e = next((i for i in range(np_, len(ids)) if ids[i] == self.im_end), len(ids))
+            gen, sent = dec(po[np_:np_ + no]).split("<|im_end|>")[0], dec(ids[np_:e])
+            same = WS.sub("", canon_turn(gen)) == WS.sub("", canon_turn(sent))
+            diag("REPLY_REORDERED" if same else "REPLY_CHANGED",
+                 f"slot {job.slot} prompt {len(ids)} cached {job.reused}: reply of {no} tok "
                  f"differs at +{l - np_} after {dec(po[max(np_, l - 12):l])!r}: generated "
                  f"{dec(po[l:l + 24])!r} sent back {dec(ids[l:l + 24])!r}")
         elif job.reused < np_ + no - 2:
@@ -2160,8 +2294,8 @@ class Generator:
         when the client sends it back often gives other ids (merged whitespace, trimmed reasoning,
         re-serialized tool arguments), so the next request would roll back to the end of the
         previous prompt and prefill the whole reply again. Keep the generated ids (with the
-        assistant header from the prompt) keyed by the exact decoded segment including
-        its closing marker. encode() uses these only for an exact, unprotected replay.
+        assistant header from the prompt) keyed by the decoded segment, with optional standard-API tool canonicalization, including
+        its closing marker. encode() keeps Codex replay exact and never reuses protected segments.
         Bounded by tokens (GEN_TURNS_TOKENS), not by turns: a turn whose generated ids
         differ from its re-tokenized text can keep those ids as long as its KV can still
         be reused (the live pool and the RAM archive hold far fewer
@@ -2171,7 +2305,7 @@ class Generator:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
         t = array.array("i", list(head) + list(out))
-        k = turn_key(self.tok.decode(list(t) + self.im_end_nl, skip_special_tokens=False))
+        k = turn_key(self.tok.decode(list(t) + self.im_end_nl, skip_special_tokens=False), exact=getattr(prompt, "exact_turns", True))
         with self.seg_lock:
             old = self.gen_turns.pop(k, None)
             n = getattr(self, "gen_turn_tokens", 0) - (len(old) if old is not None else 0) + len(t)
@@ -4792,7 +4926,12 @@ def build_app(gen: Generator, args):
     @app.get("/props")
     async def props():  # llama.cpp-style server properties (slot count and context for tools that read /props)
         lim = limits()
-        return {"model_alias": model_name, "total_slots": lim["max_num_seqs"],
+        sd = getattr(gen.engine, "slot_dyn", None)  # [dyn-slots-r1] the engine thread's last snapshot (pool_info)
+        # slots_active: slots whose state block is claimed now (holding a conversation or ready for one), not the
+        # conversations running; slots_peak: its highest value. ([dyn-slots-r1fix] review L6: .get, an older library may
+        # return fewer counters)
+        dyn = {"slots_active": sd.get("active"), "slots_peak": sd.get("peak")} if sd else {}
+        return {"model_alias": model_name, "total_slots": lim["max_num_seqs"], **dyn,
                 "default_generation_settings": {"n_ctx": lim["max_model_len"]},
                 "modalities": {"vision": gen.vision is not None},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off

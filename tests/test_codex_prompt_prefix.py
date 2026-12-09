@@ -68,6 +68,24 @@ class PrefixTests(unittest.TestCase):
         memo.clear()
         self.assertEqual(memo.bytes, 0)
 
+    def test_canonical_alias_cannot_poison_exact_codex_segment(self):
+        g = generator()
+        a = SM + 'assistant\n<tool_call>\n{"name":"f","arguments":{"a":1,"b":2}}\n</tool_call>' + EM + "\n"
+        b = SM + 'assistant\n<tool_call>\n{"name":"f","arguments":{"b":2,"a":1}}\n</tool_call>' + EM + "\n"
+        generated = g.tok.encode(a[:-len(EM + "\n")], add_special_tokens=False).ids
+        expected = g.tok.encode(b, add_special_tokens=False).ids
+        old = app.TURN_KEY_CANON
+        try:
+            app.TURN_KEY_CANON = True
+            g.gen_turns[app.turn_key(a)] = generated
+            self.assertEqual(g.encode(b, exact_turns=False), generated + g.im_end_nl)
+            self.assertEqual(g.encode(b), expected)
+            self.assertNotEqual(g.encode(b, exact_turns=False), g.encode(b))
+            self.assertIn(b, g.seg_cache)
+            self.assertIn(("canonical-turn", b), g.seg_cache)
+        finally:
+            app.TURN_KEY_CANON = old
+
     def test_segment_eviction_epoch_invalidates(self):
         g = generator()
         memo = RenderedPrefixCache()

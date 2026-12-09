@@ -264,7 +264,7 @@ def run_job(chunks, max_new=10000, stops=(), guard=0, eos=(), sink=None, room=10
                                                              set_limit=lambda s, t: None), marks=None,
                               think_ids=types.SimpleNamespace(ok=True, open_at_end=lambda ids, im: True))
     j = app.Job(g, [0], {}, got.append, lambda: False, 0)
-    j.__dict__.update(max_new=max_new, n=0, grammar=grammar, tc=tc, slot=0,
+    j.__dict__.update(max_new=max_new, n=0, grammar=grammar, tc=tc, tcb=None, tcb_left=None, slot=0,
                       det=app.Detok(tok, {i: app.mark(t) for i, t in tok.SPECIAL.items() if t != "<eos>"}), glk=None, gsteps=0, grammar_s=0.0,
                       text_all="", text_mk="", stops=list(stops), keep=None, cut=False, finish="length", loop_checked=0, on_text=got.append)
     if forced is not None:  # a guard-opened thinking turn, as finish_start sets it up: forced = the answer's max_tokens or 0
