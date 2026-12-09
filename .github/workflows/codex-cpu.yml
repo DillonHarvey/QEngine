@@ -117,7 +117,9 @@ jobs:
       - run: python tests/codex_cli_smoke.py --websocket
       - run: python tests/test_codex_benchmark_cli.py
       - run: python tests/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json
-      - run: python tests/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
+      - name: Native patch acceptance (independent of legacy shell-edit fixture)
+        if: ${{ !cancelled() }}
+        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

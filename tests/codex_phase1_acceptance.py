@@ -112,6 +112,11 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             "approval_policy": "never",
             "model_providers.qengine_local.supports_websockets": transport == "ws",
         }
+        if os.name == "nt":
+            # Fresh test CODEX_HOME has no Windows onboarding state. Select a
+            # supported restricted-token sandbox; never disable permissions.
+            overrides["windows.sandbox"] = "unelevated"
+            record["windows_sandbox"] = "unelevated"
         flags = [arg for key, value in overrides.items()
                  for arg in ("-c", key + "=" + json.dumps(value))]
         prompt = (
@@ -145,6 +150,8 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             if (run.returncode or not events or events[-1].get("type") != "turn.completed"
                     or any(e.get("type") in ("error", "turn.failed") for e in events) or not answers):
                 raise AssertionError("Codex did not complete a valid turn")
+            if answers[-1].strip() == "HOST_EDIT_OR_READBACK_FAILED":
+                record["failure_stage"] = "host_edit_or_readback"
             verify_edit(workspace, original, tag, answers[-1], payload)
             record["passed"] = True
         except (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError) as ex:
@@ -239,7 +246,9 @@ def scripted_server(native_patch=False):
             # The random receipt is only available in the actual edited file.
             match = re.search(r"QE_EDIT_VERIFIED ([0-9a-f]{16})", json.dumps(outputs[-1]["content"]))
             if not match:
-                raise AssertionError("Actual host edit or readback failed")
+                # A host-side failure is a failed acceptance case, not a
+                # fabricated provider stream error that the CLI should retry.
+                return stream({"content": "HOST_EDIT_OR_READBACK_FAILED", "phase": "final_answer"}, "stop")
             return stream({"content": "VERIFIED " + match[1], "phase": "final_answer"}, "stop")
         if native_patch:
             previous = [c for m in body["messages"] for c in (m.get("tool_calls") or [])
