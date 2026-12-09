@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -23,7 +24,6 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
-from codex_cli_smoke import isolated_temp
 from codex_live_regression import fetch
 
 HERE = Path(__file__).resolve().parent
@@ -86,10 +86,59 @@ def verify_edit(workspace, original, tag, answer, payload=None):
         raise AssertionError("Missing exact readback confirmation")
 
 
+def error_record(ex, stage):
+    """Keep error location and OS codes without publishing paths or raw messages."""
+    data = {"stage": stage, "type": type(ex).__name__}
+    for key in ("errno", "winerror"):
+        value = getattr(ex, key, None)
+        if isinstance(value, int):
+            data[key] = value
+    return data
+
+
+def record_harness_error(record, ex, stage):
+    record.setdefault("harness_errors", []).append(error_record(ex, stage))
+    record["passed"] = False
+    record.setdefault("error", type(ex).__name__)
+
+
+@contextmanager
+def case_workspace(record, keep=False):
+    """Never let a workspace/cleanup OSError discard the completed case."""
+    temp = tempfile.mkdtemp(prefix="qe-codex-acceptance-") if keep else None
+    owner = None if keep else tempfile.TemporaryDirectory(prefix="qe-codex-acceptance-")
+    root = temp if keep else owner.name
+    try:
+        yield root
+    except OSError as ex:
+        record_harness_error(record, ex, record.get("harness_stage", "workspace"))
+    finally:
+        if keep:
+            print("Retained synthetic fixture locally:", root, file=sys.stderr, flush=True)
+        else:
+            for attempt in range(20):
+                try:
+                    owner.cleanup()
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError as ex:
+                    if attempt == 19:
+                        record_harness_error(record, ex, "workspace_cleanup")
+                        print("Synthetic fixture cleanup failed:", root, file=sys.stderr, flush=True)
+                    else:
+                        time.sleep(.2)
+
+
 def file_state(path, expected, original=None):
-    if not path.is_file():
+    try:
+        actual = path.read_bytes()
+    except FileNotFoundError:
         return "missing"
-    actual = path.read_bytes()
+    except PermissionError:
+        return "permission_denied"
+    except OSError:
+        return "read_error"
     if actual == expected:
         return "exact"
     if original is not None and actual == original:
@@ -112,6 +161,35 @@ def host_result_signals(value):
         "reported_success": ("successfully applied", "success. updated", "patch applied"),
     }
     return {key for key, variants in terms.items() if any(phrase in s for phrase in variants)}
+
+
+def capture_scripted_host(body, evidence):
+    """Record client-replayed results in the CPU fixture, not on the sandboxed disk."""
+    for message in body.get("messages", []):
+        for call in message.get("tool_calls") or []:
+            if call.get("id") == "call_p0_patch":
+                source = json.loads(call["function"]["arguments"])["input"]
+                prefix = "text(await tools.apply_patch("
+                exact = (source.startswith(prefix) and source.endswith("));")
+                         and json.loads(source[len(prefix):-3]) == stress_patch(large=True))
+                evidence["patch_replay_exact"] = bool(exact)
+        if message.get("role") == "tool":
+            cid = message.get("tool_call_id")
+            if cid in ("call_p0_patch", "call_phase1_edit"):
+                evidence[cid] = message.get("content")
+
+
+def apply_scripted_evidence(record, evidence, host_details=False):
+    if "patch_replay_exact" in evidence:
+        record["server_observed_patch_replay_exact"] = evidence["patch_replay_exact"]
+    for cid, label in (("call_p0_patch", "patch"), ("call_phase1_edit", "readback")):
+        if cid in evidence:
+            value = evidence[cid]
+            record["server_observed_" + label + "_signals"] = sorted(host_result_signals(value))
+            if host_details:
+                # Explicit local-only opt-in; synthetic tool output can contain local paths.
+                record["server_observed_" + label + "_output"] = (
+                    value[:4096] if isinstance(value, str) else json.dumps(value, ensure_ascii=False)[:4096])
 
 
 def live_stop_reason(before, current, transport, max_requests, max_tokens):
@@ -196,7 +274,8 @@ def run_cli_bounded(command, prompt, workspace, home, root, timeout, monitor=Non
 
 
 def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False,
-             scripted=False, max_requests=0, max_tokens=0):
+             scripted=False, max_requests=0, max_tokens=0, evidence=None,
+             host_details=False, keep_fixture=False, windows_sandbox="unelevated"):
     from copy import deepcopy
     tag = secrets.token_hex(8)
     original = fixture(tag)
@@ -210,7 +289,10 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         raise RuntimeError("Run Phase 1 acceptance on an idle QEngine server")
     if native_patch and "native_patch_alias_requests" not in before:
         raise RuntimeError("The running server lacks P0 alias diagnostics; update and restart QEngine first.")
-    with isolated_temp() as temp:
+    if evidence is not None:
+        evidence.clear()
+    record["harness_stage"] = "workspace_setup"
+    with case_workspace(record, keep_fixture) as temp:
         root = Path(temp)
         home, workspace = root / "home", root / "workspace"
         workspace.mkdir()
@@ -228,8 +310,9 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         if os.name == "nt":
             # Fresh test CODEX_HOME has no Windows onboarding state. Select a
             # supported restricted-token sandbox; never disable permissions.
-            overrides["windows.sandbox"] = "unelevated"
-            record["windows_sandbox"] = "unelevated"
+            if windows_sandbox != "default":
+                overrides["windows.sandbox"] = windows_sandbox
+            record["windows_sandbox"] = windows_sandbox
         flags = [arg for key, value in overrides.items()
                  for arg in ("-c", key + "=" + json.dumps(value))]
         prompt = (
@@ -253,6 +336,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
                 return live_stop_reason(before, current, transport, max_requests, max_tokens)
             except (OSError, ValueError):
                 return "diagnostics_unavailable"
+        record["harness_stage"] = "cli_execution"
         try:
             exit_code, events, stop = run_cli_bounded(
                 [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
@@ -274,26 +358,33 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
                 raise AssertionError("Codex did not complete a valid turn")
             if answers[-1].strip() == "HOST_EDIT_OR_READBACK_FAILED":
                 record["failure_stage"] = "host_edit_or_readback"
+            record["harness_stage"] = "file_verification"
             verify_edit(workspace, original, tag, answers[-1], payload)
             record["passed"] = True
         except (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError) as ex:
             record["error"] = str(ex) if isinstance(ex, AssertionError) else type(ex).__name__
+            if isinstance(ex, OSError):
+                record_harness_error(record, ex, record["harness_stage"])
         if native_patch:
-            # Inspect only the isolated synthetic transcript. Never persist source or file contents.
+            # Inspect only the isolated synthetic transcript. Never persist source or file contents by default.
+            record["harness_stage"] = "transcript_read"
             scripts = []
             outputs = []
-            for path in (home / "sessions").rglob("rollout-*.jsonl"):
-                with path.open(encoding="utf-8") as stream:
-                    for line in stream:
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        item = event.get("payload", {})
-                        if event.get("type") == "response_item" and item.get("type") == "custom_tool_call":
-                            scripts.append((item.get("call_id"), item.get("input", "")))
-                        elif event.get("type") == "response_item" and item.get("type") == "custom_tool_call_output":
-                            outputs.append((item.get("call_id"), item.get("output")))
+            try:
+                for path in (home / "sessions").rglob("rollout-*.jsonl"):
+                    with path.open(encoding="utf-8") as stream:
+                        for line in stream:
+                            try:
+                                event = json.loads(line)
+                            except ValueError:
+                                continue
+                            item = event.get("payload", {})
+                            if event.get("type") == "response_item" and item.get("type") == "custom_tool_call":
+                                scripts.append((item.get("call_id"), item.get("input", "")))
+                            elif event.get("type") == "response_item" and item.get("type") == "custom_tool_call_output":
+                                outputs.append((item.get("call_id"), item.get("output")))
+            except OSError as ex:
+                record_harness_error(record, ex, "transcript_read")
             prefix = "text(await tools.apply_patch("
             patches = []
             patch_ids = set()
@@ -312,13 +403,24 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             record["native_patch_results_observed"] = len(patch_outputs)
             record["native_patch_result_signals"] = sorted(set().union(*(host_result_signals(v) for v in patch_outputs)))
             record["other_host_result_signals"] = sorted(set().union(*(host_result_signals(v) for cid, v in outputs if cid not in patch_ids)))
+            record["harness_stage"] = "file_state_read"
             record["file_states"] = {
                 "target": file_state(workspace / "qwen.config.toml", original.replace(OLD, NEW, 1), original),
                 "payload": file_state(workspace / "payload.txt", payload),
                 "unrelated": file_state(workspace / "untouched.txt", b"unrelated file\n"),
             }
             record["file_bytes_exact"] = all(state == "exact" for state in record["file_states"].values())
-    after = fetch(base, "/codex/diagnostics", timeout=10)
+    record.pop("harness_stage", None)
+    if evidence is not None:
+        apply_scripted_evidence(record, evidence, host_details)
+    try:
+        after = fetch(base, "/codex/diagnostics", timeout=10)
+    except (OSError, ValueError) as ex:
+        record_harness_error(record, ex, "diagnostics_after")
+        record.setdefault("failure_stage", "diagnostics_unavailable")
+        record["diagnostics_delta"] = {}
+        record["elapsed_s"] = round(time.monotonic() - started, 3)
+        return record
     delta = {k: after.get(k, 0) - before.get(k, 0) for k in COUNTERS}
     record["diagnostics_delta"] = delta
     if (before["instance_id"] != after["instance_id"] or after.get("active_requests")
@@ -332,6 +434,8 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         record["transport_mismatch"] = (transport == "http" and delta["websocket_requests"] != 0)
         if record.get("stop_reason"):
             record.update(passed=False, failure_stage=record["stop_reason"])
+        elif record.get("harness_errors"):
+            record.update(passed=False, failure_stage="acceptance_harness_error")
         elif delta["invalid_tool_attempts"] or delta["tool_retries"]:
             record.update(passed=False, failure_stage="model_envelope_or_adapter_validation")
         elif not delta["native_patch_calls"]:
@@ -360,7 +464,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
 
 
 @contextmanager
-def scripted_server(native_patch=False):
+def scripted_server(native_patch=False, evidence=None):
     """Exercise recovery and actual host tools, not real model inference."""
     from codex_models import model_catalog
     from codex_responses import install_responses
@@ -383,6 +487,8 @@ def scripted_server(native_patch=False):
 
     async def chat(req):
         body = await req.json()
+        if evidence is not None:
+            capture_scripted_host(body, evidence)
         outputs = [m for m in body["messages"]
                    if m["role"] == "tool" and m.get("tool_call_id") == "call_phase1_edit"]
         if outputs:
@@ -467,7 +573,7 @@ def scripted_server(native_patch=False):
         sock.close()
 
 
-def execute(args, base, codex, report):
+def execute(args, base, codex, report, evidence=None):
     catalog = fetch_catalog(base)
     primary = checked_models(catalog)[0]
     if primary.get("tool_mode") != "code_mode_only":
@@ -478,14 +584,24 @@ def execute(args, base, codex, report):
         raise RuntimeError("Running server does not advertise WebSocket support")
     for trial in range(1, args.trials + 1):
         for transport in transports:
-            row = run_case(base, catalog, codex, transport, args.effort, args.timeout, trial,
-                           args.native_patch, args.scripted,
-                           args.max_requests if args.native_patch and not args.scripted else 0,
-                           args.max_generated_tokens if args.native_patch and not args.scripted else 0)
-            if args.scripted and args.native_patch and row["diagnostics_delta"]["native_patch_calls"] != 1:
-                row.update(passed=False, error="Expected exactly one native patch")
-            if args.scripted and not args.native_patch and row["diagnostics_delta"]["nonterminal_response_retries"] != 1:
-                row.update(passed=False, error="Scripted nonterminal recovery was not observed")
+            try:
+                row = run_case(base, catalog, codex, transport, args.effort, args.timeout, trial,
+                               args.native_patch, args.scripted,
+                               args.max_requests if args.native_patch and not args.scripted else 0,
+                               args.max_generated_tokens if args.native_patch and not args.scripted else 0,
+                               evidence, args.host_details, args.keep_fixture, args.windows_sandbox)
+            except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as ex:
+                row = {"transport": transport, "effort": args.effort, "trial": trial,
+                       "passed": False, "failure_stage": "acceptance_harness_error", "diagnostics_delta": {}}
+                record_harness_error(row, ex, "case_setup_or_runner")
+                if evidence is not None:
+                    apply_scripted_evidence(row, evidence, args.host_details)
+            if args.scripted and args.native_patch and row["diagnostics_delta"].get("native_patch_calls") != 1:
+                row["passed"] = False
+                row.setdefault("error", "Expected exactly one native patch")
+            if args.scripted and not args.native_patch and row["diagnostics_delta"].get("nonterminal_response_retries") != 1:
+                row["passed"] = False
+                row.setdefault("error", "Scripted nonterminal recovery was not observed")
             report["cases"].append(row)
             args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(row), flush=True)
@@ -505,10 +621,16 @@ def main():
     p.add_argument("--max-requests", type=int, default=12, help="Live native patch request budget (0 disables)")
     p.add_argument("--max-generated-tokens", type=int, default=16384, help="Live native patch completed-generation token budget (0 disables)")
     p.add_argument("--keep-going", action="store_true", help="Continue live cases after a failure")
+    p.add_argument("--host-details", action="store_true", help="Scripted only: include bounded raw host outputs (may contain local paths)")
+    p.add_argument("--keep-fixture", action="store_true", help="Scripted only: retain disposable workspace and Codex logs locally")
+    p.add_argument("--windows-sandbox", choices=("default", "unelevated", "elevated", "mxc"),
+                   default="unelevated", help="Windows disposable test profile only; does not change user settings")
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--scripted", action="store_true", help="CPU fixture with real client, not a GPU test")
     p.add_argument("--native-patch", action="store_true", help="P0 lossless native host edit and payload stress")
     args = p.parse_args()
+    if (args.host_details or args.keep_fixture) and not args.scripted:
+        p.error("--host-details and --keep-fixture require --scripted")
     codex = shutil.which(args.codex)
     if (not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900
             or args.max_requests < 0 or args.max_generated_tokens < 0):
@@ -521,13 +643,15 @@ def main():
               "codex_version": version, "passed": False, "cases": []}
     try:
         if args.scripted:
-            with scripted_server(native_patch=args.native_patch) as base:
-                execute(args, base, codex, report)
+            evidence = {}
+            with scripted_server(native_patch=args.native_patch, evidence=evidence) as base:
+                execute(args, base, codex, report, evidence)
         else:
             execute(args, args.base, codex, report)
         report["passed"] = bool(report["cases"]) and all(row["passed"] for row in report["cases"])
     except (RuntimeError, OSError, ValueError, KeyError) as ex:
         report["error"] = str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__
+        report["harness_error"] = error_record(ex, "runner")
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Phase 1 file-edit acceptance passed:", report["passed"], flush=True)
     return 0 if report["passed"] else 1

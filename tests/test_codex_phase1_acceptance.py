@@ -4,11 +4,34 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from codex_phase1_acceptance import (fixture, verify_edit, stress_patch, stress_payload, OLD, NEW,
-                                     live_stop_reason, run_cli_bounded, file_state, host_result_signals)
+                                     live_stop_reason, run_cli_bounded, file_state, host_result_signals,
+                                     case_workspace, capture_scripted_host, apply_scripted_evidence)
 
 
 class FileEditAcceptanceTests(unittest.TestCase):
+    def test_permission_error_does_not_discard_case(self):
+        record = {"passed": True, "harness_stage": "transcript_read", "host_evidence": True}
+        with case_workspace(record):
+            raise PermissionError(13, "private path")
+        self.assertFalse(record["passed"])
+        self.assertTrue(record["host_evidence"])
+        self.assertEqual(record["harness_errors"], [{"stage": "transcript_read", "type": "PermissionError", "errno": 13}])
+        with patch.object(Path, "read_bytes", side_effect=PermissionError(13, "private path")):
+            self.assertEqual(file_state(Path("fixture"), b"expected"), "permission_denied")
+
+    def test_server_evidence_survives_unreadable_transcript(self):
+        evidence = {}
+        capture_scripted_host({"messages": [{"role": "tool", "tool_call_id": "call_p0_patch",
+                                            "content": "sandbox: access is denied"}]}, evidence)
+        record = {}
+        apply_scripted_evidence(record, evidence)
+        self.assertEqual(record["server_observed_patch_signals"], ["permission_or_access_denied", "sandbox"])
+        self.assertNotIn("server_observed_patch_output", record)
+        apply_scripted_evidence(record, evidence, host_details=True)
+        self.assertEqual(record["server_observed_patch_output"], "sandbox: access is denied")
+
     def test_host_signals_and_file_states(self):
         self.assertEqual(host_result_signals("Access is denied (os error 5)"), {"permission_or_access_denied"})
         self.assertEqual(host_result_signals("unrelated private string"), set())
