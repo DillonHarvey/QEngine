@@ -159,4 +159,4 @@ def merge_replica_catalogs(catalogs):
         models.append(new)
     if not models:
         raise ValueError("replicas have no common models")
-    return {"models": models}
+    return {"models": models, "supports_websockets": all(c.get("supports_websockets") is True for c in catalogs)}

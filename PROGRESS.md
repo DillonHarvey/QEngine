@@ -133,3 +133,7 @@ Added tests/codex_live_regression.py and docs/codex-live-regression.md. The synt
 ## Native Codex WebSockets
 
 Added a native single-server Responses WebSocket endpoint and default-on capability negotiation for the refreshed Qwen profile, connection-local continuation for store=false, bounded named lanes, protocol warmup, disconnect cleanup and transport diagnostics. HTTP/SSE remains supported, including independent replicas. The WebSocket path shares existing validation and inference scheduling. GPU prefill-only warmup, native slot pinning, summary scheduling and independent-replica WebSocket relay remain separate work. Added CPU and real Codex 0.174.0 smoke gates; no live GPU throughput claim until measured.
+
+### WebSocket replicas and summary scheduling
+
+Implemented native replica WebSocket relays, capability intersection, sticky socket ownership, in-flight load accounting, disconnect cleanup and replay errors. Automatic tool-turn summaries now take an immediate validated action-summary path; stored turns can receive bounded idle-time enrichment. Final and explicitly detailed summaries remain protocol-complete. Ephemeral turns are not retained for enrichment. Added CPU and real-socket tests; live GPU benchmarking remains required.

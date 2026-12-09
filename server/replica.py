@@ -43,7 +43,7 @@ import uuid
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
@@ -425,7 +425,9 @@ class Router:
                     from codex_profile import install_local_windows_profile
                     try:
                         replies = await asyncio.gather(*(c.get("/v1/codex/models", timeout=10) for c in self.clients))
+                        from codex_websocket import websocket_enabled
                         catalog = merge_replica_catalogs([r.raise_for_status().json() for r in replies])
+                        catalog["supports_websockets"] = catalog["supports_websockets"] and websocket_enabled()
                         await asyncio.to_thread(install_local_windows_profile, catalog, self.args.host, self.args.port)
                     except (httpx.HTTPError, KeyError, ValueError, TypeError) as ex:
                         print(f"[Codex] Replica catalog refresh failed ({type(ex).__name__})", flush=True)
@@ -638,6 +640,47 @@ def build_router_app(rt: Router):
                 continue
         return None
 
+    from codex_websocket import websocket_enabled
+    if websocket_enabled():
+        from codex_replica_websocket import relay_socket
+
+        async def choose_ws(body, ws):
+            from codex_history import compaction_owner
+            if not rt.ready:
+                return None, ("Loading", "server_error", 503)
+            owners = set()
+            items = body.get("input")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("type") in ("compaction", "compaction_summary", "context_compaction"):
+                        owner, _ = compaction_owner(item.get("encrypted_content"))
+                        if owner is not None:
+                            owners.add(owner)
+            previous = body.get("previous_response_id")
+            if previous is not None:
+                if not isinstance(previous, str) or not previous.startswith("resp_") or not previous[5:].isalnum():
+                    return None, ("Invalid previous_response_id", "invalid_request_error", 400)
+                owner = await response_owner(previous, ws, body.get("metadata"))
+                if owner is None:
+                    return None, ("Previous response unavailable; replay input", "previous_response_not_found", 400)
+                owners.add(owner)
+            if len(owners) > 1:
+                return None, ("References belong to different replicas; replay input", "previous_response_not_found", 400)
+            if owners:
+                worker = owners.pop()
+                if worker >= rt.n or not rt.up[worker]:
+                    return None, ("Owning replica unavailable", "server_error", 503)
+                return worker, None
+            chain = await asyncio.to_thread(prefix_chain, body)
+            worker, _ = rt.route(chain)
+            if worker is not None:
+                rt.remember(chain, worker)
+            return worker, None
+
+        @app.websocket("/v1/responses")
+        async def responses_ws(ws: WebSocket):
+            await relay_socket(ws, rt, choose_ws)
+
     @app.post("/v1/responses")
     @app.post("/v1/responses/compact")
     async def responses(req: Request):
@@ -750,7 +793,9 @@ def build_router_app(rt: Router):
         from codex_models import merge_replica_catalogs
         outs = await read_replicas("/v1/codex/models")
         try:
-            return merge_replica_catalogs(outs)
+            catalog = merge_replica_catalogs(outs)
+            catalog["supports_websockets"] = catalog["supports_websockets"] and websocket_enabled()
+            return catalog
         except (ValueError, KeyError, TypeError):
             return JSONResponse({"error": {"message": "No common ready replica model catalog", "type": "server_error"}}, status_code=503)
 

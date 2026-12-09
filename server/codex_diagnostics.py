@@ -42,6 +42,7 @@ COUNTERS = (
     "generated_tokens", "retry_generated_tokens", "tool_generation_tokens", "generation_guard_stops",
     "websocket_connections", "websocket_active_connections", "websocket_requests",
     "websocket_continuations", "websocket_warmups", "websocket_wire_bytes", "websocket_errors",
+    "summary_jobs_queued", "summary_jobs_completed", "summary_jobs_dropped", "summary_tool_fast_path",
 )
 
 

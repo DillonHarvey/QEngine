@@ -24,14 +24,24 @@ generate:false is a non-generating protocol warmup: validate and retain the
 input for continuation, return an empty completed response with zero sampled
 tokens. It is not yet GPU prefill-only warmup. Normal inference reuses the
 existing exact-token KV cache; the transport does not pin GPU slots or change
-native cache identity. Reasoning summaries, tool validation and persistent
-cache configuration are unchanged. Separate inference for reasoning summaries
-can still dominate short tool turns.
+native cache identity. Tool validation and persistent cache configuration are unchanged.
+Automatic tool-turn summaries report the validated actions immediately,
+without a blocking auxiliary inference. Stored turns may receive a separate
+bounded idle-time model-generated summary at /v1/codex/summaries/{response_id},
+scoped to their original session. Ephemeral turns do not retain a background
+summary. Final answers and explicit concise/detailed requests keep the
+standard in-stream model-generated summary. Set QE_CODEX_ASYNC_SUMMARIES=0
+for the original blocking behavior. No unsolicited post-terminal events
+are sent to Codex.
 
-The independent-replica router does not advertise WebSocket support yet:
-routing memory-only references across workers requires a dedicated relay.
-Single-process multi-GPU tensor parallelism (including the dual 3090 launcher)
-uses the native endpoint.
+Independent replicas relay native WebSockets over Windows loopback TCP or
+Linux Unix-domain sockets. The first request selects a ready worker using
+the existing exact-prefix routing hints or the owner of a stored reference.
+Each socket stays attached to that worker, including its named lanes.
+Independent agent sockets can use different workers; a failed upstream
+requires reconnect/full replay. Memory-only continuations are never moved
+to a different worker. Single-process multi-GPU TP uses the native endpoint
+without the relay.
 
 ## Verify
 

@@ -1130,7 +1130,8 @@ class Admission:
         if not q:
             return []
         self.estimate(now)
-        order = sorted(range(len(q)), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging)
+        order = sorted(range(len(q)), key=lambda i: (bool(q[i].p.get("codex_auxiliary")),
+                        q[i].est - (now - q[i].t_enq) * self.aging))
         if not prefills:
             return order
         join = []
@@ -4733,6 +4734,8 @@ def build_app(gen: Generator, args):
             params["grammar"] = Constraint(matcher, gen.eos)
         if getattr(req, "qe_codex_response", False):
             params["codex_response"] = True
+        if getattr(req, "qe_codex_auxiliary", False):
+            params["codex_auxiliary"] = True
         if logprobs is not None:
             params["logprobs"] = logprobs
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
