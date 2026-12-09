@@ -129,3 +129,13 @@ def shared_prefix_hint(system_end, leading_user_starts, minimum=512):
             leading_user_starts[-1] - leading_user_starts[0] >= minimum):
         return leading_user_starts[-1]
     return system_end
+
+
+def compaction_owner(ref):
+    """Memory-only replicas tag opaque references so replay reaches their owner."""
+    if not isinstance(ref, str):
+        return None, ref
+    tag, _, inner = ref.partition(":")
+    if tag.startswith("qe_r") and tag[4:].isascii() and tag[4:].isdigit() and len(tag) <= 10:
+        return int(tag[4:]), inner
+    return None, ref

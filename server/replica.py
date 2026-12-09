@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import httpx
 import uvicorn
@@ -246,6 +247,11 @@ class Router:
         env.pop("QE_DEVICES", None)
         env.update(CUDA_VISIBLE_DEVICES=self.cards[i], QE_REPLICAS="0", QE_REPLICA_ID=str(i),
                    QE_RUNSH_DEVICES="given", QE_REPLICA_PARENT=str(os.getpid()))
+        if self.args.disk_cache:
+            env["QE_REPLICA_COMPACTION_DIR"] = os.path.abspath(
+                os.path.join(self.args.disk_cache, "codex-compaction"))
+        else:
+            env.pop("QE_REPLICA_COMPACTION_DIR", None)
         env.pop("FLASH_NGRAM_FD", None)
         if self.ngfd is not None:
             env["FLASH_NGRAM_FD"] = str(self.ngfd)
@@ -460,6 +466,47 @@ class Router:
                 "restarts": self.restarts}
 
 
+async def relay_responses(up):
+    """Forward complete Responses SSE frames; discard a torn worker frame on EOF."""
+    seq = -1
+    rid = None
+    frame = []
+    try:
+        async for line in up.aiter_lines():
+            if line:
+                frame.append(line)
+                continue
+            if not frame:
+                continue
+            data = "\n".join(s[5:].lstrip(" ") for s in frame if s.startswith("data:"))
+            terminal = False
+            if data:
+                event = json.loads(data)
+                number = event["sequence_number"]
+                if type(number) is not int or number <= seq:
+                    raise ValueError("Invalid response event sequence.")
+                seq = number
+                if event.get("type") == "response.created":
+                    rid = event["response"]["id"]
+                terminal = event.get("type") in ("response.completed", "response.failed", "response.incomplete")
+            yield ("\n".join(frame) + "\n\n").encode()
+            if terminal:
+                return
+            frame.clear()
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        pass  # The downstream connection is still writable.
+    if not rid:
+        rid = "resp_" + uuid.uuid4().hex
+        created = {"type": "response.created", "sequence_number": seq + 1,
+                   "response": {"id": rid, "object": "response", "status": "in_progress", "output": []}}
+        yield ("event: response.created\ndata: " + json.dumps(created) + "\n\n").encode()
+        seq += 1
+    failed = {"type": "response.failed", "sequence_number": seq + 1,
+              "response": {"id": rid, "object": "response", "status": "failed", "output": [],
+                           "error": {"code": "server_error", "message": "The replica generation stream was interrupted."}}}
+    yield ("event: response.failed\ndata: " + json.dumps(failed) + "\n\n").encode()
+
+
 def build_router_app(rt: Router):
     import contextlib
 
@@ -525,8 +572,13 @@ def build_router_app(rt: Router):
                                 status_code=502)
         sse = up.headers.get("content-type", "").startswith("text/event-stream")
 
+        codex_stream = sse and path == "/v1/responses"
         async def relay():
             try:
+                if codex_stream:
+                    async for frame in relay_responses(up):
+                        yield frame
+                    return
                 async for chunk in up.aiter_raw():
                     yield chunk
             except httpx.HTTPError as ex:  # review M15: the worker died mid-reply: an error the client can see
@@ -539,15 +591,18 @@ def build_router_app(rt: Router):
                 await up.aclose()
 
         rh = {k: v for k, v in up.headers.items() if k.lower() not in HOP and k.lower() not in ("date", "server")}
+        if codex_stream:
+            rh.pop("content-encoding", None)  # aiter_lines() has already decoded the worker stream
         return StreamingResponse(relay(), status_code=up.status_code, headers=rh, background=BackgroundTask(release))
 
-    async def routed(req: Request, path):
+    async def routed(req: Request, path, parsed=None):
         body = await req.body()
         if not rt.ready:
             return JSONResponse({"error": {"message": "loading", "type": "server_error"}}, status_code=503)
         try:  # (review L16: a body of hundreds of KB is parsed off the event loop, so the streams keep flowing)
-            chain = (prefix_chain(json.loads(body)) if len(body) < (256 << 10)
-                     else await asyncio.to_thread(lambda: prefix_chain(json.loads(body))))
+            def chain_for_body():
+                return prefix_chain(parsed if parsed is not None else json.loads(body))
+            chain = chain_for_body() if len(body) < (256 << 10) else await asyncio.to_thread(chain_for_body)
         except Exception:
             chain = []  # (the replica answers the bad request)
         r, why = rt.route(chain)
@@ -558,12 +613,16 @@ def build_router_app(rt: Router):
         rt.remember(chain, r)
         return await proxy(req, r, body, path)
 
-    async def response_owner(response_id):
+    async def response_owner(response_id, req, metadata=None):
+        headers = {k: v for k, v in req.headers.items() if k.lower() not in HOP}
+        probe = {"metadata": {"session_id": metadata["session_id"]}} if isinstance(metadata, dict) and (
+            isinstance(metadata.get("session_id"), str)) else {}
         for i in range(rt.n):
             if not rt.up[i]:
                 continue
             try:
-                check = await rt.clients[i].get("/v1/responses/" + response_id, timeout=5.0)
+                check = await rt.clients[i].request("HEAD", "/v1/responses/" + response_id,
+                                                    headers=headers, json=probe, timeout=5.0)
                 if check.status_code == 200:
                     return i
             except httpx.HTTPError:
@@ -571,26 +630,48 @@ def build_router_app(rt: Router):
         return None
 
     @app.post("/v1/responses")
+    @app.post("/v1/responses/compact")
     async def responses(req: Request):
+        from codex_history import compaction_owner
+        path = req.url.path
         body = await req.body()
         try:
-            previous = json.loads(body).get("previous_response_id")
-        except (ValueError, AttributeError):
-            previous = None
-        if previous:
+            parsed = await asyncio.to_thread(json.loads, body) if len(body) >= (256 << 10) else json.loads(body)
+        except ValueError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        owners = set()
+        items = parsed.get("input")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("type") in ("compaction", "compaction_summary", "context_compaction"):
+                    worker, _ = compaction_owner(item.get("encrypted_content"))
+                    if worker is not None:
+                        owners.add(worker)
+        previous = parsed.get("previous_response_id")
+        if previous is not None:
             if not isinstance(previous, str) or not previous.startswith("resp_") or not previous[5:].isalnum():
                 return JSONResponse({"error": {"message": "invalid previous_response_id", "type": "invalid_request_error"}}, status_code=400)
-            owner = await response_owner(previous)
+            owner = await response_owner(previous, req, parsed.get("metadata"))
             if owner is None:
                 return JSONResponse({"error": {"message": "previous response unavailable; replay input", "type": "invalid_request_error"}}, status_code=404)
-            return await proxy(req, owner, body, "/v1/responses")
-        return await routed(req, "/v1/responses")
+            owners.add(owner)
+        if len(owners) > 1:
+            return JSONResponse({"error": {"message": "memory-only references belong to different replicas; replay input",
+                                           "type": "invalid_request_error"}}, status_code=400)
+        if owners:
+            owner = owners.pop()
+            if owner >= rt.n or not rt.up[owner]:
+                return JSONResponse({"error": {"message": "owning replica unavailable", "type": "server_error"}}, status_code=503)
+            return await proxy(req, owner, body, path)
+        return await routed(req, path, parsed)
 
     @app.get("/v1/responses/{response_id}")
     async def retrieve_response(req: Request, response_id: str):
         if not response_id.startswith("resp_") or not response_id[5:].isalnum():
             return JSONResponse({"error": {"message": "invalid response ID", "type": "invalid_request_error"}}, status_code=400)
-        owner = await response_owner(response_id)
+        owner = await response_owner(response_id, req)
         if owner is None:
             return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error"}}, status_code=404)
         return await proxy(req, owner, await req.body(), "/v1/responses/" + response_id)
