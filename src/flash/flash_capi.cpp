@@ -55,6 +55,7 @@
 #include "flash_steer.h"
 #include "guard_rule.h"
 #include "kv_evict.h"
+#include "repeat_prefix.h"
 #include "host_slabs.h"
 #include "kv_disk.h"
 #include "../host_mem.h"
@@ -866,6 +867,7 @@ struct FE {
     // dropped in that order). 64 agent sessions of ~11K tokens on the 48 GB archive: with 6, 0.6-1 GB per conversation,
     // live sessions dropped (287-561 old rows per turn recomputed); with 3 none. FLASH_CKPT_KEEP=6: as before
     int next_id = 1, ckpt_every = 8192, ckpt_min = 512, ckpt_keep = 3, end_cut = 4096;
+    bool repeat_prefix = true;  // exact replay needs a committed state strictly before the last prompt token
     // [ckpt-tail] issue #48: states at the starts of the last ckpt_tail messages of a prompt (the role marker token
     // ckpt_mark, <|im_start|>; not within tail_skip rows of the prompt end: the generation prompt), kind 8, the newest
     // ckpt_tail of them kept per conversation on top of ckpt_keep. A client that changes or drops the prompt's last
@@ -2778,7 +2780,7 @@ struct FE {
     int dk_prepare(const int* ids, int n) {
         dk_reap();
         const DkPlan pl = dk_plan(ids, n);
-        if (!pl.e || pl.L < best(ids, n, false).L + ckpt_min) return 0;
+        if (!pl.e || !repeat_cache::prefer_disk(pl.L, best(ids, n, false).L, n, ckpt_min, repeat_prefix)) return 0;
         if (dk_load) {
             if (dk_load->path != pl.e->path || dk_load->L != pl.L) return 0;  // one read at a time: this prompt does not wait for another's
         } else if (!dk_begin(pl)) {
@@ -3828,7 +3830,7 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
     // [ckpt-tail] review M3: a message start (planned on such cards only with FLASH_CKPT_TAIL_SNAP=1, see qe_start_begin) cuts like
     // the system end: snapped back to a batch end it would miss the turn it is for and count as another kind
     for (int c : pf.cks)
-        if (c < pf.n && (!snap || c == pf.hint || std::find(pf.marks.begin(), pf.marks.end(), c) != pf.marks.end())) stops.push_back(c);
+        if (c < pf.n && (!snap || c == pf.hint || (e->repeat_prefix && c == pf.n - 1) || std::find(pf.marks.begin(), pf.marks.end(), c) != pf.marks.end())) stops.push_back(c);
     stops.push_back(pf.n);
     int at = pf.i;
     for (int st : stops) {
@@ -3848,7 +3850,7 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
             if (c >= pf.n) continue;
             int best = -1;
             for (int x : j->cuts) if (x <= c && x < pf.n) best = x;
-            if (best > pf.i && best >= e->ckpt_min) c2.push_back(best);
+            if (best > pf.i && (best >= e->ckpt_min || (e->repeat_prefix && best == pf.n - 1))) c2.push_back(best);
         }
         std::sort(c2.begin(), c2.end());
         c2.erase(std::unique(c2.begin(), c2.end()), c2.end());
@@ -5425,6 +5427,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
         e->end_cut = env_int("FLASH_END_CUT", e->end_cut);
+        e->repeat_prefix = env_int("FLASH_REPEAT_PREFIX", 1) != 0;
         e->reserve = env_int("FLASH_SLOT_RESERVE", e->reserve);
         e->sl.assign(e->W[0]->num_slots(), Slot{});
         e->np = e->W[0]->periods();
@@ -6000,6 +6003,9 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         ms_pin = FE::now_ms() - tq;
     }
     e->last_reused = L;
+    // Diagnostics report actual matched versus restorable tokens without logging prompt contents or session identifiers.
+    if (env_int("FLASH_CACHE_TRACE", 0))
+        fprintf(stderr, "[qflash] cache lookup: prompt=%d matched=%d reused=%d hint=%d source=%s\n", n, s.maxm, L, hint, src);
     pf.src_kind = src;
     pf.src_conv = s.c ? s.c->id : -1;
     pf.src_st = s.live ? nullptr : s.st;
@@ -6096,7 +6102,9 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         if (e->ckpt_every > 0)
             for (int q2 = (L / e->ckpt_every + 1) * e->ckpt_every; q2 < n - 1; q2 += e->ckpt_every)
                 if (near_ok || !l_ck || L == 0 || q2 >= L + e->ckpt_min) c.push_back(q2);
-        if (n - 1 - L >= e->end_cut) c.push_back(n - 1);  // a shorter rest is cheaper to redo than to split off
+        // A prompt-end state at n cannot serve the identical prompt: best() must leave one token for logits.
+        // Preserve n-1 even for a short new session or short append, unless the user opts into the old TTFT policy.
+        if (repeat_cache::checkpoint(n, L, e->end_cut, e->repeat_prefix)) c.push_back(n - 1);
         // [qfn-ttft-pe] the prompt end itself: the state after all n rows is the slot's state when the prefill ends (no
         // batch cut), saved as a checkpoint. The next turn of a client that sends another assistant text than the reply
         // (or drops its reasoning) resumes here; before, a turn of fewer than end_cut new rows left no state past its

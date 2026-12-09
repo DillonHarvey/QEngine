@@ -17,7 +17,8 @@ Routing (one decision per request, the event loop's thread, no locks):
   holds the chain's hashes (LRU, QE_REPLICA_KEYS entries);
 - the longest held prefix per replica, in characters; if the best is at least QE_REPLICA_STICKY_CHARS (4,000, about
   1K tokens) the request goes to the least loaded replica among those within 90 % of the best (sticky: the prompt
-  cache and the RAM archive of that conversation live there);
+  cache and the RAM archive of that conversation live there); identical complete prefixes are sticky even below
+  the threshold; shared instructions/tools are recorded separately from the first message;
 - otherwise to the least loaded replica (requests in flight), ties to the one that took fewer new conversations;
 - imbalance: when the sticky choice has QE_REPLICA_IMB (2) more requests in flight than the least loaded replica and
   re-reading the prefix there costs at most QE_REPLICA_MIGRATE_S (1.5 s at QE_REPLICA_PREFILL_TPS 7,000 tok/s, about
@@ -31,7 +32,6 @@ import sys
 IS_WIN = sys.platform == "win32"  # [win] workers on localhost TCP ports, no memfd / fcntl / prctl
 if not IS_WIN:
     import fcntl
-import hashlib
 import json
 import os
 import signal
@@ -62,25 +62,7 @@ OWN = {"--replicas": True, "--devices": True, "--port": True, "--host": True, "-
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 
 
-def _canon(x):
-    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def prefix_chain(body):
-    """[(hash, chars)] of the request's growing message prefixes (tools + system as the head)."""
-    head = _canon({"tools": body.get("tools"), "system": body.get("system"), "instructions": body.get("instructions")})
-    h = hashlib.blake2b(head.encode(), digest_size=16)
-    chars = len(head)
-    out = []
-    items = body.get("messages") or body.get("input") or []
-    if isinstance(items, str):
-        items = [{"role": "user", "content": items}]
-    for m in items:
-        s = _canon(m)
-        h.update(b"\x1e" + s.encode())
-        chars += len(s)
-        out.append((h.digest(), chars))
-    return out
+from cache_routing import prefix_chain, cached_match
 
 
 def worker_argv(argv, i, sock, args, n):
@@ -441,18 +423,15 @@ class Router:
         alive = [r for r in range(self.n) if self.up[r]]
         if not alive:
             return None, "down"
-        match = [0] * self.n
-        for h, c in chain:
-            d = self.keys.get(h)
-            if d:
-                for r in d:
-                    match[r] = c
-        best = max(match[r] for r in alive)
+        match, full = cached_match(chain, self.keys, alive)
+        best = max(match.values())
         lo = min(self.load[r] for r in alive)
-        if best >= STICKY_CHARS:
-            cands = [r for r in alive if match[r] >= 0.9 * best]
+        if full or best >= STICKY_CHARS:
+            # Identical short prompts must not round-robin away from a warm worker just
+            # because their length is below the heuristic threshold.
+            cands = list(full) if full else [r for r in alive if match[r] >= 0.9 * best]
             r = min(cands, key=lambda x: (self.load[x], -match[x], x))
-            if self.load[r] - lo >= IMB and best / CHARS_PER_TOK / PREFILL_TPS <= MIGRATE_S:
+            if not full and self.load[r] - lo >= IMB and best / CHARS_PER_TOK / PREFILL_TPS <= MIGRATE_S:
                 r2 = min(alive, key=lambda x: (self.load[x], -match[x], self.newconv[x], x))
                 if r2 != r:
                     self.moves += 1

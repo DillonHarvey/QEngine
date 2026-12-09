@@ -21,6 +21,12 @@ jobs:
       - run: python tests/test_codex_adapter.py -v
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
+      - run: python tests/test_cache_routing.py -v
+      - name: Test native repeat-prefix policy
+        if: runner.os == 'Linux'
+        run: |
+          g++ -std=c++20 -O2 -Isrc tests/repeat_prefix_unit.cpp -o /tmp/repeat_prefix_unit
+          /tmp/repeat_prefix_unit
       - name: Compile and test native KV disk archive
         if: runner.os == 'Linux'
         run: |
