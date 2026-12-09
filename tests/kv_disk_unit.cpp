@@ -3,7 +3,15 @@
 #include "flash/kv_disk.h"
 #include "flash/kv_shared_store.h"
 
+#ifdef _WIN32
+// The production shim maps POSIX rename(path, path); the STL also declares a three-argument overload.
+#pragma push_macro("rename")
+#undef rename
+#endif
 #include <filesystem>
+#ifdef _WIN32
+#pragma pop_macro("rename")
+#endif
 #ifndef _WIN32
 #include <signal.h>
 #include <sys/resource.h>
