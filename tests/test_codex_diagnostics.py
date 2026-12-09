@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+from codex_live_acceptance import restore_probe
 from codex_cache_identity import prompt_cache_signature
 from codex_diagnostics import CodexDiagnostics, ResponseLifetime, merge_snapshots, tool_token_count
 from codex_responses import install_responses
@@ -48,7 +49,8 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(response.json()["status"], "completed")
             stats = client.get("/v1/codex/diagnostics").json()
         for key, value in dict(native_js_calls=1, first_attempt_native_calls=0, bridge_calls=1,
-                               requests=2, invalid_tool_attempts=1, unknown_tool_attempts=1,
+                               requests=2, direct_mode_requests=0, first_attempt_tool_call_slots=2,
+                               first_attempt_valid_native_tool_calls=0, invalid_tool_attempts=1, unknown_tool_attempts=1,
                                tool_retries=1, retried_tool_turns=1, recovered_tool_turns=1,
                                tool_recovery_rate=1, validated_calls=2, active_requests=0,
                                logical_input_tokens=40, cached_input_tokens=14, computed_prefill_tokens=39,
@@ -57,6 +59,49 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(stats[key], value, key)
         self.assertNotIn("private", json.dumps(stats))
         self.assertEqual(stats["tool_definition_bytes"], len(json.dumps([EXEC], separators=(",", ":")).encode()))
+
+    def test_validity_denominator_includes_undelivered_and_atomic_batches(self):
+        def call(name, index):
+            return {"type": "function", "id": str(index), "function": {"name": name,
+                    "arguments": '{"input":"text(3)"}' if name == "exec" else "{}"}}
+        async def chat(req):
+            first, second = call("exec", 1), call("wait", 2)
+            kind = (await req.json())["messages"][-1]["content"]
+            calls = {"native": [first, second], "invalid": [first, call("unknown", 2)]}.get(kind, [])
+            return {"choices": [{"message": {"content": "done" if kind == "text" else "", "tool_calls": calls},
+                                 "finish_reason": "tool_calls" if calls else "stop"}],
+                    "qe_tool_parse_error": kind == "malformed"}
+
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        offered = [EXEC, {"type": "function", "name": "wait", "parameters": {"type": "object"}}]
+        with patch.dict("os.environ", QE_CODEX_EMPTY_RETRIES="0"), TestClient(app) as client:
+            for kind, ok in [("native", True), ("invalid", False), ("malformed", False), ("text", True)]:
+                response = client.post("/v1/responses", json={"input": kind, "tools": offered})
+                self.assertEqual(response.is_success, ok)
+            client.post("/v1/responses", json={"input": "text"})
+            stats = client.get("/v1/codex/diagnostics").json()
+        self.assertEqual(stats["first_attempt_valid_native_tool_calls"], 2)
+        self.assertEqual(stats["first_attempt_tool_call_slots"], 5)
+        self.assertEqual(stats["direct_mode_requests"], 1)
+        self.assertEqual(stats["invalid_tool_attempts"], 2)
+
+    def test_restore_requires_unique_prefix_and_only_first_request(self):
+        report = {"probe_id": "unique-seed", "replicas": 1, "warm_probe": {"input": 100}}
+        empty = {"requests": 0, "active_requests": 0, "instance_id": "new"}
+        with patch("codex_live_acceptance.fetch") as fetch:
+            with self.assertRaisesRegex(ValueError, "before sending"):
+                restore_probe("local", "model", dict(empty, requests=1), report)
+            fetch.assert_not_called()
+            for cached, requests, passed in [(99, 1, True), (98, 1, False), (99, 2, False)]:
+                fetch.side_effect = [{"status": "completed", "usage": {"input_tokens": 100,
+                                       "input_tokens_details": {"cached_tokens": cached}}},
+                                     dict(empty, requests=requests)]
+                result, ok = restore_probe("local", "model", empty, report)
+                self.assertEqual(ok, passed)
+                self.assertEqual(result["cached"], cached)
+                instructions = fetch.call_args_list[-2].args[1]["instructions"]
+                self.assertTrue(instructions.startswith("Acceptance run unique-seed."))
 
     def test_cancel_releases_session_and_request(self):
         stats = CodexDiagnostics()

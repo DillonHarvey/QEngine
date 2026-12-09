@@ -602,10 +602,22 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             return dict(base, status="failed", output=list(output), usage=usage(u),
                         error={"code": getattr(ex, "code", "server_error"), "message": str(ex)})
         prior_call_ids = {call["id"] for msg in translated["messages"] for call in (msg.get("tool_calls") or [])}
+        first_tool_batch_seen = False
+        def count_tool_batch(size, valid_native, attempt):
+            # Count the first attempted tool batch once, even if the parser could
+            # not recover a complete call or the whole batch is later resampled.
+            nonlocal first_tool_batch_seen
+            if code_mode and not first_tool_batch_seen and size:
+                first_tool_batch_seen = True
+                metrics.add(first_attempt_tool_call_slots=size,
+                            first_attempt_valid_native_tool_calls=valid_native if attempt == 0 else 0)
+
         def check_calls(calls, text, finish, malformed, attempt):
             # A truncated structured item never becomes executable. Validate parse
             # state first so no corrupt raw fragment reaches the legacy bridge.
             if malformed or finish in ("length", "content_filter"):
+                if calls or malformed:
+                    count_tool_batch(max(1, len(calls)), 0, attempt)
                 validate_turn(text, calls, finish, translated, malformed)
                 return [], []
             try:
@@ -618,13 +630,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 items = [call_item(c) for c in normalized]
                 bridged = sum(a is not b for a, b in zip(calls, normalized))
                 native = sum(c["function"]["name"] == registry.code_mode_exec for c in normalized) - bridged
+                count_tool_batch(len(items), len(items) - bridged, attempt)
                 metrics.add(validated_calls=len(items), native_js_calls=native, bridge_calls=bridged,
                             first_attempt_native_calls=native if attempt == 0 else 0,
                             discovery_calls=sum(i["type"] == "tool_search_call" for i in items))
                 return normalized, items
-            except TurnError:
+            except TurnError as ex:
+                if ex.code == "invalid_model_tool_call":
+                    count_tool_batch(max(1, len(calls)), 0, attempt)
                 raise
             except (ValueError, KeyError, TypeError) as ex:
+                count_tool_batch(max(1, len(calls)), 0, attempt)
                 reason = str(ex) if type(ex) is ValueError else "Malformed tool envelope."
                 raise TurnError("invalid_model_tool_call", reason, True) from ex
         def invalid_attempt(ex):

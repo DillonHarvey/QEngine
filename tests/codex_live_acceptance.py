@@ -20,7 +20,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "server"))
 from codex_profile import checked_models, fetch_catalog, local_base
 
-COUNTERS = ("native_js_calls", "first_attempt_native_calls", "bridge_calls", "invalid_tool_attempts",
+COUNTERS = ("direct_mode_requests", "failed_responses", "incomplete_responses",
+            "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls", "native_js_calls", "first_attempt_native_calls", "bridge_calls", "invalid_tool_attempts",
             "tool_retries", "recovered_tool_turns", "stream_failures", "stream_disconnects", "logical_input_tokens",
             "cached_input_tokens", "computed_prefill_tokens", "retry_generated_tokens", "tool_generation_tokens")
 
@@ -32,15 +33,27 @@ def fetch(url, body=None):
         return json.load(response)
 
 
-def probe(base, model):
+def probe(base, model, probe_id):
     result = fetch(base + "/responses", {"input": "Reply OK.", "store": False, "model": model,
-                   "instructions": "\n".join(f"Shared acceptance instruction {i:04d}: preserve meaning."
+                   "instructions": f"Acceptance run {probe_id}.\n" + "\n".join(f"Shared acceptance instruction {i:04d}: preserve meaning."
                                                for i in range(600)),
                    "reasoning": {"effort": "none", "summary": "none"}, "max_output_tokens": 32})
     if result["status"] != "completed":
         raise AssertionError("Cache probe did not complete")
     usage = result["usage"]
     return {"input": usage["input_tokens"], "cached": usage["input_tokens_details"]["cached_tokens"]}
+
+
+def restore_probe(base, model, snapshot, report):
+    if snapshot["requests"] or snapshot.get("active_requests"):
+        raise ValueError("Run restoration before sending any Responses request to the restarted server")
+    if snapshot.get("replicas_expected", 1) != report["replicas"]:
+        raise ValueError("Restore requires the same replica count")
+    result = probe(base, model, report["probe_id"])
+    after = fetch(base + "/codex/diagnostics")
+    ok = (after["instance_id"] == snapshot["instance_id"] and after["requests"] == 1 and
+          result["input"] == report["warm_probe"]["input"] > 0 and result["cached"] >= result["input"] * 0.99)
+    return result, ok
 
 
 def audit_calls(thread_id):
@@ -163,7 +176,7 @@ def exercise(args, codex, project, fixture_path, model, report):
                 ("resume", "Repeat the exact value you reported in the previous turn without rereading the file.", nonce),
                 ("fresh", "Say hello in one word without tools.", "hello"),
             ]
-            resume_id = None
+            resume_id = hello_id = None
             for name, prompt, expected in cases:
                 record = {"name": name, "effort": level, "trial": trial + 1}
                 before = diagnostics()
@@ -184,8 +197,13 @@ def exercise(args, codex, project, fixture_path, model, report):
                         record["usage"] = usage
                         if name == "read":
                             resume_id = tid
-                        if name == "fresh" and usage["cached_input_tokens"] < 0.99 * usage["input_tokens"]:
-                            raise AssertionError("Independent repeated Codex session below 99% cached input")
+                        if name == "hello":
+                            hello_id = tid
+                        if name == "fresh":
+                            if hello_id is None or not tid or tid == hello_id:
+                                raise AssertionError("Expected two independent Codex thread IDs")
+                            if not usage["input_tokens"] or usage["cached_input_tokens"] < 0.99 * usage["input_tokens"]:
+                                raise AssertionError("Independent repeated Codex session below 99% cached input")
                         if name == "hello" and not args.min_context <= usage["input_tokens"] <= args.max_context:
                             raise AssertionError("Initial context outside configured baseline range")
                     record["outcome"] = "passed"
@@ -200,13 +218,16 @@ def exercise(args, codex, project, fixture_path, model, report):
                 record.update(counters=delta, tool_bytes=after["tool_definition_bytes"], mode=after["delivery_mode"],
                               top_level_tool_entries=after["top_level_tool_entries"], elapsed_s=round(time.monotonic() - started, 2))
                 if (not after["requests"] > before["requests"] or after["delivery_mode"] != "code_mode"
-                        or delta["invalid_tool_attempts"] or delta["stream_failures"] or delta["stream_disconnects"]):
+                        or any(delta[k] for k in ("direct_mode_requests", "failed_responses", "incomplete_responses",
+                                                  "invalid_tool_attempts", "stream_failures", "stream_disconnects"))):
                     record.update(outcome="failed", reason=record.get("reason", "Invalid call, stream failure, or missing Code Mode request"))
                 report["cases"].append(record)
                 args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
                 print(level, trial + 1, name, record["outcome"], flush=True)
             (project / marker).unlink()
     report["totals"] = dict(totals)
+    slots = totals["first_attempt_tool_call_slots"]
+    report["first_attempt_native_tool_validity"] = totals["first_attempt_valid_native_tool_calls"] / slots if slots else 0.0
     delivered = totals["native_js_calls"] + totals["bridge_calls"]
     report["first_attempt_native_fraction_of_delivered_orchestration_calls"] = (
         totals["first_attempt_native_calls"] / delivered if delivered else 0.0)
@@ -245,16 +266,19 @@ def main():
     if (snapshot.get("tool_grammar_available") is not True or
             snapshot.get("tool_grammar_enabled") is not (args.grammar == "on")):
         parser.error("Check the running tool grammar configuration against --grammar")
+    if snapshot.get("replicas_reporting") != snapshot.get("replicas_expected"):
+        parser.error("All configured replicas must be ready for an acceptance run")
     if args.phase == "restore":
         report = json.loads(args.report.read_text(encoding="utf-8"))
         if (report["instance"] == snapshot["instance_id"] or report["model"] != model["slug"] or
                 report["dflash_config"] != args.dflash or report["grammar_config"] != args.grammar):
             parser.error("Restore requires a restarted server with the same model and configuration")
-        prior = report["warm_probe"]
-        restored = probe(args.base, model["slug"])
+        try:
+            restored, ok = restore_probe(args.base, model["slug"], snapshot, report)
+        except ValueError as exc:
+            parser.error(str(exc))
         report["restored_probe"] = restored
         report["restored_instance"] = snapshot["instance_id"]
-        ok = restored["input"] == prior["input"] and restored["cached"] >= restored["input"] * 0.99
         report["restored_passed"] = ok
         args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print("Persistent compatible prefix:", restored)
@@ -264,6 +288,7 @@ def main():
     subprocess.run([sys.executable, str(HERE / "test_qwen_code_mode_native.py"), "-v"], check=True,
                    env=dict(os.environ, QE_CODEX_TEST_TOKENIZER=str(args.tokenizer.resolve())))
     report = {"version": version, "model": model["slug"], "instance": snapshot["instance_id"],
+              "replicas": snapshot.get("replicas_expected", 1), "probe_id": secrets.token_hex(16),
               "dflash_config": args.dflash, "grammar_config": args.grammar, "trials_per_effort": args.trials,
               "context_range": [args.min_context, args.max_context], "cases": []}
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -273,8 +298,9 @@ def main():
         fixture = Path(temp) / "fixture.json"
         fixture.write_text(json.dumps({"tool": "challenge_" + secrets.token_hex(4), "value": secrets.token_hex(12)}))
         exercise(args, codex, project, fixture, model, report)
-    report["warm_probe"] = probe(args.base, model["slug"])
+    report["warm_probe"] = probe(args.base, model["slug"], report["probe_id"])
     report["workload_passed"] = (all(r["outcome"] == "passed" for r in report["cases"]) and
+                                 report["first_attempt_native_tool_validity"] >= 0.99 and
                                  report["first_attempt_native_fraction_of_delivered_orchestration_calls"] >= 0.99)
     args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("Workload passed:", report["workload_passed"], "Restart required for --phase restore.", flush=True)

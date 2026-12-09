@@ -32,8 +32,9 @@ def declaration_count(entries):
 
 
 COUNTERS = (
-    "requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
+    "requests", "direct_mode_requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
     "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
+    "first_attempt_tool_call_slots", "first_attempt_valid_native_tool_calls",
     "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
     "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
@@ -69,7 +70,8 @@ class CodexDiagnostics:
             self.latest = dict(last_request_ns=time.time_ns(), delivery_mode="code_mode" if registry.code_mode_exec else "direct",
                                top_level_tool_entries=len(body_tools), tool_definition_bytes=wire_size,
                                model_tool_count=len(model_tools), model_tool_definition_bytes=size(model_tools))
-            self.totals.update(requests=1, active_requests=1, wire_bytes=wire_bytes,
+            self.totals.update(requests=1, direct_mode_requests=int(not registry.code_mode_exec),
+                               active_requests=1, wire_bytes=wire_bytes,
                                tool_definition_bytes_total=wire_size, discovered_declarations=observed)
             self.totals["peak_active_requests"] = max(self.totals["peak_active_requests"], self.totals["active_requests"])
             if scope:
