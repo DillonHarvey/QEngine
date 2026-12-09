@@ -41,6 +41,9 @@ class GpuTelemetryTests(unittest.TestCase):
             "pcie_bus_id": "00000000:05:00.0", "pcie_gen": 4, "pcie_width": 4,
             "pcie_gen_max": 4, "pcie_width_max": 16, "mem_temp": 92,
             "mem_temp_source": "NVML",
+            "gpu_name": None, "gpu_display_name": None, "gpu_name_source": None,
+            "gpu_board_vendor": None, "gpu_board_label": None,
+            "gpu_part_number": None, "gpu_pci_id": None,
         })
 
     def test_missing_optional_metrics(self):

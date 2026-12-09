@@ -7,6 +7,11 @@ import sys
 import threading
 import time
 
+try:
+    from .gpu_identity import gpu_identity
+except ImportError:
+    from gpu_identity import gpu_identity
+
 # Optional fields must never abort the existing GPU poll.
 def _query(nv, name, handle):
     try:
@@ -171,6 +176,7 @@ def gpu_details(nv, handle):
         if memory_temp is not None:
             source = "NVAPI"
     return {
+        **gpu_identity(nv, handle, pci),
         "pcie_bus_id": bus_id,
         "pcie_gen": _positive_int(_query(nv, "nvmlDeviceGetCurrPcieLinkGeneration", handle)),
         "pcie_width": _positive_int(_query(nv, "nvmlDeviceGetCurrPcieLinkWidth", handle)),

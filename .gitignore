@@ -25,3 +25,6 @@ __pycache__/
 *.sqlite
 *.ncu-rep
 bench/results/
+
+# Local GPU display name overrides
+/server/gpu_names.local.json
