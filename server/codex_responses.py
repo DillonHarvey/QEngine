@@ -391,13 +391,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         return records.get(rid) or (durable.get(rid) if durable is not None else None)
     records = OrderedDict()
     record_bytes = 0
-    def previous_record(body):
+    def previous_record(body, req=None):
         previous = body.get("previous_response_id")
         if previous is None:
             return None
         if not isinstance(previous, str) or not previous.strip():
             raise HistoryError("previous_response_id must be a nonempty string")
-        record = lookup(previous)
+        local = req.scope.get("qe_ws_lookup") if req is not None else None
+        record = (local(previous) if local is not None else None) or lookup(previous)
         if record is None:
             raise HistoryError("previous response not found; replay input items")
         return record
@@ -420,21 +421,28 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                   f"wire_input_json_bytes={json_bytes(wire_body.get('input'))} "
                   f"wire_instructions_json_bytes={json_bytes(wire_body.get('instructions'))}", flush=True)
 
-    def save(body, translated, response, assistant, context):
+    def save(body, translated, response, assistant, context, req=None):
         nonlocal record_bytes
-        if body.get("store", True) is False:
+        local_save = req.scope.get("qe_ws_save") if req is not None else None
+        if body.get("store", True) is False and local_save is None:
             return
         history = copy.deepcopy(translated["messages"])
         if body.get("instructions") and history:
             history.pop(0)
-        history.append(copy.deepcopy(assistant))
+        if assistant is not None:
+            history.append(copy.deepcopy(assistant))
         replay = context.record_metadata(response["output"])
         size = len(json.dumps([history, response, replay]).encode("utf-8"))
         if size > 128 * 1024 * 1024:
             return
+        record = (history, response, size, replay)
+        if local_save is not None:
+            local_save(record)
+        if body.get("store", True) is False:
+            return
         if durable is not None:
             durable.put(response["id"], history, response, replay)
-        records[response["id"]] = (history, response, size, replay)
+        records[response["id"]] = record
         record_bytes += size
         while len(records) > 256 or record_bytes > 128 * 1024 * 1024:
             _, old = records.popitem(last=False)
@@ -515,12 +523,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
 
     @app.post("/v1/responses")
     async def responses(req: Request):
+        native_events = req.scope.get("qe_ws_native_events", False)
         try:
             body = await req.json()
             unavailable = check_model(body)
             if unavailable is not None:
                 return unavailable
-            context = prepare_history(body, previous_record(body), req.headers)
+            context = prepare_history(body, previous_record(body, req), req.headers)
             registry = ToolRegistry()
             translated, custom = translate(context.body, context.history, content_store, registry, context.scope, compact_store)
             # Resolve fixed presets before selecting the output ceiling; otherwise
@@ -534,11 +543,18 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             reasoning_options = body.get("reasoning") or {}
             if isinstance(reasoning_options, dict) and "max_tokens" in reasoning_options:
                 translated["thinking_budget"] = reasoning_options["max_tokens"]
-            wire_bytes = len(await req.body())
+            wire_bytes = req.scope.get("qe_ws_wire_bytes")
+            if wire_bytes is None:
+                wire_bytes = len(await req.body())
             trace_context(context, translated, wire_bytes, body)
-            metrics.begin(context.scope, body, translated, registry, wire_bytes)
-            req.scope["qe_codex_metrics_scope"] = context.scope
+            if not (native_events and body.get("generate") is False):
+                metrics.begin(context.scope, body, translated, registry, wire_bytes)
+                req.scope["qe_codex_metrics_scope"] = context.scope
         except HistoryError as ex:
+            if native_events and ("not found" in str(ex) or "another session" in str(ex)):
+                return JSONResponse({"error": {"message": "Previous response not found; replay input items",
+                    "type": "invalid_request_error", "param": "previous_response_id",
+                    "code": "previous_response_not_found"}}, status_code=400)
             return error(str(ex), "previous_response_id")
         except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:
             return error(str(ex), "input")
@@ -573,12 +589,6 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 log.warning("Codex generation failed to start (%s)", type(ex).__name__)
                 return JSONResponse({"error": {"type": "server_error", "message": "QEngine generation failed to start."}},
                                     status_code=502)
-        result = await generate()
-        retry_limit = retries(code_mode=code_mode)
-        if isinstance(result, JSONResponse) and (not body.get("stream") or result.status_code < 500):
-            if result.status_code >= 500:
-                metrics.add(failed_responses=1)
-            return result
         rid = "resp_" + uuid.uuid4().hex
         base = {"id": rid, "object": "response", "created_at": int(time.time()), "model": body.get("model") or model_name, "status": "in_progress", "output": [], "error": None, "incomplete_details": None,
                 "previous_response_id": body.get("previous_response_id"), "instructions": body.get("instructions"),
@@ -586,6 +596,26 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 "parallel_tool_calls": body.get("parallel_tool_calls", True), "store": body.get("store", True),
                 "metadata": body.get("metadata") or {}, "reasoning": body.get("reasoning"), "usage": None,
                 "max_output_tokens": body.get("max_output_tokens"), "temperature": body.get("temperature"), "top_p": body.get("top_p") }
+        if native_events and body.get("generate") is False:
+            # Protocol prewarm: validate and retain the request without sampling a
+            # token or appending a fake assistant turn. Actual GPU prefill-only
+            # admission needs a separate native engine operation.
+            response = dict(base, status="completed",
+                            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                                   "input_tokens_details": {"cached_tokens": 0},
+                                   "output_tokens_details": {"reasoning_tokens": 0}})
+            save(body, translated, response, None, context, req)
+            async def warmed():
+                yield {"type": "response.created", "sequence_number": 0, "response": base}
+                yield {"type": "response.in_progress", "sequence_number": 1, "response": base}
+                yield {"type": "response.completed", "sequence_number": 2, "response": response}
+            return StreamingResponse(warmed(), media_type="text/event-stream")
+        result = await generate()
+        retry_limit = retries(code_mode=code_mode)
+        if isinstance(result, JSONResponse) and (not body.get("stream") or result.status_code < 500):
+            if result.status_code >= 500:
+                metrics.add(failed_responses=1)
+            return result
         def call_item(call):
             f = call["function"]
             item = {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": call["id"], "name": f["name"], "arguments": f["arguments"], "status": "completed"}
@@ -728,6 +758,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 nonlocal seq
                 data = dict(type=kind, sequence_number=seq, **fields)
                 seq += 1
+                if native_events:
+                    return data
                 return "event: " + kind + "\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
             yield event("response.created", response=base)
             yield event("response.in_progress", response=base)
@@ -746,7 +778,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     try:
                         async for raw in chat_sse(stream.body_iterator):
                             if raw is None:
-                                yield ": keep-alive\n\n"
+                                yield None if native_events else ": keep-alive\n\n"
                                 continue
                             if raw == "[DONE]":
                                 finished = True
@@ -799,7 +831,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             retry_note(attempt, ex)
                             first_usage = first_usage if first_usage is not None else current_usage
                             spent = u
-                            yield ": retrying empty or invalid model response\n\n"
+                            yield None if native_events else ": retrying empty or invalid model response\n\n"
                             stream = await generate()
                             continue
                         if mid is not None:
@@ -854,9 +886,12 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 if reasoning:
                     assistant["reasoning_content"] = reasoning
                 assistant["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
-                save(body, translated, response, assistant, context)
+                save(body, translated, response, assistant, context, req)
                 yield event("response." + response["status"], response=response)
             except Exception as ex:
                 log.warning("Responses stream failed (%s)", type(ex).__name__)
                 yield event("response.failed", response=failed(RuntimeError("QEngine generation stream failed."), u, output))
         return StreamingResponse(events(), media_type="text/event-stream")
+
+    from codex_websocket import install_websocket
+    install_websocket(app, responses, metrics)

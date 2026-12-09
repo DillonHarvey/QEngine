@@ -40,6 +40,8 @@ COUNTERS = (
     "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
     "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
     "generated_tokens", "retry_generated_tokens", "tool_generation_tokens", "generation_guard_stops",
+    "websocket_connections", "websocket_active_connections", "websocket_requests",
+    "websocket_continuations", "websocket_warmups", "websocket_wire_bytes", "websocket_errors",
 )
 
 
@@ -113,7 +115,7 @@ def merge_snapshots(rows, expected):
     latest = max(rows, key=lambda row: row["last_request_ns"])
     result = dict(latest)
     for key in COUNTERS:
-        result[key] = sum(row[key] for row in rows)
+        result[key] = sum(row.get(key, 0) for row in rows)
     if len(rows) > 1:
         # Two independent historical peaks need not coincide, and one session
         # may be issuing requests to two replicas. Expose per-worker values.

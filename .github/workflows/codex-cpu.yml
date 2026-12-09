@@ -17,9 +17,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install fastapi httpx uvicorn Jinja2 numpy tokenizers==0.22.2 llguidance==1.9.1 tomlkit==0.13.3 jsonschema==4.26.0
+      - run: python -m pip install fastapi httpx uvicorn websockets==15.0.1 Jinja2 numpy tokenizers==0.22.2 llguidance==1.9.1 tomlkit==0.13.3 jsonschema==4.26.0
       - run: python -m compileall -q server
       - run: python tests/test_codex_adapter.py -v
+      - run: python tests/test_codex_websocket.py -v
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v
@@ -84,7 +85,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m pip install numpy tokenizers==0.22.2 Jinja2 fastapi uvicorn tomlkit==0.13.3 jsonschema==4.26.0
+      - run: python -m pip install numpy tokenizers==0.22.2 Jinja2 fastapi uvicorn websockets==15.0.1 tomlkit==0.13.3 jsonschema==4.26.0
       - run: npm install -g @openai/codex@0.174.0
       - uses: actions/checkout@v4
         with:
@@ -101,6 +102,7 @@ jobs:
       - run: python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
       - run: python tests/codex_cli_smoke.py --nested --capture codex-nested-shapes.json
       - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
+      - run: python tests/codex_cli_smoke.py --websocket
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -170,7 +170,8 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
         "base_url": base,
         "wire_api": "responses",
         "requires_openai_auth": False,
-        "supports_websockets": False,
+        "supports_websockets": (catalog.get("supports_websockets") is True
+                                and os.environ.get("QE_CODEX_WEBSOCKETS", "1") != "0"),
     })
     if "stream_idle_timeout_ms" not in provider:
         provider["stream_idle_timeout_ms"] = 900000

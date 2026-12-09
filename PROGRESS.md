@@ -129,3 +129,7 @@ Native archive compatibility is now keyed by source content and compiler/archite
 ### Live regression recovery gate
 
 Added tests/codex_live_regression.py and docs/codex-live-regression.md. The synthetic gate checks bare xhigh greeting termination and distinct exact outputs under mixed-length concurrent requests; it verifies actual server flags and emits a content-free JSON report. Native numerical root cause remains open pending live GPU runs. Fixed two CI fixtures: provide realistic completion-token usage for the atomic retry test, and retry disposable-directory cleanup after real Codex app-server plugin subprocess shutdown. Codex loop-guard thinking must not expand the total client response budget. Record effective output limits and discard outcomes without prompt content.
+
+## Native Codex WebSockets
+
+Added a native single-server Responses WebSocket endpoint and default-on capability negotiation for the refreshed Qwen profile, connection-local continuation for store=false, bounded named lanes, protocol warmup, disconnect cleanup and transport diagnostics. HTTP/SSE remains supported, including independent replicas. The WebSocket path shares existing validation and inference scheduling. GPU prefill-only warmup, native slot pinning, summary scheduling and independent-replica WebSocket relay remain separate work. Added CPU and real Codex 0.174.0 smoke gates; no live GPU throughput claim until measured.

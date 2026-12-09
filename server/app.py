@@ -4609,6 +4609,9 @@ def build_app(gen: Generator, args):
         ("text", "image") if gen.vision is not None else ("text",),
     )
 
+    from codex_websocket import websocket_enabled
+    catalog["supports_websockets"] = websocket_enabled()
+
     if (sys.platform == "win32" and gen.effort_rules.name.startswith("qwen")
             and getattr(args, "port", None) and not getattr(args, "uds", None)):
         from codex_profile import install_local_windows_profile

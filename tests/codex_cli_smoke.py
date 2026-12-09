@@ -87,7 +87,7 @@ def isolated_temp():
                 time.sleep(.2)
 
 
-def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None, nested=False):
+def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None, nested=False, websocket=False):
     executable = shutil.which(codex)
     if not executable:
         raise RuntimeError("Codex CLI not found: " + codex)
@@ -99,6 +99,7 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
     captures, steps, requests = [], [], []
     delegated = NestedFixture() if nested else None
     catalog, _ = model_catalog("qwen-smoke", QWEN4_RULES, 131072, tool_mode="code_mode_only")
+    catalog["supports_websockets"] = websocket
 
     @app.middleware("http")
     async def capture_request(request: Request, call_next):
@@ -202,6 +203,11 @@ def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, g
         assert observed == dict(native_js_calls=expected_native, first_attempt_native_calls=expected_native, bridge_calls=0,
                                 invalid_tool_attempts=0, tool_retries=0, stream_failures=0,
                                 stream_disconnects=0, validated_calls=expected_calls), observed
+        if websocket:
+            assert metrics["websocket_connections"] >= 1, metrics
+            assert metrics["websocket_requests"] >= 3, metrics
+            assert metrics["websocket_continuations"] >= 1, metrics
+            assert metrics["websocket_errors"] == 0, metrics
         print(f"Codex {version}: real host completed {steps}, returned the final answer. {observed}")
 
 
@@ -214,5 +220,6 @@ if __name__ == "__main__":
     parser.add_argument("--goal", action="store_true", help="exercise the public thread/goal/set app-server flow")
     parser.add_argument("--prompt-fixture", help="transient isolated synthetic smoke requests for local token counts")
     parser.add_argument("--nested", action="store_true", help="discover and call a real fixture MCP, then spawn and await a Codex child")
+    parser.add_argument("--websocket", action="store_true", help="require native Responses WebSocket continuation")
     args = parser.parse_args()
-    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture, args.nested)
+    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture, args.nested, args.websocket)

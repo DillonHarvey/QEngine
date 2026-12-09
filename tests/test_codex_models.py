@@ -29,6 +29,18 @@ class CatalogTests(unittest.TestCase):
             provider = tomllib.loads(profile.read_text())["model_providers"]["qengine_local"]
             self.assertEqual(provider["base_url"], "http://[::1]:8080/v1")
 
+    def test_websocket_profile_capability_and_opt_out(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d:
+            catalog, _ = model_catalog("qwen4", QWEN4_RULES, 131072)
+            catalog["supports_websockets"] = True
+            with patch.dict(os.environ, {"QE_CODEX_WEBSOCKETS": "1"}):
+                _, path = install_profile(catalog, d)
+                self.assertTrue(tomllib.loads(path.read_text())["model_providers"]["qengine_local"]["supports_websockets"])
+            with patch.dict(os.environ, {"QE_CODEX_WEBSOCKETS": "0"}):
+                _, path = install_profile(catalog, d)
+                self.assertFalse(tomllib.loads(path.read_text())["model_providers"]["qengine_local"]["supports_websockets"])
+
     def test_compact_tool_mode_defaults_and_explicit_override(self):
         with patch.dict(os.environ, {}, clear=True):
             for rules in (QWEN4_RULES, QWEN_RULES):
