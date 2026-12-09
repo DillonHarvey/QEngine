@@ -16,7 +16,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
 from codex_completion import TurnError, retries, validate_turn, accumulate_usage
-from codex_guard import response_limit, retry_remaining, simple_greeting
+from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
 def error(message, param=None):
@@ -139,6 +139,11 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
             call = {"id": cid, "type": "function", "function": {"name": item["name"], "arguments": args}}
             if messages and messages[-1].get("tool_calls"):
                 messages[-1]["tool_calls"].append(call)
+            elif (messages and messages[-1].get("role") == "assistant"
+                    and messages[-1].get("phase") == "commentary"):
+                # Codex splits commentary and calls into wire items. Qwen renders
+                # them as one assistant message, just as server-stored history does.
+                messages[-1]["tool_calls"] = [call]
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
             batch = messages[-1]["tool_calls"]
@@ -212,6 +217,10 @@ def translate(body, history=(), content_store=None, registry=None, scope=None, c
             if role not in ("user", "assistant", "system", "developer"):
                 raise ValueError("unsupported message role")
             message = {"role": role, "content": remember_text(content)}
+            # Phase is meaningful only for assistant text. Preserve supported
+            # Codex phases across explicit replay; legacy items may omit it.
+            if role == "assistant" and item.get("phase") in ("commentary", "partial_answer", "final_answer"):
+                message["phase"] = item["phase"]
             if "_qe_codex_tools" in item:
                 message.update({k: item[k] for k in ("_qe_codex_tools", "_qe_codex_discovery") if k in item})
             if role == "assistant" and pending_reasoning:
@@ -635,6 +644,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 payload = copy.deepcopy(translated)
                 payload["max_tokens"] = remaining
                 payload["messages"] = model_messages(payload["messages"])
+                if payload.get("tools") and payload.get("tool_choice") in (None, "auto"):
+                    note = repeated_progress_note(payload["messages"])
+                    if note:
+                        payload["messages"].append({"role": "developer", "content": note})
                 if correction:
                     # Qwen's template renders in-place developer messages as system
                     # messages. Keep the original prefix and persisted history intact.
@@ -746,8 +759,18 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 print(f"[codex] tokens mode={context.mode} context={total} "
                       f"kv_cached={cached} prefill_computed={max(0, total-cached)}", flush=True)
             return {"input_tokens": total, "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
-        def message(content):
-            return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
+        def message(content, phase=None):
+            item = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
+            if phase:
+                item["phase"] = phase
+            return item
+
+        def message_phase(calls, finish):
+            # Do not mark interrupted text as a final answer. An ordinary
+            # validated response with tools is commentary, not task completion.
+            if finish in ("stop", "tool_calls"):
+                return "commentary" if calls else "final_answer"
+            return None
         def terminal(output, u, finish):
             reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish)
             metrics.add(incomplete_responses=int(bool(reason)), completed_responses=int(not reason),
@@ -851,7 +874,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     msg.pop("tool_calls", None)
                 if result.get("qe_tool_parse_error"):
                     msg["content"] = ""
-                output = ([message(msg["content"])] if isinstance(msg.get("content"), str) and msg["content"].strip() else []) + items
+                phase = message_phase(calls, finish)
+                if isinstance(msg.get("content"), str) and msg["content"].strip():
+                    output = [message(msg["content"], phase)] + items
+                    if phase:
+                        msg["phase"] = phase
+                else:
+                    output = items
                 if finish in ("length", "content_filter"):
                     for item in output:
                         item["status"] = "incomplete"
@@ -949,13 +978,18 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             output.append(dict(mid, status="incomplete"))
                         yield event("response.failed", response=failed(ex, u, output))
                         return
+                    phase = message_phase(calls, finish)
                     if mid is None and text.strip():
-                        mid = message("")
+                        mid = message("", phase)
                         yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
                         yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
                         yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=text)
                     if mid is not None:
                         mid["content"][0]["text"] = text
+                        # For long streamed text, phase was unknown at item.added.
+                        # The completed item and terminal response are authoritative.
+                        if phase:
+                            mid["phase"] = phase
                         if finish in ("length", "content_filter"):
                             mid["status"] = "incomplete"
                         yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
@@ -990,6 +1024,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     output.append(summary)
                 response = terminal(output, u, finish)
                 assistant = {"role": "assistant", "content": text}
+                if mid is not None and mid.get("phase"):
+                    assistant["phase"] = mid["phase"]
                 if calls:
                     assistant["tool_calls"] = [{k: v for k, v in call.items() if k != "index"} for call in calls]
                 if reasoning:

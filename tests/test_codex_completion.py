@@ -135,6 +135,79 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual("".join(e["delta"] for e in ev if e["type"] == "response.output_text.delta"), " hello world")
         self.assertEqual(ev[-1]["response"]["output"][0]["content"][0]["text"], " hello world")
 
+    def test_message_phase_for_tool_and_final_turns(self):
+        for streaming in (False, True):
+            for calls, finish, expected in (([CALL], "tool_calls", "commentary"),
+                                            ([], "stop", "final_answer"),
+                                            ([], "length", None)):
+                with self.subTest(streaming=streaming, finish=finish):
+                    if streaming:
+                        deltas = [{"content": "Checking the configuration."}]
+                        if calls:
+                            deltas.append({"tool_calls": calls})
+                        replies = [lambda: chunks(deltas, finish)]
+                    else:
+                        replies = [lambda: result("Checking the configuration.", calls, finish)]
+                    _, response = self.run_case(replies, streaming=streaming)
+                    output = response[-1]["response"]["output"] if streaming else response.json()["output"]
+                    self.assertEqual(output[0].get("phase"), expected)
+                    if streaming:
+                        done = next(e for e in response if e["type"] == "response.output_item.done")
+                        self.assertEqual(done["item"].get("phase"), expected)
+
+    def test_commentary_replay_combines_with_tool_calls(self):
+        from codex_responses import translate
+        items = [
+            {"role": "user", "content": "edit one file"},
+            {"type": "message", "role": "assistant", "phase": "commentary",
+             "content": [{"type": "output_text", "text": "Reading the config."}]},
+            {"type": "function_call", "name": "shell", "call_id": "call_1", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "result"},
+            {"type": "message", "role": "assistant", "phase": "final_answer", "content": "Done"},
+            {"role": "user", "phase": "commentary", "content": "next task"},
+        ]
+        out, _ = translate({"input": items, "tools": [TOOL]})
+        self.assertEqual([m["role"] for m in out["messages"]],
+                         ["user", "assistant", "tool", "assistant", "user"])
+        self.assertEqual(out["messages"][1]["phase"], "commentary")
+        self.assertEqual(out["messages"][1]["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(out["messages"][3]["phase"], "final_answer")
+        self.assertNotIn("phase", out["messages"][4])
+
+    def test_distinct_tool_calls_with_repeated_progress_receive_soft_guidance(self):
+        from codex_guard import repeated_progress_note
+        messages = [{"role": "user", "content": "Edit one configuration setting"}]
+        prefix = "I need to investigate this further. Let me check the details. "
+        for i in range(3):
+            messages.extend([
+                {"role": "assistant", "phase": "commentary", "content": prefix + str(i),
+                 "tool_calls": [{"id": f"c{i}", "function": {"name": "shell", "arguments": str(i)}}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": f"distinct result {i}"},
+            ])
+        snapshot = json.dumps(messages)
+        self.assertIsNone(repeated_progress_note(messages[:5]))
+        self.assertIn("materially different action", repeated_progress_note(messages))
+        self.assertEqual(json.dumps(messages), snapshot)
+        self.assertIsNone(repeated_progress_note(messages + [{"role": "user", "content": "new task"}]))
+        with patch.dict(os.environ, {"QE_CODEX_PROGRESS_GUIDANCE": "0"}):
+            self.assertIsNone(repeated_progress_note(messages))
+
+    def test_progress_guidance_is_only_in_generation_payload(self):
+        items = [{"role": "user", "content": "Edit one configuration setting"}]
+        for i in range(3):
+            items.extend([
+                {"role": "assistant", "phase": "commentary",
+                 "content": "I need to investigate this further. Let me check the details."},
+                {"type": "function_call", "name": "shell", "call_id": f"old_{i}", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": f"old_{i}", "output": f"result {i}"},
+            ])
+        reqs, res = self.run_case([lambda: result("Updated and verified.")], streaming=False,
+                                  extra={"input": items})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(reqs[0]["messages"][-1]["role"], "developer")
+        self.assertIn("workflow guidance", reqs[0]["messages"][-1]["content"])
+        self.assertEqual(res.json()["output"][0]["phase"], "final_answer")
+
     def test_parser_fallback_is_not_answer(self):
         async def body():
             yield 'data: {"qe_tool_parse_error":true,"choices":[{"delta":{"content":"broken tool"}}]}\n\n'

@@ -91,3 +91,73 @@ def prose_loop(text, *, reasoning=False):
     if reasoning:
         return anchor >= 12 and repeated >= .06 and distinct >= 10
     return anchor >= 16 and repeated >= .09 and distinct >= 16
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_PROGRESS_NOTE = (
+    "QEngine workflow guidance: several recent tool turns have repeated the same "
+    "progress narration. Use the evidence already obtained. Do not repeat generic "
+    "updates or investigate another variant of a resolved question. Choose a "
+    "materially different action only if a specific uncertainty remains; use "
+    "the actual returned paths and authoritative schemas. If the requested "
+    "change is ready, make the targeted edit, verify it, and report the result. "
+    "If the task genuinely needs more work, continue with that work. "
+    "Follow the user's requirements and repository instructions."
+)
+
+
+def _progress_signature(content):
+    if isinstance(content, list):
+        if not all(isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                   and isinstance(p.get("text"), str) for p in content):
+            return None
+        content = "".join(p["text"] for p in content)
+    if not isinstance(content, str) or not content.strip() or len(content) > 2000:
+        return None
+    if any(marker in content for marker in (chr(96), "<tool_call>", "<function=")):
+        return None
+    prefix = " ".join(_SENTENCE_END.split(content.strip(), maxsplit=2)[:2])
+    words = _WORD.findall(prefix.lower())
+    if not 6 <= len(words) <= 40:
+        return None
+    return tuple(words)
+
+
+def repeated_progress_note(messages):
+    """Soft, request-local correction for repeated tool preambles.
+
+    Exact command/result loop detection misses repeated narration attached to
+    different calls. Compare only short assistant preambles, within a bounded
+    window of the current task, never tool payloads or final-answer text.
+    This is advisory: no calls are blocked, no output/history is rewritten,
+    and no extra inference or global session state is required.
+    """
+    if os.environ.get("QE_CODEX_PROGRESS_GUIDANCE", "1") == "0":
+        return None
+    if not messages or messages[-1].get("role") != "tool":
+        return None
+    signatures = []
+    recent = messages[-32:]
+    for i in range(len(recent) - 2, -1, -1):
+        m = recent[i]
+        if m.get("role") == "user":
+            break
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        # Older clients replay preambles as a separate unphased assistant item.
+        content = m.get("content")
+        if not content and i and recent[i-1].get("role") == "assistant":
+            previous = recent[i-1]
+            if not previous.get("tool_calls") and previous.get("phase") in (None, "commentary"):
+                content = previous.get("content")
+        signature = _progress_signature(content) if m.get("phase") not in ("final_answer", "partial_answer") else None
+        signatures.append(signature)
+        if len(signatures) == 8:
+            break
+    if not signatures or signatures[0] is None:
+        return None
+    count = signatures.count(signatures[0])
+    # Issue guidance at three and six matches in the bounded window rather
+    # than adding a correction after every tool call.
+    return _PROGRESS_NOTE if count in (3, 6) else None
+
