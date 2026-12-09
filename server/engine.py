@@ -36,6 +36,7 @@ SIGS = {
     "qe_vocab": (c_int, [c_void_p]),
     "qe_num_slots": (c_int, [c_void_p]),
     "qe_pool_tokens": (c_i64, [c_void_p]),
+    "qe_dflash_loaded": (c_int, [c_void_p]),
     "qe_kv_in_ram": (c_int, [c_void_p]),
     "qe_kv_tier_info": (None, [c_void_p, P_i64]),
     "qe_host_mem_info": (c_int, [c_void_p, c_char_p, c_int]),
@@ -221,6 +222,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         self.max_t_engine = self.max_t
         if 0 < self.pool_tokens < self.max_t:
             self.max_t = int(self.pool_tokens)
+        self.dflash_loaded = bool(L.qe_dflash_loaded(self.h)) if "qe_dflash_loaded" in self.fns else None
         self.kv_in_ram = bool(L.qe_kv_in_ram(self.h)) if "qe_kv_in_ram" in self.fns else False
         self.kv_mode = "ram" if self.kv_in_ram else "vram"
         self.kv_vram_tokens = 0 if self.kv_in_ram else self.pool_tokens

@@ -584,8 +584,11 @@ def empty_reply(job, tail_tokens=8):
     ids = job.det.ids
     end = g.think_ids.end
     k = len(ids) - 1 - ids[::-1].index(end) if end is not None and end in ids else len(ids)
-    tail = g.tok.decode(ids[max(0, k - tail_tokens):k], skip_special_tokens=False)
-    tail = repr(tail if len(tail) <= 120 else "..." + tail[-117:])
+    if job.p.get("codex_response"):
+        tail = "[redacted]"
+    else:
+        tail = g.tok.decode(ids[max(0, k - tail_tokens):k], skip_special_tokens=False)
+        tail = repr(tail if len(tail) <= 120 else "..." + tail[-117:])
     info = getattr(job.ids, "agent", None)
     conv = getattr(getattr(info, "conv", None), "id", None)
     sess = (getattr(getattr(info, "session", None), "key", "") or "")[2:10]

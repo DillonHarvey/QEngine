@@ -47,7 +47,7 @@ from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
 import engine_stats
 from steering import DEFAULT as STEER_DEFAULT, resolve_steering
-from grammar import Constraint, GrammarError, Grammars, TokenLookup, schema_of
+from grammar import LK_GRAMMAR, Constraint, GrammarError, Grammars, TokenLookup, schema_of
 import tool_choice
 from think_budget import (BudgetError, BudgetMap, ThinkControl, ThinkIds, budget_banner, budget_source, empty_reply,
                           probe_rules, request_budget)
@@ -340,7 +340,8 @@ class Template:
         env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
         env.filters["tojson"] = lambda x, indent=None, separators=None, sort_keys=False, ensure_ascii=False: json.dumps(
             x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
-        self.t = env.from_string(open(path).read())
+        with open(path, encoding="utf-8") as source:
+            self.t = env.from_string(source.read())
 
     def render(self, messages, tools=None, **kw):
         return self.t.render(messages=messages, tools=tools or None, add_generation_prompt=True,
@@ -812,13 +813,26 @@ def parse_tool_calls_glm(text, tools):
     return calls
 
 
-def tool_calls_or_text(parser, tools, tchoice, no_calls):
+def tool_calls_or_text(parser, tools, tchoice, no_calls, req=None):
     """The calls of a reply's tool text that tool_choice allows, and that tool text as plain content when no call is
     left (nothing parses, tool_choice filters the calls out, or tool_choice is none; raw, marks removed; "" otherwise). A model-emitted <tool_call> whose body is not a
     call (prose, broken markup) then reaches the client as text instead of an empty reply, as vLLM's tool parsers
     return the model output as content when the parse fails."""
     if not parser.tool_text:
         return [], ""
+    if TOOL_FORMAT == "qwen" and getattr(req, "qe_codex_response", False):
+        from qwen_tool_envelope import EnvelopeError, parse_batch, tool_schemas
+        # A Responses batch is validated as a whole by the adapter, including
+        # request-local choices and fallback eligibility. Never drop arguments
+        # or select only the allowed subset of an otherwise invalid batch.
+        try:
+            if no_calls:
+                raise EnvelopeError("tool call while tool_choice is none")
+            schemas = tool_schemas(tools, getattr(req, "qe_code_mode_exec", None),
+                                   getattr(req, "qe_code_mode_shell", None))
+            return parse_batch(parser.tool_text, schemas), ""
+        except EnvelopeError as ex:
+            return [], str(ex)
     parsed = [] if no_calls else parse_tool_calls(parser.tool_text, tools)
     calls = tool_choice.filter_calls(tchoice, parsed) if not no_calls else []
     # review r17 L10: calls that parse but tool_choice filters out also leave the reply empty otherwise
@@ -1373,6 +1387,9 @@ class Generator:
             print("sampling defaults, %s (when the request has none): temperature %.2f, top_p %.2f, top_k %d, min_p %.2f, "
                   "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"], sd["min_p"], sd["presence_penalty"]),
                   flush=True)
+        if getattr(args, "disk_cache", None) and getattr(prof, "q35", False):
+            from codex_cache_identity import prompt_cache_signature
+            set_env("QE_PROMPT_CACHE_SIGNATURE", prompt_cache_signature(args.model, tok_json, args.template))
         self.vision = None
         if args.vision:  # before the engine, so that its KV cache planning sees the memory used
             from vision import VisionEncoder
@@ -1503,6 +1520,12 @@ class Generator:
                 print(line, flush=True)
         from metrics import Metrics
         stats = os.path.expanduser(args.stats_file)
+        from codex_diagnostics import CodexDiagnostics
+        grammar_available = (TOOL_FORMAT == "qwen" and self.tool_tier is not None
+                             and all(self.tok.token_to_id(t) is not None for t in ("<tool_call>", "</tool_call>")))
+        self.code_mode_grammar = grammar_available and bool(env_int("QE_CODEX_TOOL_GRAMMAR", 1))
+        self.codex_metrics = CodexDiagnostics(dflash_loaded=getattr(self.engine, "dflash_loaded", None),
+                                              grammar_available=grammar_available, grammar_enabled=self.code_mode_grammar)
         self.metrics = Metrics(stats, args.served_name)
         # main agent thread detection (server/agents.py) and the scheduler's counters, both in /api/stats
         self.agents = Tracker(override=getattr(args, "main_agent_re", None))
@@ -1529,7 +1552,7 @@ class Generator:
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
                          steering=self.steer_stats(), version=version, build=build,
-                         token_cache=token_cache)
+                         token_cache=token_cache, codex=self.codex_metrics.snapshot())
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -2068,6 +2091,9 @@ class Generator:
         if l < np_ + no:
             if l == len(ids):
                 return  # a retry / shorter continuation
+            if job.p.get("codex_response"):
+                diag("REPLY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: divergence at +{l - np_}")
+                return
             dec = lambda t: self.tok.decode(list(t), skip_special_tokens=False)
             diag("REPLY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: reply of {no} tok "
                  f"differs at +{l - np_} after {dec(po[max(np_, l - 12):l])!r}: generated "
@@ -3280,9 +3306,10 @@ class Job:
                     break
             pending = ok
             self.gsteps += 1
-            if self.glk is None:  # token history for lookup drafts (prompt + emitted so far)
-                self.glk = TokenLookup(list(self.ids) + list(self.det.ids), g.image_pad)
-            self.glk.append(ok)
+            if LK_GRAMMAR:  # no second copy of a long prompt when lookup drafts are off
+                if self.glk is None:
+                    self.glk = TokenLookup(list(self.ids) + list(self.det.ids), g.image_pad)
+                self.glk.append(ok)
             if not gdone and getattr(c, "released", None) is not None and c.released():
                 # tool_choice: the forced call header is complete, the arguments decode freely (as after a forced
                 # close of <think>: unconstrained, or with logprobs constrained with every token allowed)
@@ -3325,13 +3352,16 @@ class Job:
                 # so far, cleanly closed, instead of a hallucinated user / tool turn. (Markers quoted in
                 # the prompt's content are plain text since issue #7, so the model does not copy this
                 # token from there.) The log line shows the turn's first and last 16 tokens.
-                turn = list(self.det.ids) + list(pending[:i])
-                dec = lambda x: g.tok.decode(x, skip_special_tokens=False)  # noqa: E731
-                print(f"stopping at a generated <|im_start|> after {self.n + i} tokens (prompt {len(self.ids)}): "
-                      f"turn starts {dec(turn[:16])!r}, ends {dec(turn[-16:]) if len(turn) > 16 else ''!r}",
-                      flush=True)
-                diag("IM_START_STOP", f"slot {self.slot} prompt {len(self.ids)} after {self.n + i} tokens: "
-                     f"head {dec(turn[:16])!r} tail {dec(turn[-16:])!r}")
+                if self.p.get("codex_response"):
+                    diag("IM_START_STOP", f"slot {self.slot} prompt {len(self.ids)} after {self.n + i} tokens")
+                else:
+                    turn = list(self.det.ids) + list(pending[:i])
+                    dec = lambda x: g.tok.decode(x, skip_special_tokens=False)  # noqa: E731
+                    print(f"stopping at a generated <|im_start|> after {self.n + i} tokens (prompt {len(self.ids)}): "
+                          f"turn starts {dec(turn[:16])!r}, ends {dec(turn[-16:]) if len(turn) > 16 else ''!r}",
+                          flush=True)
+                    diag("IM_START_STOP", f"slot {self.slot} prompt {len(self.ids)} after {self.n + i} tokens: "
+                         f"head {dec(turn[:16])!r} tail {dec(turn[-16:])!r}")
                 self.finish, stop_now = "stop", True
                 pending = pending[:i]
                 break
@@ -3464,7 +3494,7 @@ class Job:
         # the forced tokens are in and the header still open (a name branch): the constrained path from here
         self.tcb, self.tcb_left = None, None
         self.grammar = c
-        if self.glk is None:
+        if LK_GRAMMAR and self.glk is None:
             self.glk = TokenLookup(list(self.ids) + list(self.det.ids), g.image_pad)
         c.fill(e.mask_buffer(self.slot)[0])
         e.constrain(self.slot, True)
@@ -3689,6 +3719,12 @@ class Job:
                           "completion_tokens": self.n_out(), "finish": self.finish, "slot": self.slot,
                           "prefill_s": self.t1 - self.t0, "decode_s": t2 - self.t1,
                           "queue_s": max(0.0, self.t0 - self.t_enq)}
+            if self.p.get("codex_response") and getattr(self, "det", None) is not None:
+                from codex_diagnostics import tool_token_count
+                token = self.gen.tok.token_to_id
+                self.stats["qe_tool_tokens"] = tool_token_count(
+                    self.det.ids, token("<tool_call>"), token("</tool_call>"), token("<think>"),
+                    token("</think>"), self.p.get("thinking", False))
             if self.lp is not None:
                 self.stats["logprobs"] = self.lp_out  # (entries no text carried: the HTTP side's last chunk)
             if ds is not None:
@@ -3929,7 +3965,8 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
     tries = max(0, getattr(gen.args, "empty_retry", 0))
     temp = params.get("temperature")
     temp = gen.sampling_defaults[bool(thinking)]["temperature"] if temp is None else temp
-    if (params.get("grammar") is not None or temp <= 0 or params.get("seed") is not None or params.get("ignore_eos")
+    if (getattr(req, "qe_codex_response", False) or params.get("grammar") is not None or temp <= 0
+            or params.get("seed") is not None or params.get("ignore_eos")
             or params.get("stop")):
         tries = 0
     spent, spent_s, first = 0, 0.0, None
@@ -3954,7 +3991,7 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
         if first is None:
             first = st
         no_calls = tchoice is not None and tchoice["mode"] == tool_choice.NONE
-        calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls)
+        calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls, req)
         empty = not calls and not parts["content"].strip() and st["finish"] == "stop"
         if st.get("cancelled"):  # [srv-disconnect] the client left: no retry
             break
@@ -3979,7 +4016,7 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
             print(f"WARNING empty reply: a tool call that does not parse ({st['completion_tokens']} tokens"
                   f"{', raw: ' + raw if raw else ''}); retry {attempt + 1}/{tries} follows", flush=True)
     if raw_tool:  # the last try's tool text did not parse: returned as text to chat clients
-        st = dict(st, qe_tool_parse_error=True)
+        st = dict(st, qe_tool_parse_error=raw_tool if TOOL_FORMAT == "qwen" and getattr(req, "qe_codex_response", False) else True)
         parts["content"] += raw_tool
     if spent:
         # usage over all tries (review server F4): the client's prompt usage and the prefill are the first try's (the
@@ -4528,6 +4565,11 @@ def build_app(gen: Generator, args):
         ("text", "image") if gen.vision is not None else ("text",),
     )
 
+    if (sys.platform == "win32" and gen.effort_rules.name.startswith("qwen")
+            and getattr(args, "port", None) and not getattr(args, "uds", None)):
+        from codex_profile import install_local_windows_profile
+        install_local_windows_profile(catalog, args.host, args.port)
+
     @app.get("/v1/codex/models")
     async def codex_models():
         return catalog
@@ -4571,6 +4613,13 @@ def build_app(gen: Generator, args):
         tools = body.get("tools")
         kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                      off=gen.effort_rules.off))
+        kw.pop("qwen_code_mode", None)  # supplied only by the internal Responses tool registry
+        code_exec = getattr(req, "qe_code_mode_exec", None) if TOOL_FORMAT == "qwen" else None
+        if code_exec:
+            mode = {"exec": code_exec, "shell": bool(getattr(req, "qe_code_mode_shell", None)),
+                    "wait": getattr(req, "qe_code_mode_wait", None),
+                    "discovery": getattr(req, "qe_code_mode_discovery", False)}
+            kw["qwen_code_mode"] = gen.marks.protect(mode) if getattr(gen, "marks", None) else mode
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:
@@ -4623,6 +4672,13 @@ def build_app(gen: Generator, args):
                   "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty"),
                   "thinking": reply_thinking(gen, ids, kw),
                   "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(tools)}
+        if code_exec and grammar is None and not no_calls and getattr(gen, "code_mode_grammar", False):
+            from qwen_code_constraint import CodeModeMatcher
+            matcher = CodeModeMatcher(gen.tok, gen.eos, tools, code_exec, tchoice,
+                                      getattr(req, "qe_parallel_tool_calls", True), params["thinking"])
+            params["grammar"] = Constraint(matcher, gen.eos)
+        if getattr(req, "qe_codex_response", False):
+            params["codex_response"] = True
         if logprobs is not None:
             params["logprobs"] = logprobs
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -4640,6 +4696,8 @@ def build_app(gen: Generator, args):
             u = {"prompt_tokens": st["prompt_tokens"], "completion_tokens": st["completion_tokens"],
                  "total_tokens": st["prompt_tokens"] + st["completion_tokens"],
                  "prompt_tokens_details": {"cached_tokens": st["cached_tokens"]}}
+            if "qe_tool_tokens" in st:
+                u["qe_tool_tokens"] = st["qe_tool_tokens"]
             if st.get("think"):
                 u["completion_tokens_details"] = {"reasoning_tokens": st["think"]["tokens"]}
             return u
@@ -4689,9 +4747,9 @@ def build_app(gen: Generator, args):
                             if kind == "reasoning" and hide_rs:
                                 continue
                             yield chunk({"reasoning_content" if kind == "reasoning" else "content": t})
-                        calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls)
+                        calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls, req)
                         if raw_tool:
-                            yield chunk({"content": raw_tool}, extra={"qe_tool_parse_error": True}
+                            yield chunk({"content": raw_tool}, extra={"qe_tool_parse_error": raw_tool if TOOL_FORMAT == "qwen" else True}
                                         if getattr(req, "qe_codex_response", False) else None)
                         if calls:
                             yield chunk({"tool_calls": tool_calls_out(calls)})
@@ -4759,7 +4817,7 @@ def build_app(gen: Generator, args):
         if dsv4:
             out["timings"] = timings(st)
         if getattr(req, "qe_codex_response", False) and st.get("qe_tool_parse_error"):
-            out["qe_tool_parse_error"] = True
+            out["qe_tool_parse_error"] = st["qe_tool_parse_error"]
         return out
 
     # ---------------- Anthropic messages ----------------
@@ -4963,7 +5021,7 @@ def build_app(gen: Generator, args):
 
     from codex_responses import install_responses
     install_responses(app, chat, model_name, getattr(args, 'disk_cache', None),
-                      models={m["slug"] for m in catalog["models"]})
+                      models={m["slug"] for m in catalog["models"]}, diagnostics=getattr(gen, "codex_metrics", None))
     return app
 
 

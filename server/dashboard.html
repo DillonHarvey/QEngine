@@ -110,6 +110,14 @@ td.num, th.num { text-align: right; }
   <section class="card gpus"><h2 data-i18n="h_gpus">GPUs</h2><div id="gpus"><div class="empty" data-i18n="no_nvml">no NVML data</div></div></section>
 
 
+  <section class="card pool" id="codex-panel" hidden>
+    <h2>Codex tool transport</h2>
+    <div class="legend" id="codex-mode"></div>
+    <div class="note" id="codex-calls"></div>
+    <div class="note" id="codex-discovery"></div>
+    <div class="note" id="codex-tokens"></div>
+  </section>
+
   <section class="card stats">
     <h2 data-i18n="h_stats">Statistics</h2>
     <div class="grid2" id="stats"></div>
@@ -242,6 +250,16 @@ function render(s) {
   drawChart(s.history);
   const kt = en.kv_tiers;
   $("live-kv-tiers").textContent = kt ? `Live KV (${kt.mode}) · VRAM ${big(kt.vram_used_tokens)} / ${big(kt.vram_tokens)} tokens · RAM overflow ${big(kt.ram_used_tokens)} / ${big(kt.ram_tokens)} tokens · total capacity ${big(kt.max_tokens)}` : "";
+  const cx = s.codex;
+  $("codex-panel").hidden = !(cx && cx.requests);
+  if (cx && cx.requests) {
+    const mode = cx.delivery_mode === "code_mode" ? "Code Mode" : "Direct tools";
+    $("codex-mode").textContent = `${mode} · ${big(cx.native_js_calls)} native JavaScript calls · ${big(cx.bridge_calls)} bridged`;
+    const recovered = cx.tool_recovery_rate == null ? "–" : fmt(100 * cx.tool_recovery_rate, 1) + "%";
+    $("codex-calls").textContent = `${big(cx.validated_calls)} validated calls · ${big(cx.invalid_tool_attempts)} invalid attempts (${big(cx.unknown_tool_attempts)} unknown tool) · ${big(cx.tool_retries)} retries · ${recovered} recovered · ${big(cx.stream_failures)} failed streams · ${big(cx.stream_disconnects)} disconnected`;
+    $("codex-discovery").textContent = `${big(cx.top_level_tool_entries)} top-level entries · ${big(cx.tool_definition_bytes)} schema bytes on last request · ${big(cx.discovery_calls)} client search calls · ${big(cx.discovered_declarations)} returned declarations · ${big(cx.active_requests)} in flight`;
+    $("codex-tokens").textContent = `${big(cx.logical_input_tokens)} logical input tokens · ${big(cx.cached_input_tokens)} cached · ${big(cx.computed_prefill_tokens)} prefilled across attempts · ${big(cx.tool_generation_tokens)} tool tokens · ${big(cx.retry_generated_tokens)} generated on retries`;
+  }
   const tc = s.token_cache || {};
   const hitRate = 100 * (tc.hits || 0) / Math.max(1, (tc.hits || 0) + (tc.misses || 0));
   const usedPct = Math.min(100, Math.max(0, 100 * (tc.payload_bytes || 0) / Math.max(1, tc.budget_bytes || 0)));

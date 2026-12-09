@@ -102,7 +102,6 @@ class ToolRegistry:
         self.code_mode_wait = None
         self.code_mode_discovery = False
         self.shell_update = None
-        self.bridged_calls = 0
         self._validators = {}
         self._wire_specs = {}
         self.incremental_specs = []

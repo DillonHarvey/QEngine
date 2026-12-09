@@ -8337,6 +8337,7 @@ long long qe_pool_tokens(void* p) {
     for (int r = 0; r < e->ng; r++) v = std::min(v, e->W[r]->kv_ram_periods());
     return std::max<long long>(e->ctx, (long long)v * e->period);
 }
+int qe_dflash_loaded(void* p) { return ((FE*)p)->W[0]->dfl_on() ? 1 : 0; }
 int qe_kv_in_ram(void* p) { return ((FE*)p)->W[0]->kv_stream() ? 1 : 0; }  // RAM or hybrid
 // Immutable tier capacities: the earliest spill boundary and smallest logical pool across ranks.
 void qe_kv_tier_info(void* p, long long* out) {

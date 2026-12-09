@@ -1,0 +1,134 @@
+"""Per-server transport counters. Store no tool arguments, schema text or identities."""
+from collections import Counter
+import json
+from threading import Lock
+import time
+import uuid
+
+
+def tool_token_count(ids, start, end, think_open, think_close, thinking):
+    """Count verified output IDs in Qwen's actual tool tokens, including incomplete calls."""
+    inside = False
+    count = 0
+    for token in ids:
+        if inside:
+            count += 1
+            if token == end:
+                inside = False
+        elif token == think_open:
+            thinking = True
+        elif token == think_close:
+            thinking = False
+        elif not thinking and token == start:
+            inside = True
+            count += 1
+    return count
+
+
+def declaration_count(entries):
+    return sum(declaration_count(t.get("tools", [])) if t.get("type") == "namespace" else 1
+               for t in entries if isinstance(t, dict))
+
+
+class CodexDiagnostics:
+    def __init__(self, *, dflash_loaded=None, grammar_available=None, grammar_enabled=None):
+        self.capabilities = dict(dflash_loaded=dflash_loaded, tool_grammar_available=grammar_available,
+                                 tool_grammar_enabled=grammar_enabled)
+        self.lock = Lock()
+        self.instance_id = uuid.uuid4().hex
+        self.launched_at = int(time.time())
+        self.totals = Counter(dict.fromkeys((
+            "requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
+            "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
+            "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
+            "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
+            "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
+            "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
+            "generated_tokens", "retry_generated_tokens", "tool_generation_tokens",
+        ), 0))
+        self.latest = dict(delivery_mode=None, top_level_tool_entries=0, tool_definition_bytes=0,
+                           model_tool_count=0, model_tool_definition_bytes=0)
+        self.active_sessions = Counter()
+
+    def begin(self, scope, body, translated, registry, wire_bytes):
+        body_tools = body.get("tools") or []
+        model_tools = translated.get("tools") or []
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+        observed = 0
+        if isinstance(body.get("input"), list):
+            for item in body["input"]:
+                if item.get("type") in ("tool_search_output", "additional_tools"):
+                    observed += declaration_count(item.get("tools") or [])
+        wire_size = size(body_tools)
+        with self.lock:
+            self.latest = dict(delivery_mode="code_mode" if registry.code_mode_exec else "direct",
+                               top_level_tool_entries=len(body_tools), tool_definition_bytes=wire_size,
+                               model_tool_count=len(model_tools), model_tool_definition_bytes=size(model_tools))
+            self.totals.update(requests=1, active_requests=1, wire_bytes=wire_bytes,
+                               tool_definition_bytes_total=wire_size, discovered_declarations=observed)
+            self.totals["peak_active_requests"] = max(self.totals["peak_active_requests"], self.totals["active_requests"])
+            if scope:
+                self.active_sessions[scope] += 1
+
+    def end(self, scope):
+        with self.lock:
+            self.totals["active_requests"] -= 1
+            if scope:
+                self.active_sessions[scope] -= 1
+                if not self.active_sessions[scope]:
+                    del self.active_sessions[scope]
+
+    def attempt(self, usage, index):
+        prompt = usage.get("prompt_tokens", 0)
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        generated = usage.get("completion_tokens", 0)
+        computed = max(0, prompt - cached)
+        self.add(logical_input_tokens=prompt if not index else 0, cached_input_tokens=cached if not index else 0,
+                 computed_prefill_tokens=computed, retry_prefill_tokens=computed if index else 0,
+                 generated_tokens=generated, retry_generated_tokens=generated if index else 0,
+                 tool_generation_tokens=usage.get("qe_tool_tokens", 0))
+
+    def add(self, **counts):
+        with self.lock:
+            self.totals.update(counts)
+
+    def snapshot(self):
+        with self.lock:
+            retried = self.totals["retried_tool_turns"]
+            return dict(self.totals, **self.latest, active_identified_sessions=len(self.active_sessions),
+                        tool_recovery_rate=self.totals["recovered_tool_turns"] / retried if retried else None,
+                        launched_at=self.launched_at, instance_id=self.instance_id, **self.capabilities)
+
+
+class ResponseLifetime:
+    """ASGI scope cleanup covers streaming cancellation and failures before the first byte."""
+    def __init__(self, app, metrics):
+        self.app = app
+        self.metrics = metrics
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("method") != "POST":
+            return await self.app(scope, receive, send)
+        streaming = False
+        delivered_terminal = False
+
+        async def observe(message):
+            nonlocal streaming, delivered_terminal
+            await send(message)
+            if message["type"] == "http.response.start":
+                streaming = any(k.lower() == b"content-type" and v.startswith(b"text/event-stream")
+                                for k, v in message.get("headers", ()))
+            elif streaming and message["type"] == "http.response.body":
+                # The adapter yields exactly one SSE frame per chunk.
+                if message.get("body", b"").startswith((b"event: response.completed\n",
+                        b"event: response.failed\n", b"event: response.incomplete\n")):
+                    delivered_terminal = True
+
+        try:
+            await self.app(scope, receive, observe)
+        finally:
+            if "qe_codex_metrics_scope" in scope:
+                if streaming and not delivered_terminal:
+                    self.metrics.add(stream_disconnects=1)
+                self.metrics.end(scope.pop("qe_codex_metrics_scope"))
