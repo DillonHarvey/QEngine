@@ -203,12 +203,27 @@ def apply_scripted_evidence(record, evidence, host_details=False):
                     value[:4096] if isinstance(value, str) else json.dumps(value, ensure_ascii=False)[:4096])
 
 
-def fixture_cli_args(codex, workspace, flags):
-    # Explicitly bind the thread's cwd and writable root to the SAME fresh
-    # synthetic directory. No additional real user directory is authorized.
-    return [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
-            "--cd", str(workspace), "--add-dir", str(workspace),
-            "--skip-git-repo-check", "--json", *flags, "-"]
+def fixture_cli_args(codex, workspace, flags, full_access=False):
+    # Default to restricted workspace-write. The explicit full-access mode
+    # is reserved for deterministic scripted host diagnostics, not inference.
+    mode = "danger-full-access" if full_access else "workspace-write"
+    roots = [] if full_access else ["--add-dir", str(workspace)]
+    return [codex, "exec", "--profile", "qwen", "--sandbox", mode,
+            "--cd", str(workspace), *roots, "--skip-git-repo-check", "--json", *flags, "-"]
+
+
+def fixture_permission_settings(windows_sandbox, full_access, scripted, native_patch, platform):
+    if full_access and not (scripted and native_patch):
+        raise ValueError("--full-access requires --scripted --native-patch")
+    if full_access and windows_sandbox not in (None, "default"):
+        raise ValueError("--full-access cannot be combined with a Windows sandbox backend")
+    if platform != "nt":
+        return {}, "not_applicable"
+    if full_access:
+        # The isolated profile must NOT request the restricted token backend.
+        return {}, "not_requested"
+    mode = windows_sandbox or "unelevated"
+    return ({} if mode == "default" else {"windows.sandbox": mode}), mode
 
 
 def scripted_exec_source(code, workspace=None):
@@ -316,13 +331,18 @@ def run_cli_bounded(command, prompt, workspace, home, root, timeout, monitor=Non
 
 def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False,
              scripted=False, max_requests=0, max_tokens=0, evidence=None,
-             host_details=False, keep_fixture=False, windows_sandbox="unelevated", fixture_parent=None):
+             host_details=False, keep_fixture=False, windows_sandbox=None, fixture_parent=None,
+             full_access=False):
     from copy import deepcopy
+    permissions, effective_windows_backend = fixture_permission_settings(
+        windows_sandbox, full_access, scripted, native_patch, os.name)
     tag = secrets.token_hex(8)
     original = fixture(tag)
     payload = stress_payload(large=scripted) if native_patch else None
     record = {"transport": transport, "effort": effort, "trial": trial,
               "native_patch_case": native_patch, "payload_bytes": len(payload) if payload else 0,
+              "requested_sandbox": "danger-full-access" if full_access else "workspace-write",
+              "code_mode": "code_mode_only",
               "passed": False, "shell_executions": 0, "successful_shell_executions": 0}
     started = time.monotonic()
     before = fetch(base, "/codex/diagnostics", timeout=10)
@@ -351,12 +371,9 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             "approval_policy": "never",
             "model_providers.qengine_local.supports_websockets": transport == "ws",
         }
+        overrides.update(permissions)
         if os.name == "nt":
-            # Fresh test CODEX_HOME has no Windows onboarding state. Select a
-            # supported restricted-token sandbox; never disable permissions.
-            if windows_sandbox != "default":
-                overrides["windows.sandbox"] = windows_sandbox
-            record["windows_sandbox"] = windows_sandbox
+            record["windows_sandbox"] = effective_windows_backend
         flags = [arg for key, value in overrides.items()
                  for arg in ("-c", key + "=" + json.dumps(value))]
         prompt = (
@@ -383,7 +400,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         record["harness_stage"] = "cli_execution"
         try:
             exit_code, events, stop = run_cli_bounded(
-                fixture_cli_args(codex, workspace, flags),
+                fixture_cli_args(codex, workspace, flags, full_access),
                 prompt, workspace, home, root, timeout,
                 monitor=monitor if native_patch and not scripted else None)
             items = [e["item"] for e in events if e.get("type") == "item.completed"]
@@ -649,7 +666,7 @@ def execute(args, base, codex, report, evidence=None):
                                args.max_requests if args.native_patch and not args.scripted else 0,
                                args.max_generated_tokens if args.native_patch and not args.scripted else 0,
                                evidence, args.host_details, args.keep_fixture, args.windows_sandbox,
-                               args.fixture_parent)
+                               args.fixture_parent, args.full_access)
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as ex:
                 row = {"transport": transport, "effort": args.effort, "trial": trial,
                        "passed": False, "failure_stage": "acceptance_harness_error", "diagnostics_delta": {}}
@@ -684,7 +701,9 @@ def main():
     p.add_argument("--host-details", action="store_true", help="Scripted only: include bounded raw host outputs (may contain local paths)")
     p.add_argument("--keep-fixture", action="store_true", help="Scripted only: retain disposable workspace and Codex logs locally")
     p.add_argument("--windows-sandbox", choices=("default", "unelevated", "elevated", "mxc"),
-                   default="unelevated", help="Windows disposable test profile only; does not change user settings")
+                   help="Windows restricted test backend (default: unelevated); does not change user settings")
+    p.add_argument("--full-access", action="store_true",
+                   help="Explicit scripted native-patch diagnostic only: request Codex danger-full-access; no live model")
     p.add_argument("--fixture-parent", type=Path,
                    help="Existing directory in which to create a fresh disposable fixture; default: system temp")
     p.add_argument("--report", type=Path, required=True)
@@ -693,6 +712,13 @@ def main():
     args = p.parse_args()
     if (args.host_details or args.keep_fixture) and not args.scripted:
         p.error("--host-details and --keep-fixture require --scripted")
+    try:
+        fixture_permission_settings(args.windows_sandbox, args.full_access, args.scripted, args.native_patch, os.name)
+    except ValueError as ex:
+        p.error(str(ex))
+    if args.full_access:
+        print("Explicit full-access diagnostic: only deterministic local CPU fixture calls; no live inference. "
+              "The Codex process is not filesystem-sandboxed.", file=sys.stderr, flush=True)
     if args.fixture_parent is not None:
         args.fixture_parent = args.fixture_parent.expanduser().resolve()
         if not args.fixture_parent.is_dir():
@@ -706,7 +732,8 @@ def main():
         p.error("Phase 1 acceptance targets Codex " + VERSION)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {"mode": "scripted_cpu" if args.scripted else "live_checkpoint",
-              "codex_version": version, "passed": False, "cases": []}
+              "codex_version": version, "passed": False, "cases": [],
+              "requested_sandbox": "danger-full-access" if args.full_access else "workspace-write"}
     try:
         if args.scripted:
             evidence = {}

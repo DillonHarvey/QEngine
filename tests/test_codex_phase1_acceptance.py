@@ -9,10 +9,27 @@ from unittest.mock import patch
 from codex_phase1_acceptance import (fixture, verify_edit, stress_patch, stress_payload, OLD, NEW,
                                      live_stop_reason, run_cli_bounded, file_state, host_result_signals,
                                      case_workspace, capture_scripted_host, apply_scripted_evidence,
-                                     fixture_cli_args, scripted_exec_source, preflight_code)
+                                     fixture_cli_args, fixture_permission_settings, scripted_exec_source, preflight_code)
 
 
 class FileEditAcceptanceTests(unittest.TestCase):
+    def test_full_access_is_explicit_scripted_native_only(self):
+        workspace = Path("workspace")
+        normal = fixture_cli_args("codex", workspace, [])
+        full = fixture_cli_args("codex", workspace, [], full_access=True)
+        self.assertEqual(normal[normal.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(full[full.index("--sandbox") + 1], "danger-full-access")
+        self.assertNotIn("--add-dir", full)
+        self.assertEqual(full[full.index("--cd") + 1], str(workspace))
+        self.assertEqual(fixture_permission_settings(None, False, False, True, "nt"),
+                         ({"windows.sandbox": "unelevated"}, "unelevated"))
+        self.assertEqual(fixture_permission_settings(None, True, True, True, "nt"), ({}, "not_requested"))
+        for scripted, native_patch in ((False, True), (True, False), (False, False)):
+            with self.assertRaises(ValueError):
+                fixture_permission_settings(None, True, scripted, native_patch, "nt")
+        with self.assertRaises(ValueError):
+            fixture_permission_settings("unelevated", True, True, True, "nt")
+
     def test_explicit_workspace_scope_and_read_probe(self):
         with tempfile.TemporaryDirectory() as parent:
             with case_workspace({}, parent=parent) as tmp:
