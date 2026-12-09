@@ -158,6 +158,7 @@ class CompletionTests(unittest.TestCase):
             return r
         reqs, reply = self.run_case([nonstream], streaming=False)
         self.assertEqual(len(reqs), 1)
+        self.assertEqual(reply.status_code, 400)
         self.assertEqual(reply.json()["error"]["code"], "context_length_exceeded")
 
     def test_native_output_limit_remains_standard_incomplete(self):

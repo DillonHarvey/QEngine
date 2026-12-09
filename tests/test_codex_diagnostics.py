@@ -217,6 +217,24 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(row["transport_delivered"])
         self.assertNotIn("private", json.dumps(stats))
 
+    def test_live_budget_capacity_and_dashboard_snapshot(self):
+        metrics = CodexDiagnostics()
+        ledger = metrics.budget
+        with patch.dict("os.environ", QE_CODEX_BUDGET_TRACE="0"):
+            ledger.begin("r", {"max_output_tokens": 20}, {}, None, "xhigh", 20, False)
+            index = ledger.start_attempt("r", 20, None)
+            ledger.native_progress("r", index, 7, {"output_limit": 12, "context_room": 12,
+                                                   "thinking_budget": 8}, 5)
+            active = metrics.snapshot()["active_budget_requests"][0]
+            self.assertEqual(active["remaining_output_tokens"], 13)
+            self.assertEqual(active["remaining_generation_capacity"], 5)
+            self.assertEqual(active["remaining_thinking_tokens"], 3)
+            self.assertNotIn("active_budget_requests", metrics.snapshot(include_budget=False))
+            ledger.end("r", False)
+            row = ledger.snapshot()["recent_budget_requests"][0]
+            self.assertIsNone(row["remaining_generation_capacity"])
+            self.assertEqual(row["attempts"][0]["native_generated_so_far"], 7)
+
     def test_budget_ledger_disconnect_and_bounded_history(self):
         ledger = BudgetLedger()
         with patch.dict("os.environ", QE_CODEX_BUDGET_TRACE="0"):

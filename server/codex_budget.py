@@ -49,7 +49,7 @@ def native_stop(usage, finish):
     if isinstance(guard, str) and guard in RETRYABLE_STOPS:
         return guard
     return "unclassified_length" if finish == "length" else (
-        finish if finish in NATIVE_STOPS else "unknown")
+        finish if isinstance(finish, str) and finish in NATIVE_STOPS else "unknown")
 
 
 def _count(value):
@@ -59,7 +59,7 @@ def _count(value):
 def _hash(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 1024:
         return None
-    return hashlib.sha256(value.encode()).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def correlation(body, headers, scope):
@@ -131,8 +131,11 @@ class BudgetLedger:
     def _log(event, row):
         if os.environ.get("QE_CODEX_BUDGET_TRACE", "1") != "0":
             # Only bounded identifiers, numeric counters and controlled enums.
-            print("[codex-budget] " + json.dumps(dict(row, event=event),
-                                                    separators=(",", ":")), flush=True)
+            try:
+                print("[codex-budget] " + json.dumps(dict(row, event=event),
+                                                        separators=(",", ":")), flush=True)
+            except OSError:
+                pass  # diagnostic output must never fail generation
 
     def begin(self, rid, body, headers, scope, effort, limit, greeting):
         options = body.get("reasoning") or {}
@@ -146,6 +149,7 @@ class BudgetLedger:
                    requested_thinking_budget=explicit_think if type(explicit_think) is int else None,
                    preset_thinking_budget=reasoning_limit(effort, greeting),
                    remaining_output_tokens=limit, remaining_thinking_tokens=None,
+                   remaining_generation_capacity=None,
                    attempts=[], response_status="in_progress", termination_reason=None,
                    complete_tool_calls=0)
         with self.lock:
@@ -160,6 +164,30 @@ class BudgetLedger:
                                             retry_thinking_limit=thinking_cap,
                                             generated_tokens=None, validated_calls=0))
                 row["remaining_output_tokens"] = limit
+                row["remaining_generation_capacity"] = None
+                return len(row["attempts"]) - 1
+        return None
+
+    def native_progress(self, rid, index, generated, details, reasoning_tokens):
+        """Sample scheduler progress, never persist or replay generated text."""
+        with self.lock:
+            row = self.active.get(rid)
+            if row is None or index is None or index != len(row["attempts"]) - 1:
+                return
+            attempt = row["attempts"][index]
+            if attempt["generated_tokens"] is not None:
+                return  # authoritative adapter usage was already received
+            native = safe_native_details({"qe_generation": details})
+            capacity = native.get("output_limit")
+            available = max(0, capacity - generated) if capacity is not None else None
+            attempt.update(native, native_generated_so_far=generated,
+                           native_reasoning_so_far=reasoning_tokens,
+                           remaining_generation_capacity=available)
+            row["remaining_generation_capacity"] = available
+            row["remaining_output_tokens"] = max(0, attempt["requested_output_limit"] - generated)
+            cap = native.get("thinking_budget")
+            row["remaining_thinking_tokens"] = (max(0, cap - reasoning_tokens)
+                                                if cap is not None and reasoning_tokens is not None else None)
 
     def observe(self, rid, index, usage, finish, remaining, thinking_remaining, parsed_calls=0):
         with self.lock:
@@ -168,7 +196,11 @@ class BudgetLedger:
                 return
             generated = _count(usage.get("completion_tokens"))
             attempt = row["attempts"][index]
-            attempt.update(safe_native_details(usage), generated_tokens=generated,
+            native = safe_native_details(usage)
+            cap = native.get("output_limit")
+            capacity = max(0, cap - generated) if cap is not None and generated is not None else None
+            attempt.update(native, generated_tokens=generated,
+                           remaining_generation_capacity=capacity,
                            prompt_tokens=_count(usage.get("prompt_tokens")),
                            reasoning_tokens=_count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")),
                            tool_tokens=_count(usage.get("qe_tool_tokens")),
@@ -177,6 +209,7 @@ class BudgetLedger:
                            remaining_thinking_tokens=thinking_remaining)
             row["remaining_output_tokens"] = attempt["remaining_output_tokens"]
             row["remaining_thinking_tokens"] = thinking_remaining
+            row["remaining_generation_capacity"] = capacity
 
     def validate(self, rid, index, count=0, error=None):
         with self.lock:
@@ -190,11 +223,13 @@ class BudgetLedger:
             if row is not None:
                 row.update(response_status=status, termination_reason=reason, complete_tool_calls=calls)
 
-    def reject(self, rid, status):
+    def reject(self, rid, status, code=None):
         with self.lock:
             row = self.active.get(rid)
             if row is not None:
                 row["backend_http_status"] = status
+                if code in ("context_length_exceeded", "model_not_found", "invalid_request_error"):
+                    row["backend_error_code"] = code
 
     def end(self, rid, delivered, http_status=None):
         with self.lock:
@@ -204,11 +239,13 @@ class BudgetLedger:
             row.update(transport_delivered=delivered, http_status=http_status, ended_ns=time.time_ns())
             if row["response_status"] == "in_progress":
                 row.update(response_status="failed" if delivered else "cancelled",
-                           termination_reason="http_rejected" if delivered else "transport_interrupted")
+                           termination_reason=(row.get("backend_error_code") or "http_rejected")
+                           if delivered else "transport_interrupted")
             if row["attempts"] and row["attempts"][-1]["generated_tokens"] is None:
                 # A disconnect or setup failure may prevent final native usage.
                 row["remaining_output_tokens"] = None
                 row["remaining_thinking_tokens"] = None
+                row["remaining_generation_capacity"] = None
             self.recent.append(row)
             self._log("end", row)
 

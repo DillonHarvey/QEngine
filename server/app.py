@@ -1557,7 +1557,7 @@ class Generator:
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
                          steering=self.steer_stats(), version=version, build=build,
-                         token_cache=token_cache, codex=self.codex_metrics.snapshot())
+                         token_cache=token_cache, codex=self.codex_metrics.snapshot(include_budget=False))
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -3552,6 +3552,33 @@ class Job:
                 self.codex_guard_reason = "forced_close_failed"
         if self.tcb is not None and not self.finished:
             self.tcb_after(len(pending))
+        if self.p.get("codex_budget_id") and (self.finished or self.n - getattr(self, "codex_budget_reported", -256) >= 256):
+            self.report_codex_budget()
+
+    def codex_generation_details(self):
+        from codex_budget import native_stop_reason
+        room = max(0, self.gen.engine.slots[self.slot] - len(self.ids) - 8)
+        requested = self.p.get("max_tokens")
+        tc = getattr(self, "tc", None)
+        return dict(output_limit=min(requested, room) if requested is not None else room,
+                    context_room=room,
+                    thinking_budget=tc.budget if tc is not None else (None if self.p.get("thinking") else 0),
+                    thinking_budget_source=tc.src if tc is not None else (
+                        "unavailable" if self.p.get("thinking") else "disabled"),
+                    thinking_close_reason=tc.forced if tc is not None else None,
+                    stop_reason=native_stop_reason(self.finish, self.n, requested, room,
+                                                   getattr(self, "codex_guard_reason", None),
+                                                   cancelled=self.cancelled(), shutdown=getattr(self, "shut", False)))
+
+    def report_codex_budget(self):
+        # At most one shared-lock update per 256 accepted tokens (plus finish).
+        metrics = getattr(self.gen, "codex_metrics", None)
+        if metrics is not None:
+            self.codex_budget_reported = self.n
+            tc = getattr(self, "tc", None)
+            metrics.budget.native_progress(self.p["codex_budget_id"], self.p.get("codex_budget_attempt"),
+                                           self.n_out(), self.codex_generation_details(),
+                                           tc.n if tc is not None else (None if self.p.get("thinking") else 0))
 
     def tcb_feed(self, pending):
         """[q4-tc-batch] Advance the host-tracked tool_choice automaton by a step's tokens: (tokens kept, ended). The
@@ -3862,21 +3889,10 @@ class Job:
             if self.p.get("codex_response") and getattr(self, "det", None) is not None:
                 if getattr(self, "codex_guard_reason", None):
                     self.stats["qe_generation_guard"] = self.codex_guard_reason
-                from codex_budget import native_stop_reason
                 from codex_diagnostics import tool_token_count
-                room = max(0, self.gen.engine.slots[self.slot] - len(self.ids) - 8)
-                requested = self.p.get("max_tokens")
-                tc = getattr(self, "tc", None)
-                self.stats["qe_generation"] = dict(
-                    output_limit=min(requested, room) if requested is not None else room,
-                    context_room=room,
-                    thinking_budget=tc.budget if tc is not None else (None if self.p.get("thinking") else 0),
-                    thinking_budget_source=tc.src if tc is not None else (
-                        "unavailable" if self.p.get("thinking") else "disabled"),
-                    thinking_close_reason=tc.forced if tc is not None else None,
-                    stop_reason=native_stop_reason(self.finish, self.n, requested, room,
-                                                   getattr(self, "codex_guard_reason", None),
-                                                   cancelled=self.cancelled(), shutdown=getattr(self, "shut", False)))
+                self.stats["qe_generation"] = self.codex_generation_details()
+                if self.p.get("codex_budget_id") and getattr(self, "codex_budget_reported", -1) != self.n:
+                    self.report_codex_budget()
                 token = self.gen.tok.token_to_id
                 self.stats["qe_tool_tokens"] = tool_token_count(
                     self.det.ids, token("<tool_call>"), token("</tool_call>"), token("<think>"),
@@ -4853,12 +4869,16 @@ def build_app(gen: Generator, args):
         t_pr1 = time.time()
         if is_codex and getattr(gen, "codex_metrics", None) is not None:
             gen.codex_metrics.add(prompt_build_calls=1, prompt_build_ns=time.perf_counter_ns() - prompt_start)
-        if gen.too_long(ids):
+        # Codex needs at least one reply token beyond the native slot safety margin.
+        codex_context_full = is_codex and len(ids) > max(gen.engine.slots) - 9
+        if gen.too_long(ids) or codex_context_full:
             # OpenAI's wording: harnesses detect an overlong prompt by it (verifiers / AutomationBench end the rollout
             # cleanly and score it instead of aborting it, LiteLLM raises ContextWindowExceededError)
             cap = max(gen.engine.slots) - gen.args.mtp_k - 2
-            return JSONResponse({"error": {"message": f"This model's maximum context length is {cap} tokens. However, "
-                                                      f"your messages resulted in {len(ids)} tokens ({gen.too_long(ids)}).",
+            if is_codex:
+                cap = min(cap, max(gen.engine.slots) - 9)
+            return JSONResponse({"error": {"message": f"This model's maximum input length is {cap} tokens. However, "
+                                                      f"your messages resulted in {len(ids)} tokens.",
                                            "type": "invalid_request_error",
                                            "code": "context_length_exceeded"}}, status_code=400)
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
@@ -4904,6 +4924,8 @@ def build_app(gen: Generator, args):
             params["grammar"] = Constraint(matcher, gen.eos)
         if getattr(req, "qe_codex_response", False):
             params["codex_response"] = True
+            params["codex_budget_id"] = req.scope.get("qe_codex_budget_id")
+            params["codex_budget_attempt"] = req.scope.get("qe_codex_budget_attempt")
         if getattr(req, "qe_codex_auxiliary", False):
             params["codex_auxiliary"] = True
         if logprobs is not None:

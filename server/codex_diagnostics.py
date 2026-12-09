@@ -117,13 +117,13 @@ class CodexDiagnostics:
         with self.lock:
             self.totals.update(counts)
 
-    def snapshot(self):
+    def snapshot(self, *, include_budget=True):
         with self.lock:
             retried = self.totals["retried_tool_turns"]
             return dict(self.totals, **self.latest, active_identified_sessions=len(self.active_sessions),
                         tool_recovery_rate=self.totals["recovered_tool_turns"] / retried if retried else None,
                         launched_at=self.launched_at, instance_id=self.instance_id, **self.capabilities,
-                        **self.budget.snapshot())
+                        **(self.budget.snapshot() if include_budget else {}))
 
 
 def merge_snapshots(rows, expected):

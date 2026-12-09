@@ -707,11 +707,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     payload["messages"].append({"role": "developer", "content": correction})
                 return payload
         async def generate():
-            metrics.budget.start_attempt(rid, remaining, retry_thinking_cap)
+            req.scope["qe_codex_budget_attempt"] = metrics.budget.start_attempt(rid, remaining, retry_thinking_cap)
             try:
                 generated = await chat(TranslatedRequest(req.scope, req.receive))
                 if isinstance(generated, JSONResponse):
-                    metrics.budget.reject(rid, generated.status_code)
+                    code = None
+                    try:
+                        err = json.loads(generated.body).get("error") or {}
+                        code = err.get("code")
+                    except (ValueError, AttributeError, TypeError):
+                        pass
+                    metrics.budget.reject(rid, generated.status_code, code)
                 return generated
             except Exception as ex:
                 log.warning("Codex generation failed to start (%s)", type(ex).__name__)
@@ -959,7 +965,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         result = await generate()
                         continue
                     failure = failed(ex, u)
-                    return JSONResponse({"error": {**failure["error"], "type": "server_error"}}, status_code=502)
+                    context_error = ex.code == "context_length_exceeded"
+                    return JSONResponse({"error": {**failure["error"],
+                        "type": "invalid_request_error" if context_error else "server_error"}},
+                        status_code=400 if context_error else 502)
                 if calls:
                     msg["tool_calls"] = calls
                 else:

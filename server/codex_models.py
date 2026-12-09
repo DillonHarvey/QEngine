@@ -35,7 +35,8 @@ BASE_INSTRUCTIONS = (
     "Check each tool result, validate completed sections, and avoid one enormous tool payload or speculative rewrite. "
     "After interruption, inspect existing files and confirmed tool results, then continue from the last successful write. "
     "Return a concise handover naming changed files, checks, remaining work and blockers. "
-    "As coordinator, use confirmed worker handovers and resume incomplete assigned work through Codex before duplicating it."
+    "As coordinator, use confirmed worker handovers and resume incomplete assigned work through Codex before duplicating it. "
+    "If a worker repeatedly fails for the same reason, narrow or reassign only the unfinished part instead of restarting successful work."
 )
 
 

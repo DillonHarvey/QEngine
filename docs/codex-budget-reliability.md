@@ -14,10 +14,15 @@ where available, explicit client output limit, resolved preset limit, and
 per-attempt native context room, effective output limit, actual thinking cap
 and source, generated/remaining tokens, forced thinking close reason, stop
 reason, parsed/validated calls, final status and local transport delivery.
+Active native progress is sampled every 256 accepted tokens (and on finish),
+with remaining_generation_capacity distinct from the request output budget.
+The ordinary dashboard statistics omit detailed request records to avoid
+shipping the entire ledger on every poll.
 The [codex-budget] begin/end JSON log lines are enabled by default; set
 QE_CODEX_BUDGET_TRACE=0 to silence them, not to disable in-memory measurement.
 No prompt, file contents, tool arguments or raw client identities are logged.
-Unknown native usage after a disconnect is null, not zero. Replica delivery
+Unknown final usage after a disconnect is null, not zero; the last sampled
+native_generated_so_far remains available as a lower-bound observation. Replica delivery
 means delivery to the router, not proof the end client received the frame.
 A legacy backend without native stop metadata reports unclassified_length.
 
