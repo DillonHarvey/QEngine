@@ -54,6 +54,18 @@ jobs:
           /tmp/kv_hybrid_unit
           g++ -std=c++20 -O2 -pthread -Isrc tests/host_budget_unit.cpp -o /tmp/host_budget_unit
           /tmp/host_budget_unit
+      - name: Test native Windows prefix reuse, hybrid planning and KV archives
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "QE_VS=%%v"
+          call "%QE_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\repeat_prefix_unit.cpp /Fe:repeat_prefix_unit.exe || exit /b 1
+          repeat_prefix_unit.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\kv_hybrid_unit.cpp /Fe:kv_hybrid_unit.exe || exit /b 1
+          kv_hybrid_unit.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /utf-8 /Zc:preprocessor /Zc:__cplusplus /Isrc /Isrc\compat\win /FIsrc\compat\win\qe_win_compat.h tests\kv_disk_unit.cpp src\compat\win\qe_posix_win.cpp /Fe:kv_disk_unit.exe /link psapi.lib || exit /b 1
+          kv_disk_unit.exe
   interoperability:
     strategy:
       fail-fast: false

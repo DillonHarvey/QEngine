@@ -3,12 +3,16 @@
 #include "flash/kv_disk.h"
 #include "flash/kv_shared_store.h"
 
+#include <filesystem>
+#ifndef _WIN32
 #include <signal.h>
+#include <sys/resource.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/resource.h>
 
 using namespace kvd;
+namespace fs = std::filesystem;
 static int fails = 0;
 #define EXPECT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
@@ -43,11 +47,11 @@ static void patch(const std::string& p, long off, char xr) {
 static bool exists(const std::string& p) { struct stat s; return stat(p.c_str(), &s) == 0; }
 
 int main() {
-    char tmpl[] = "/tmp/kv_disk_XXXXXX";
     const char* base = getenv("KV_DISK_TEST_DIR");
-    std::string dir;
-    if (base) { std::string t = std::string(base) + "/kv_disk_XXXXXX"; std::vector<char> b(t.begin(), t.end()); b.push_back(0); dir = mkdtemp(b.data()); }
-    else dir = mkdtemp(tmpl);
+    const auto root = base ? fs::path(base) : fs::temp_directory_path();
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string dir = (root / ("kv_disk_" + std::to_string(getpid()) + "_" + std::to_string(nonce))).string();
+    if (!fs::create_directory(dir)) return 1;
     std::vector<std::vector<char>> d = {bytes(1 << 20, 1), bytes((1 << 20) + 7, 2), bytes(4097, 3), bytes(33, 4)};
     const std::string p = dir + "/a.qfk";
 
@@ -99,16 +103,15 @@ int main() {
     {   // truncated anywhere: refused, also in the header and at the last byte
         const std::string q = dir + "/t.qfk";
         for (off_t cut : {(off_t)0, (off_t)7, (off_t)8, (off_t)11, (off_t)40, (off_t)200, full / 2, full - 1}) {
-            std::string c = "cp " + p + " " + q;
-            EXPECT(system(c.c_str()) == 0);
-            EXPECT(truncate(q.c_str(), cut) == 0);
+            fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+            fs::resize_file(q, cut);
             Meta m;
             const Read v = read_header(q, "fp-a", m);
             EXPECT(cut < 8 ? v == RD_NOT_OURS : v == RD_BAD);
         }
         // a longer file too
-        std::string c = "cp " + p + " " + q + " && echo x >> " + q;
-        EXPECT(system(c.c_str()) == 0);
+        fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+        fs::resize_file(q, full + 1);
         Meta m;
         EXPECT(read_header(q, "fp-a", m) == RD_BAD);
         // not our magic
@@ -122,14 +125,12 @@ int main() {
         Meta m0;
         read_header(p, "fp-a", m0);
         for (long off : {12L, 20L, (long)m0.data_off - 30, (long)m0.data_off - 1}) {
-            std::string c = "cp " + p + " " + q;
-            EXPECT(system(c.c_str()) == 0);
+            fs::copy_file(p, q, fs::copy_options::overwrite_existing);
             patch(q, off, 4);
             Meta m;
             EXPECT(read_header(q, "fp-a", m) == RD_BAD);
         }
-        std::string c = "cp " + p + " " + q;
-        EXPECT(system(c.c_str()) == 0);
+        fs::copy_file(p, q, fs::copy_options::overwrite_existing);
         patch(q, full - 1, 1);
         Meta m;
         EXPECT(read_header(q, "fp-a", m) == RD_OK);
@@ -141,6 +142,7 @@ int main() {
         unlink(q.c_str());
     }
     {   // disk full on a real descriptor; a file size limit mid-write: failure, no file and no .part left
+#ifndef _WIN32
         const int fd = open("/dev/full", O_WRONLY);
         if (fd >= 0) {
             errno = 0;
@@ -160,10 +162,11 @@ int main() {
         EXPECT(!write_file(j, nullptr, err));
         EXPECT(err != 0 && !exists(q) && !exists(q + ".part"));
         setrlimit(RLIMIT_FSIZE, &old);
+#endif
         // an unwritable place
         Job j2 = make_job(dir + "/no/such/dir/x.qfk", d);
-        err = 0;
-        EXPECT(!write_file(j2, nullptr, err) && err == ENOENT);
+        int missing_err = 0;
+        EXPECT(!write_file(j2, nullptr, missing_err) && missing_err == ENOENT);
     }
     {   // the writer: a queued job of the same conversation is replaced, the result says so; the held blobs are listed
         // (a big first job keeps the writer busy while the others are pushed)
@@ -380,8 +383,7 @@ int main() {
         EXPECT(read_archive_blob(b, fd, mb, 0, 0, got.data()) && got == d[0]);
         close(fd);
     }
-    std::string rm = "rm -rf " + dir;
-    EXPECT(system(rm.c_str()) == 0);
+    EXPECT(fs::remove_all(dir) > 0);
     printf(fails ? "kv_disk_unit: %d FAILED\n" : "kv_disk_unit: ok\n", fails);
     return fails ? 1 : 0;
 }
