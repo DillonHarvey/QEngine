@@ -4717,6 +4717,11 @@ def build_app(gen: Generator, args):
         from codex_profile import install_local_windows_profile
         install_local_windows_profile(catalog, args.host, args.port)
 
+    @app.get("/v1/codex/performance")
+    async def codex_performance():
+        return {"replicas_expected": 1, "replicas_reporting": 1,
+                "workers": [gen.metrics.performance_snapshot()]}
+
     @app.get("/v1/codex/models")
     async def codex_models():
         return catalog

@@ -300,7 +300,7 @@ def merge_call_delta(calls, delta):
             call["function"][key] += value
     return call
 
-async def generate_reasoning_summary(chat, req, body, model_name, reasoning, answer, calls):
+async def generate_reasoning_summary(chat, req, body, model_name, reasoning, answer, calls, metrics=None):
     """Generate a separate concise explanation, never relabel raw reasoning as a summary."""
     options = body.get("reasoning") or {}
     mode = options.get("summary", options.get("generate_summary", "auto"))
@@ -319,10 +319,18 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
         qe_codex_auxiliary = True
         async def json(self):
             return payload
+    started = time.perf_counter_ns()
+    if metrics is not None:
+        metrics.add(summary_inference_calls=1)
     try:
         result = await chat(SummaryRequest(req.scope, req.receive))
         if isinstance(result, JSONResponse) or isinstance(result, StreamingResponse):
             return None
+        if metrics is not None:
+            usage = result.get("usage") or {}
+            metrics.add(summary_inference_input_tokens=usage.get("prompt_tokens", 0),
+                        summary_inference_cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+                        summary_inference_output_tokens=usage.get("completion_tokens", 0))
         choice = result["choices"][0]
         text = choice["message"].get("content")
         if not isinstance(text, str) or not text.strip() or choice.get("finish_reason") != "stop":
@@ -332,6 +340,9 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
     except Exception:
         log.warning("Reasoning summary generation failed", exc_info=True)
         return None
+    finally:
+        if metrics is not None:
+            metrics.add(summary_inference_ns=time.perf_counter_ns() - started)
 
 def install_responses(app, chat, model_name, cache_dir=None, models=None, diagnostics=None,
                       *, model_aliases=None, default_effort=None, resolve_effort=None, native_prefill=False):
@@ -508,6 +519,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
 
     @app.post("/v1/responses/compact")
     async def compact(req: Request):
+        summaries.notify_foreground()
         try:
             body = await req.json()
             unavailable = check_model(body)
@@ -532,7 +544,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         class CompactRequest(Request):
             async def json(self):
                 return prompt
-        result = await chat(CompactRequest(req.scope, req.receive))
+        metrics.add(active_compactions=1)
+        try:
+            result = await chat(CompactRequest(req.scope, req.receive))
+        finally:
+            metrics.add(active_compactions=-1)
         if isinstance(result, JSONResponse):
             return result
         choice = result["choices"][0]
@@ -560,6 +576,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
 
     @app.post("/v1/responses")
     async def responses(req: Request):
+        summaries.notify_foreground()
         native_events = req.scope.get("qe_ws_native_events", False)
         prepare_start = time.perf_counter_ns()
         try:
@@ -642,7 +659,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             # native engines commit the penultimate row without decoding.
             rows = cached = 0
             if native_prefill:
-                result = await generate()
+                metrics.add(websocket_active_warmups=1)
+                try:
+                    result = await generate()
+                finally:
+                    metrics.add(websocket_active_warmups=-1)
                 if isinstance(result, JSONResponse):
                     metrics.add(websocket_gpu_warmup_errors=1)
                     return result
@@ -697,10 +718,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     async def enrich():
                         request = Request(summary_scope, no_disconnect)
                         return await generate_reasoning_summary(chat, request, summary_body, model_name,
-                                                                summary_reasoning, summary_answer, summary_calls)
+                                                                summary_reasoning, summary_answer, summary_calls, metrics)
                     summaries.submit(rid, owner, enrich)
                 return tool_progress(calls)
-            return await generate_reasoning_summary(chat, req, body, model_name, reasoning, answer, calls)
+            started = time.perf_counter_ns()
+            try:
+                return await generate_reasoning_summary(chat, req, body, model_name, reasoning, answer, calls, metrics)
+            finally:
+                metrics.add(summary_blocking_calls=1, summary_blocking_ns=time.perf_counter_ns() - started)
 
         def call_item(call):
             f = call["function"]

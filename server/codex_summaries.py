@@ -33,6 +33,13 @@ class SummaryQueue:
         self.results = OrderedDict()
         self.seat = asyncio.Semaphore(1)
         self.closed = False
+        self.foreground_changed = asyncio.Event()
+        self.quiet_s = 0.75
+
+    def notify_foreground(self):
+        """Interrupt optional background inference when foreground work arrives."""
+        self.foreground_changed.set()
+        self.foreground_changed = asyncio.Event()
 
     def submit(self, rid, owner, work):
         if self.closed or len(self.tasks) >= 16:
@@ -44,26 +51,50 @@ class SummaryQueue:
         async def run():
             try:
                 async with self.seat:
-                    # Start optional inference only when foreground API requests
-                    # have drained. It must not delay response.completed.
-                    while self.metrics.snapshot()["active_requests"]:
-                        if time.monotonic() >= deadline:
-                            self.metrics.add(summary_jobs_dropped=1)
-                            return
-                        await asyncio.sleep(.25)
+                    idle_since = None
+                    observed = self.foreground_changed
+                    while time.monotonic() < deadline:
+                        stats = self.metrics.snapshot()
+                        if (stats["active_requests"] or stats.get("websocket_active_warmups", 0)
+                                or stats.get("active_compactions", 0)
+                                or observed is not self.foreground_changed):
+                            idle_since = None
+                            observed = self.foreground_changed
+                        else:
+                            idle_since = idle_since or time.monotonic()
+                            if time.monotonic() - idle_since >= self.quiet_s:
+                                break
+                        await asyncio.sleep(.1)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self.metrics.add(summary_jobs_dropped=1)
                         return
-                    item = await asyncio.wait_for(work(), timeout=min(20, remaining))
-                    if item:
-                        self.results[rid] = (owner, item, time.monotonic() + 600)
-                        self.results.move_to_end(rid)
-                        while len(self.results) > 128:
-                            self.results.popitem(last=False)
-                        self.metrics.add(summary_jobs_completed=1)
-                    else:
-                        self.metrics.add(summary_jobs_dropped=1)
+                    # A tool may finish while the background job is decoding.
+                    # Cancel rather than stealing a decode slot from its next turn.
+                    self.metrics.add(summary_jobs_started=1)
+                    work_task = asyncio.create_task(work())
+                    wake = asyncio.create_task(self.foreground_changed.wait())
+                    try:
+                        done, _ = await asyncio.wait((work_task, wake),
+                            timeout=min(20, remaining), return_when=asyncio.FIRST_COMPLETED)
+                        if work_task in done:
+                            item = work_task.result()
+                            if item:
+                                self.results[rid] = (owner, item, time.monotonic() + 600)
+                                self.results.move_to_end(rid)
+                                while len(self.results) > 128:
+                                    self.results.popitem(last=False)
+                                self.metrics.add(summary_jobs_completed=1)
+                            else:
+                                self.metrics.add(summary_jobs_dropped=1)
+                        else:
+                            self.metrics.add(summary_jobs_dropped=1,
+                                             summary_jobs_preempted=int(wake in done))
+                    finally:
+                        for task in (work_task, wake):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(work_task, wake, return_exceptions=True)
             except Exception:
                 self.metrics.add(summary_jobs_dropped=1)
 

@@ -51,6 +51,9 @@ COUNTERS = (
     "prompt_build_calls", "prompt_build_ns", "prompt_encode_calls", "prompt_encode_ns",
     "prompt_prefix_hits", "prompt_prefix_tokens", "prompt_ram_segment_tokens",
     "prompt_disk_segment_tokens", "prompt_generated_segment_tokens", "prompt_new_tokenized_tokens",
+    "summary_jobs_started", "summary_jobs_preempted", "summary_inference_calls", "summary_inference_ns",
+    "summary_inference_input_tokens", "summary_inference_cached_tokens", "summary_inference_output_tokens",
+    "summary_blocking_calls", "summary_blocking_ns", "websocket_active_warmups", "active_compactions",
 )
 
 

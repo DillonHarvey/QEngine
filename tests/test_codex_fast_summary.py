@@ -82,5 +82,57 @@ class FastSummaryTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/responses/"+response["id"],headers=h).json()["output"],response["output"])
 
 
+class SummaryPriorityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_foreground_preempts_background_summary(self):
+        from codex_diagnostics import CodexDiagnostics
+        from codex_summaries import SummaryQueue
+        metrics = CodexDiagnostics()
+        queue = SummaryQueue(metrics)
+        queue.quiet_s = .05
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def work():
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cancelled.set()
+
+        try:
+            queue.submit("resp_1", "owner", work)
+            await asyncio.wait_for(started.wait(), 2)
+            queue.notify_foreground()
+            await asyncio.wait_for(cancelled.wait(), 2)
+            self.assertEqual(metrics.snapshot()["summary_jobs_preempted"], 1)
+            self.assertEqual(metrics.snapshot()["summary_jobs_completed"], 0)
+            self.assertIsNone(queue.get("resp_1", "owner"))
+        finally:
+            await queue.close()
+
+    async def test_busy_foreground_defers_background_summary(self):
+        from codex_diagnostics import CodexDiagnostics
+        from codex_summaries import SummaryQueue
+        metrics = CodexDiagnostics()
+        queue = SummaryQueue(metrics)
+        queue.quiet_s = .05
+        started = asyncio.Event()
+
+        async def work():
+            started.set()
+            return {"type": "reasoning"}
+
+        try:
+            metrics.add(active_requests=1)
+            queue.submit("resp_2", "owner", work)
+            await asyncio.sleep(.25)
+            self.assertFalse(started.is_set())
+            metrics.add(active_requests=-1)
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.gather(*tuple(queue.tasks))
+            self.assertEqual(metrics.snapshot()["summary_jobs_completed"], 1)
+        finally:
+            await queue.close()
+
+
 if __name__ == "__main__":
     unittest.main()

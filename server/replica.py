@@ -798,6 +798,14 @@ def build_router_app(rt: Router):
             return JSONResponse({"status": "loading"}, status_code=503)
         return merge_snapshots(rows, rt.n)
 
+    @app.get("/v1/codex/performance")
+    async def codex_performance():
+        outs = await read_replicas("/v1/codex/performance")
+        workers = [worker for out in outs for worker in out.get("workers", [])]
+        if not workers:
+            return JSONResponse({"status": "loading"}, status_code=503)
+        return {"replicas_expected": rt.n, "replicas_reporting": len(workers), "workers": workers}
+
     @app.get("/v1/codex/models")
     async def codex_models():
         from codex_models import merge_replica_catalogs

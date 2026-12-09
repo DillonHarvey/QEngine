@@ -245,6 +245,34 @@ class Metrics:
             x.pop(k, None)
         return x
 
+    def performance_snapshot(self):
+        """Cheap numeric-only sampling; no prompt content, conversation IDs or history."""
+        now = time.time()
+        with self.lock:
+            engine = self.engine or {}
+            slots = engine.get("slots") or []
+            pool = engine.get("kv_tiers") or {}
+            return {
+                "session_started": self.t0,
+                "session": {k: self.session[k] for k in COUNTERS if k != "uptime_s"},
+                "queued": sum(j["state"] == "queued" for j in self.jobs.values()),
+                "prefilling": sum(j["state"] == "prefill" for j in self.jobs.values()),
+                "decoding": sum(j["state"] == "decode" for j in self.jobs.values()),
+                "decode_tok_s_1": self._rate(1, now),
+                "decode_tok_s_10": self._rate(10, now),
+                "kv_pool_tokens": engine.get("pool_tokens", 0),
+                "kv_used_tokens": sum(max(0, s.get("pos", 0)) for s in slots if not s.get("paused")),
+                "kv_vram_used_tokens": pool.get("vram_used_tokens", 0),
+                "kv_ram_used_tokens": pool.get("ram_used_tokens", 0),
+                "retained_slots": engine.get("retained_slots", 0),
+                "active_slots": sum(bool(s.get("active")) for s in slots),
+                "paused_slots": sum(bool(s.get("paused")) for s in slots),
+                "total_slots": len(slots),
+                "engine_events": dict(engine.get("events") or {}),
+                "archives": dict(engine.get("archives") or {}),
+                "gpus": [dict(g) for g in self.gpus],
+            }
+
     def snapshot(self):
         now = time.time()
         with self.lock:

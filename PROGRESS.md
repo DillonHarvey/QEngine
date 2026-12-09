@@ -156,3 +156,7 @@ corrected branch requires a fresh CI run and actual GPU acceptance.
 ### Sustained Codex performance — CPU hot path
 
 Added a bounded connection-local rendered-prefix memo after authoritative template rendering. It validates exact text, atomic boundary, tokenizer/marker identity and segment-cache epoch before copying token IDs; changes or eviction use normal encoding. Marker protection now memoizes exact long strings. Native WebSocket requests use the already decoded frame directly instead of re-serializing it; ephemeral history accounting avoids encoding accumulated transcripts on every tool turn. Diagnostics measure CPU prompt construction/encoding, prefix-token reuse, segment sources, request preparation and history saves separately from actual GPU KV hits. Added CPU regression coverage. The supplied 4K, 32K and 128K live results passed 13/13 warmups (one remaining input row, matching greedy replay, 39 retention grants); these precede this change and do not establish a CPU optimization speedup.
+
+### Summary scheduling and engine telemetry
+
+Stored background enrichment waits for a quiet foreground interval and is cancelled when a new Responses request arrives. Automatic ephemeral tool turns keep the immediate validated action summary. Added independent timings and token counters for model-generated summaries and blocking summaries. Numeric-only /v1/codex/performance reports per-worker scheduler, KV, eviction and GPU counters; the router gathers ready worker snapshots. No model/slot policy is changed by sampling telemetry.
