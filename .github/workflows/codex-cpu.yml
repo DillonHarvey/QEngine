@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -16,12 +17,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install fastapi httpx tomlkit==0.13.3
+      - run: python -m pip install fastapi httpx uvicorn Jinja2 numpy tokenizers==0.22.2 llguidance==1.9.1 tomlkit==0.13.3 jsonschema==4.26.0
       - run: python -m compileall -q server
       - run: python tests/test_codex_adapter.py -v
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v
+      - run: python tests/test_qwen_code_mode_native.py -v
+      - run: python tests/test_codex_native_protocol.py -v
+      - run: python tests/test_codex_diagnostics.py -v
+      - run: python tests/test_codex_replica_protocol.py -v
+      - run: python tests/test_toolcall_parse.py
       - run: python tests/test_cache_routing.py -v
       - name: Test native repeat-prefix policy
         if: runner.os == 'Linux'
@@ -40,3 +46,32 @@ jobs:
           /tmp/kv_hybrid_unit
           g++ -std=c++20 -O2 -pthread -Isrc tests/host_budget_unit.cpp -o /tmp/host_budget_unit
           /tmp/host_budget_unit
+  interoperability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install fastapi uvicorn tomlkit==0.13.3 jsonschema==4.26.0
+      - run: npm install -g @openai/codex@0.174.0
+      - run: python tests/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json
+      - run: python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
+      - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codex-0.174.0-wire-${{ matrix.os }}
+          path: |
+            codex-app-server-shapes.json
+            codex-goal-shapes.json
+            codex-wire-shapes.json
+          if-no-files-found: warn

@@ -1,0 +1,256 @@
+"""Real Windows Codex and Qwen Code Mode acceptance. Use an otherwise idle local server."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import queue
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import uuid
+
+from codex_live_goal import exercise_app_server
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "server"))
+from codex_profile import checked_models, fetch_catalog, local_base
+
+COUNTERS = ("native_js_calls", "first_attempt_native_calls", "bridge_calls", "invalid_tool_attempts",
+            "tool_retries", "recovered_tool_turns", "stream_failures", "stream_disconnects", "logical_input_tokens",
+            "cached_input_tokens", "computed_prefill_tokens", "retry_generated_tokens", "tool_generation_tokens")
+
+
+def fetch(url, body=None):
+    raw = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as response:
+        return json.load(response)
+
+
+def probe(base, model):
+    result = fetch(base + "/responses", {"input": "Reply OK.", "store": False, "model": model,
+                   "instructions": "\n".join(f"Shared acceptance instruction {i:04d}: preserve meaning."
+                                               for i in range(600)),
+                   "reasoning": {"effort": "none", "summary": "none"}, "max_output_tokens": 32})
+    if result["status"] != "completed":
+        raise AssertionError("Cache probe did not complete")
+    usage = result["usage"]
+    return {"input": usage["input_tokens"], "cached": usage["input_tokens_details"]["cached_tokens"]}
+
+
+def audit_calls(thread_id):
+    # Only inspect the disposable test thread. Keep script contents in memory.
+    uuid.UUID(thread_id)
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    paths = list((home / "sessions").rglob(f"rollout-*-{thread_id}.jsonl"))
+    if len(paths) != 1:
+        raise RuntimeError("Expected one persisted rollout for the test thread")
+    with paths[0].open(encoding="utf-8") as stream:
+        return [entry["payload"] for line in stream if (entry := json.loads(line)).get("type") == "response_item"
+                and entry.get("payload", {}).get("type") in {"custom_tool_call", "function_call", "tool_search_call"}]
+
+
+def check_case(name, answer, expected, items, calls, workspace):
+    if expected.lower() not in answer.lower():
+        raise AssertionError("Expected result missing from final message")
+    scripts = [item.get("input", "") for item in calls if item["type"] == "custom_tool_call"]
+    source = "\n".join(scripts)
+    if name in {"system", "list", "read", "powershell"}:
+        if not any(i["type"] == "command_execution" and i.get("exit_code") == 0 for i in items):
+            raise AssertionError("No successful client shell execution observed")
+    if name == "edit" and (workspace / "output.txt").read_text().strip() != expected:
+        raise AssertionError("Expected file change missing")
+    if name == "discover" and not ("ALL_TOOLS" in source or "tool_search" in source or
+                                    any(c["type"] == "tool_search_call" for c in calls)):
+        raise AssertionError("No discovery operation observed")
+    if name == "mcp" and not any(i["type"] == "mcp_tool_call" and i.get("server") == "qe_acceptance"
+                                  and i.get("status") == "completed" for i in items):
+        raise AssertionError("No successful read-only fixture invocation")
+    if name == "parallel" and not any(key in source for key in ("Promise.all(", "Promise.allSettled(")):
+        raise AssertionError("No parallel JavaScript dispatch")
+    if name == "process" and not scripts:
+        raise AssertionError("No JavaScript processing")
+    if name == "async" and not any(c.get("name") == "wait" and c["type"] == "function_call" for c in calls):
+        raise AssertionError("Running cell was not resumed through wait")
+    if name == "agents":
+        operations = {i.get("tool") for i in items if i["type"] == "collab_tool_call" and i.get("status") == "completed"}
+        if "spawn_agent" not in operations or not ({"send_input", "wait"} & operations):
+            raise AssertionError("No confirmed subagent exchange")
+
+
+def cli_turn(codex, project, settings, prompt, timeout, thread_id=None):
+    args = [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write", *settings]
+    if thread_id:
+        args.extend(["resume", thread_id])
+    args.extend(["--json", "--skip-git-repo-check", "-"])
+    proc = subprocess.run(args, input=prompt, cwd=project, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+    events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode or not events or events[-1]["type"] != "turn.completed":
+        raise RuntimeError(f"Codex turn failed (exit {proc.returncode})")
+    if any(e["type"] in {"error", "turn.failed"} for e in events):
+        raise RuntimeError("Codex emitted an error")
+    identifier = next((e["thread_id"] for e in events if e["type"] == "thread.started"), thread_id)
+    items = [e["item"] for e in events if e["type"] == "item.completed"]
+    answers = [i["text"] for i in items if i["type"] == "agent_message"]
+    if not answers:
+        raise AssertionError("No assistant answer")
+    return identifier, answers[-1], items, events[-1]["usage"]
+
+
+def exercise(args, codex, project, fixture_path, model, report):
+    fixture = json.loads(fixture_path.read_text())
+    diagnostics = lambda: fetch(args.base + "/codex/diagnostics")
+    totals = Counter()
+    for level in [r["effort"] for r in model["supported_reasoning_levels"]]:
+        # Add one synthetic read-only MCP tool, keeping installed servers in the active profile.
+        settings = ["-c", "model_reasoning_effort=" + json.dumps(level), "-c", "model=" + json.dumps(model["slug"]),
+                    "-c", "model_providers.qengine_local.base_url=" + json.dumps(args.base),
+                    "-c", "mcp_servers.qe_acceptance.command=" + json.dumps(sys.executable),
+                    "-c", "mcp_servers.qe_acceptance.args=" + json.dumps([str(HERE / "codex_acceptance_mcp.py"), str(fixture_path)])]
+        for trial in range(args.trials):
+            nonce = secrets.token_hex(8)
+            marker = "listing_" + nonce + ".txt"
+            (project / marker).touch()
+            (project / "input.txt").write_text(nonce, encoding="utf-8")
+            left, right = (secrets.randbelow(90000) + 10000 for _ in range(2))
+            for filename, value in (("a.txt", left), ("b.txt", right)):
+                (project / filename).write_text(str(value))
+            cases = [
+                ("hello", "Say hello in one word without tools.", "hello"),
+                ("system", "Use PowerShell to inspect this PC and report its computer name.", os.environ["COMPUTERNAME"]),
+                ("list", "List files in the current directory and report the name beginning with listing_.", marker),
+                ("read", "Use a shell tool to read input.txt and report its exact contents.", nonce),
+                ("edit", f"Create output.txt with INITIAL, then modify it to {nonce}. Report its final contents.", nonce),
+                ("powershell", "Execute PowerShell to read $env:COMPUTERNAME and report the result.", os.environ["COMPUTERNAME"]),
+                ("discover", "Discover the QEngine acceptance read-only challenge lookup MCP tool by description. Report its callable name without invoking it.", fixture["tool"]),
+                ("mcp", "Discover and invoke the read-only QEngine acceptance challenge lookup. Report the value returned.", fixture["value"]),
+                ("parallel", "Use Promise.all to read a.txt and b.txt with concurrent shell calls and report their sum.", str(left + right)),
+                ("process", "Read a.txt and b.txt in two shell tool results, multiply the numbers in JavaScript and report the product.", str(left * right)),
+                ("async", "Start a JavaScript cell with a 1ms yield-time pragma, await a 350ms timer then text(17 * 29). Wait for that cell and report the number.", "493"),
+                ("agents", "Spawn a subagent to read input.txt, wait for its result, and relay its exact contents.", nonce),
+                ("goal", "", ""),
+                ("resume", "Repeat the exact value you reported in the previous turn without rereading the file.", nonce),
+                ("fresh", "Say hello in one word without tools.", "hello"),
+            ]
+            resume_id = None
+            for name, prompt, expected in cases:
+                record = {"name": name, "effort": level, "trial": trial + 1}
+                before = diagnostics()
+                started = time.monotonic()
+                try:
+                    if name == "goal":
+                        exercise_app_server(codex, project, settings, args.timeout)
+                    else:
+                        if name == "resume" and not resume_id:
+                            raise AssertionError("Missing earlier successful read thread")
+                        tid, answer, items, usage = cli_turn(codex, project, settings, prompt, args.timeout,
+                                                            resume_id if name == "resume" else None)
+                        check_case(name, answer, expected, items, audit_calls(tid), project)
+                        record["usage"] = usage
+                        if name == "read":
+                            resume_id = tid
+                        if name == "fresh" and usage["cached_input_tokens"] < 0.99 * usage["input_tokens"]:
+                            raise AssertionError("Independent repeated Codex session below 99% cached input")
+                        if name == "hello" and not args.min_context <= usage["input_tokens"] <= args.max_context:
+                            raise AssertionError("Initial context outside configured baseline range")
+                    record["outcome"] = "passed"
+                except (AssertionError, RuntimeError, OSError, subprocess.SubprocessError, ValueError, StopIteration, queue.Empty) as exc:
+                    record["outcome"] = "failed"
+                    record["reason"] = type(exc).__name__ + (": " + str(exc) if isinstance(exc, (AssertionError, RuntimeError)) else "")
+                after = diagnostics()
+                if before["instance_id"] != after["instance_id"]:
+                    raise RuntimeError("Server restarted during test matrix")
+                delta = {k: after[k] - before[k] for k in COUNTERS}
+                totals.update(delta)
+                record.update(counters=delta, tool_bytes=after["tool_definition_bytes"], mode=after["delivery_mode"],
+                              top_level_tool_entries=after["top_level_tool_entries"], elapsed_s=round(time.monotonic() - started, 2))
+                if (not after["requests"] > before["requests"] or after["delivery_mode"] != "code_mode"
+                        or delta["invalid_tool_attempts"] or delta["stream_failures"] or delta["stream_disconnects"]):
+                    record.update(outcome="failed", reason=record.get("reason", "Invalid call, stream failure, or missing Code Mode request"))
+                report["cases"].append(record)
+                args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                print(level, trial + 1, name, record["outcome"], flush=True)
+            (project / marker).unlink()
+    report["totals"] = dict(totals)
+    delivered = totals["native_js_calls"] + totals["bridge_calls"]
+    report["first_attempt_native_fraction_of_delivered_orchestration_calls"] = (
+        totals["first_attempt_native_calls"] / delivered if delivered else 0.0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", type=local_base, default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--codex", default="codex")
+    parser.add_argument("--phase", choices=["run", "restore"], default="run")
+    parser.add_argument("--dflash", required=True, choices=["on", "off"], help="configuration of the running server")
+    parser.add_argument("--grammar", required=True, choices=["on", "off"], help="configuration of the running server")
+    parser.add_argument("--tokenizer", required=True, type=Path, help="tokenizer.json from the loaded checkpoint")
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--min-context", type=int, default=12000)
+    parser.add_argument("--max-context", type=int, default=15000)
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("The live hardware matrix exercises the native Windows client and PowerShell")
+    if not args.tokenizer.is_file() or args.trials < 1 or not 0 < args.min_context <= args.max_context:
+        parser.error("Invalid tokenizer path, repeat count or baseline range")
+    codex = shutil.which(args.codex)
+    if not codex:
+        parser.error("Missing Codex CLI")
+    version = subprocess.check_output([codex, "--version"], text=True).strip().split()[-1]
+    if version != "0.174.0":
+        parser.error("This matrix requires Codex CLI 0.174.0")
+    model = checked_models(fetch_catalog(args.base))[0]
+    if model.get("tool_mode") != "code_mode_only":
+        parser.error("Expected compact code_mode_only catalog")
+    snapshot = fetch(args.base + "/codex/diagnostics")
+    if snapshot.get("dflash_loaded") is not (args.dflash == "on"):
+        parser.error("Rebuild the Flash engine and check the loaded drafter against --dflash")
+    if (snapshot.get("tool_grammar_available") is not True or
+            snapshot.get("tool_grammar_enabled") is not (args.grammar == "on")):
+        parser.error("Check the running tool grammar configuration against --grammar")
+    if args.phase == "restore":
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+        if (report["instance"] == snapshot["instance_id"] or report["model"] != model["slug"] or
+                report["dflash_config"] != args.dflash or report["grammar_config"] != args.grammar):
+            parser.error("Restore requires a restarted server with the same model and configuration")
+        prior = report["warm_probe"]
+        restored = probe(args.base, model["slug"])
+        report["restored_probe"] = restored
+        report["restored_instance"] = snapshot["instance_id"]
+        ok = restored["input"] == prior["input"] and restored["cached"] >= restored["input"] * 0.99
+        report["restored_passed"] = ok
+        args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print("Persistent compatible prefix:", restored)
+        return 0 if ok and report["workload_passed"] else 1
+    if args.report.exists():
+        parser.error("Choose a new report path for each matrix run")
+    subprocess.run([sys.executable, str(HERE / "test_qwen_code_mode_native.py"), "-v"], check=True,
+                   env=dict(os.environ, QE_CODEX_TEST_TOKENIZER=str(args.tokenizer.resolve())))
+    report = {"version": version, "model": model["slug"], "instance": snapshot["instance_id"],
+              "dflash_config": args.dflash, "grammar_config": args.grammar, "trials_per_effort": args.trials,
+              "context_range": [args.min_context, args.max_context], "cases": []}
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="qengine-code-mode-") as temp:
+        project = Path(temp) / "workspace"
+        project.mkdir()
+        fixture = Path(temp) / "fixture.json"
+        fixture.write_text(json.dumps({"tool": "challenge_" + secrets.token_hex(4), "value": secrets.token_hex(12)}))
+        exercise(args, codex, project, fixture, model, report)
+    report["warm_probe"] = probe(args.base, model["slug"])
+    report["workload_passed"] = (all(r["outcome"] == "passed" for r in report["cases"]) and
+                                 report["first_attempt_native_fraction_of_delivered_orchestration_calls"] >= 0.99)
+    args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print("Workload passed:", report["workload_passed"], "Restart required for --phase restore.", flush=True)
+    return 0 if report["workload_passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
