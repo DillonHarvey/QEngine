@@ -40,7 +40,13 @@ def probe(base, model, kind, nonce, size, timeout):
         else:
             body = {"model": model, "input": prompt, "store": False,
                     "reasoning": {"effort": "none", "summary": "none"},
-                    "max_output_tokens": 64, "temperature": 0}
+                    "max_output_tokens": 64, "temperature": 0,
+                    # Advertise a harmless synthetic host declaration to exercise
+                    # Code Mode's optional-tool grammar when enabled. No tools
+                    # are ever executed; any generated call fails this gate.
+                    "tools": [{"type": "custom", "name": "exec",
+                               "description": "Run JavaScript. ALL_TOOLS. Use only when needed."}],
+                    "tool_choice": "auto"}
             if kind == "greeting":
                 body.update(input="hey", reasoning={"effort": "xhigh", "summary": "none"})
                 body.pop("max_output_tokens")  # check the actual default
