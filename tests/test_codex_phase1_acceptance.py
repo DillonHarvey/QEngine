@@ -1,11 +1,37 @@
 """A plausible final answer alone cannot pass the real file-edit gate."""
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
-from codex_phase1_acceptance import fixture, verify_edit, stress_patch, stress_payload, OLD, NEW
+from codex_phase1_acceptance import (fixture, verify_edit, stress_patch, stress_payload, OLD, NEW,
+                                     live_stop_reason, run_cli_bounded)
 
 
 class FileEditAcceptanceTests(unittest.TestCase):
+    def test_live_stop_classifies_reported_failures(self):
+        before = {"instance_id": "one", "requests": 100, "generated_tokens": 1000}
+        self.assertIsNone(live_stop_reason(before, before, "http", 12, 16384))
+        for fields, expected in [
+            ({"instance_id": "two"}, "server_restarted"),
+            ({"websocket_requests": 1}, "transport_mismatch_or_concurrent_traffic"),
+            ({"invalid_tool_attempts": 1}, "model_envelope_or_adapter_validation"),
+            ({"requests": 112}, "request_budget_reached"),
+            ({"generated_tokens": 17384}, "generated_token_budget_reached"),
+        ]:
+            self.assertEqual(live_stop_reason(before, dict(before, **fields), "http", 12, 16384), expected)
+
+    def test_bounded_child_retains_partial_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            started = time.monotonic()
+            code = "import time; print('{\"type\":\"started\"}', flush=True); time.sleep(60)"
+            _, events, stop = run_cli_bounded([sys.executable, "-c", code], "", root, root / "home", root, 2)
+            self.assertEqual(stop, "wall_timeout")
+            self.assertEqual(events, [{"type": "started"}])
+            self.assertLess(time.monotonic() - started, 15)
+
+
     def test_native_patch_fixture_and_byte_gate(self):
         tag = "abcdef0123456789"
         original = fixture(tag)

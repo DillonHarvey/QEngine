@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -85,7 +86,89 @@ def verify_edit(workspace, original, tag, answer, payload=None):
         raise AssertionError("Missing exact readback confirmation")
 
 
-def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False, scripted=False):
+def live_stop_reason(before, current, transport, max_requests, max_tokens):
+    """Global counters require an exclusive test server. Never guess which session sent them."""
+    if before["instance_id"] != current["instance_id"]:
+        return "server_restarted"
+    delta = {k: current.get(k, 0) - before.get(k, 0) for k in COUNTERS}
+    if transport == "http" and delta["websocket_requests"]:
+        return "transport_mismatch_or_concurrent_traffic"
+    if delta["invalid_tool_attempts"] or delta["tool_retries"]:
+        return "model_envelope_or_adapter_validation"
+    if any(delta[k] for k in ("failed_responses", "incomplete_responses", "stream_failures", "stream_disconnects")):
+        return "response_transport_failure"
+    if max_requests and delta["requests"] >= max_requests:
+        return "request_budget_reached"
+    if max_tokens and delta["generated_tokens"] >= max_tokens:
+        return "generated_token_budget_reached"
+    return None
+
+
+def terminate_tree(proc):
+    """Bound process cleanup without waiting for descendants to close inherited pipes."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    proc.wait(timeout=5)
+
+
+def run_cli_bounded(command, prompt, workspace, home, root, timeout, monitor=None):
+    """Use files, not pipes; retain partial JSONL events on timeout or early abort."""
+    stdin, stdout, stderr = [root / name for name in ("prompt.txt", "cli.stdout", "cli.stderr")]
+    stdin.write_bytes(prompt.encode("utf-8"))
+    deadline = time.monotonic() + timeout
+    stop = None
+    with stdin.open("rb") as source, stdout.open("wb") as out, stderr.open("wb") as err:
+        options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        proc = subprocess.Popen(command, cwd=workspace, env=dict(os.environ, CODEX_HOME=str(home)),
+                                stdin=source, stdout=out, stderr=err, **options)
+        try:
+            next_check = time.monotonic()
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= deadline:
+                    stop = "wall_timeout"
+                    break
+                if monitor and now >= next_check:
+                    stop = monitor()
+                    next_check = time.monotonic() + 1
+                    if stop:
+                        break
+                time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        finally:
+            terminate_tree(proc)
+    events = []
+    with stdout.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                if stop:
+                    continue  # the killed process may leave one partial JSONL line
+                raise
+            if isinstance(event, dict):
+                events.append(event)
+    return proc.returncode, events, stop
+
+
+def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False,
+             scripted=False, max_requests=0, max_tokens=0):
     from copy import deepcopy
     tag = secrets.token_hex(8)
     original = fixture(tag)
@@ -97,6 +180,8 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
     before = fetch(base, "/codex/diagnostics", timeout=10)
     if before.get("active_requests") or before.get("active_compactions"):
         raise RuntimeError("Run Phase 1 acceptance on an idle QEngine server")
+    if native_patch and "native_patch_alias_requests" not in before:
+        raise RuntimeError("The running server lacks P0 alias diagnostics; update and restart QEngine first.")
     with isolated_temp() as temp:
         root = Path(temp)
         home, workspace = root / "home", root / "workspace"
@@ -134,20 +219,29 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
                        "apply_patch tool directly for file edits, not shell writes or JavaScript wrappers. Read-only shell inspection is allowed. "
                        "The markers are not file contents.\nPAYLOAD_START\n" +
                        payload.decode("utf-8") + "PAYLOAD_END\n")
+        def monitor():
+            try:
+                current = fetch(base, "/codex/diagnostics", timeout=1)
+                return live_stop_reason(before, current, transport, max_requests, max_tokens)
+            except (OSError, ValueError):
+                return "diagnostics_unavailable"
         try:
-            run = subprocess.run([codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
-                                  "--skip-git-repo-check", "--json", *flags, "-"],
-                                 input=prompt, cwd=workspace, env=dict(os.environ, CODEX_HOME=str(home)),
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                 timeout=timeout)
-            events = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+            exit_code, events, stop = run_cli_bounded(
+                [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
+                 "--skip-git-repo-check", "--json", *flags, "-"],
+                prompt, workspace, home, root, timeout,
+                monitor=monitor if native_patch and not scripted else None)
             items = [e["item"] for e in events if e.get("type") == "item.completed"]
             commands = [i for i in items if i.get("type") == "command_execution"]
             answers = [i["text"] for i in items if i.get("type") == "agent_message"]
-            record.update(cli_exit=run.returncode, shell_executions=len(commands),
+            record.update(cli_exit=exit_code, shell_executions=len(commands),
                           successful_shell_executions=sum(i.get("exit_code") == 0 for i in commands),
+                          observed_cli_events=len(events),
                           usage=events[-1].get("usage", {}) if events else {})
-            if (run.returncode or not events or events[-1].get("type") != "turn.completed"
+            if stop:
+                record["stop_reason"] = stop
+                raise AssertionError("Acceptance stopped: " + stop)
+            if (exit_code or not events or events[-1].get("type") != "turn.completed"
                     or any(e.get("type") in ("error", "turn.failed") for e in events) or not answers):
                 raise AssertionError("Codex did not complete a valid turn")
             if answers[-1].strip() == "HOST_EDIT_OR_READBACK_FAILED":
@@ -177,6 +271,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
                         patches.append(json.loads(source[len(prefix):-3]))
                     except ValueError:
                         pass
+            record["client_custom_calls_observed"] = len(scripts)
             record["client_received_native_patch"] = bool(patches)
             record["scripted_wire_payload_exact"] = (patches == [stress_patch(large=True)] if scripted else None)
             record["file_bytes_exact"] = ((workspace / "qwen.config.toml").is_file()
@@ -196,7 +291,10 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             or transport == "http" and delta["websocket_requests"] != 0):
         record.update(passed=False, error=record.get("error", "Transport or execution verification failed"))
     if native_patch:
-        if delta["invalid_tool_attempts"] or delta["tool_retries"]:
+        record["transport_mismatch"] = (transport == "http" and delta["websocket_requests"] != 0)
+        if record.get("stop_reason"):
+            record.update(passed=False, failure_stage=record["stop_reason"])
+        elif delta["invalid_tool_attempts"] or delta["tool_retries"]:
             record.update(passed=False, failure_stage="model_envelope_or_adapter_validation")
         elif not delta["native_patch_calls"]:
             stage = ("native_patch_not_selected" if delta["native_patch_available_requests"] else
@@ -214,6 +312,11 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             record["failure_stage"] = "host_patch_execution"
     # An efficiency goal is reported separately from correctness.
     record["within_shell_target"] = record["shell_executions"] <= 8
+    record["within_request_budget"] = not max_requests or delta["requests"] < max_requests
+    record["within_token_budget"] = not max_tokens or delta["generated_tokens"] < max_tokens
+    if not scripted and native_patch and not (record["within_request_budget"] and record["within_token_budget"]):
+        record["passed"] = False
+        record.setdefault("failure_stage", "efficiency_budget_exceeded")
     record["elapsed_s"] = round(time.monotonic() - started, 3)
     return record
 
@@ -338,7 +441,9 @@ def execute(args, base, codex, report):
     for trial in range(1, args.trials + 1):
         for transport in transports:
             row = run_case(base, catalog, codex, transport, args.effort, args.timeout, trial,
-                           args.native_patch, args.scripted)
+                           args.native_patch, args.scripted,
+                           args.max_requests if args.native_patch and not args.scripted else 0,
+                           args.max_generated_tokens if args.native_patch and not args.scripted else 0)
             if args.scripted and args.native_patch and row["diagnostics_delta"]["native_patch_calls"] != 1:
                 row.update(passed=False, error="Expected exactly one native patch")
             if args.scripted and not args.native_patch and row["diagnostics_delta"]["nonterminal_response_retries"] != 1:
@@ -346,6 +451,9 @@ def execute(args, base, codex, report):
             report["cases"].append(row)
             args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(row), flush=True)
+            if not args.scripted and not args.keep_going and not row["passed"]:
+                report["stopped_on_first_failure"] = True
+                return
 
 
 def main():
@@ -356,12 +464,16 @@ def main():
     p.add_argument("--effort", choices=("none", "low", "medium", "high", "xhigh", "max"), default="xhigh")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--timeout", type=int, default=300)
+    p.add_argument("--max-requests", type=int, default=12, help="Live native patch request budget (0 disables)")
+    p.add_argument("--max-generated-tokens", type=int, default=16384, help="Live native patch completed-generation token budget (0 disables)")
+    p.add_argument("--keep-going", action="store_true", help="Continue live cases after a failure")
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--scripted", action="store_true", help="CPU fixture with real client, not a GPU test")
     p.add_argument("--native-patch", action="store_true", help="P0 lossless native host edit and payload stress")
     args = p.parse_args()
     codex = shutil.which(args.codex)
-    if not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900:
+    if (not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900
+            or args.max_requests < 0 or args.max_generated_tokens < 0):
         p.error("Codex required; use a new report, 1–10 trials, 10–900 second timeout")
     version = subprocess.check_output([codex, "--version"], text=True).strip().split()[-1]
     if version != VERSION:
