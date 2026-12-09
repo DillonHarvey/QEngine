@@ -29,7 +29,13 @@ BASE_INSTRUCTIONS = (
     "Higher reasoning effort is a ceiling, not a requirement to exhaust the budget. "
     "Once the requested change is verified, give the result rather than continuing unrelated checks. "
     "If work remains, issue the next necessary tool call instead of ending on progress narration. "
-    "If blocked, report the actual blocker and unfinished work."
+    "If blocked, report the actual blocker and unfinished work. "
+    "Codex owns subagent spawning, waiting, and resumption; use its declared tools, not a separate agent system. "
+    "When delegated a task, work on the assigned files in small independently verifiable writes. "
+    "Check each tool result, validate completed sections, and avoid one enormous tool payload or speculative rewrite. "
+    "After interruption, inspect existing files and confirmed tool results, then continue from the last successful write. "
+    "Return a concise handover naming changed files, checks, remaining work and blockers. "
+    "As coordinator, use confirmed worker handovers and resume incomplete assigned work through Codex before duplicating it."
 )
 
 

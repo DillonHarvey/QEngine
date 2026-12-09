@@ -129,6 +129,47 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(ev[-1]["response"]["output"], [])
         self.assertEqual(ev[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
 
+    def test_native_guard_retries_only_before_visible_output_and_shares_budgets(self):
+        u = {"prompt_tokens": 10, "completion_tokens": 7, "completion_tokens_details": {"reasoning_tokens": 5},
+             "qe_generation": {"stop_reason": "prose_repetition", "thinking_budget": 8,
+                               "output_limit": 20, "context_room": 100}}
+        reqs, ev = self.run_case([lambda: chunks([{"reasoning_content": "loop"}], "length", u),
+                                 lambda: chunks([{"tool_calls": [CALL]}], "tool_calls")],
+                                 extra={"max_output_tokens": 20})
+        self.assertEqual([r["max_tokens"] for r in reqs], [20, 13])
+        self.assertEqual(reqs[1]["thinking_budget"], 3)
+        self.assertEqual(ev[-1]["type"], "response.completed")
+        self.assertEqual(ev[-1]["response"]["usage"]["output_tokens"], 9)
+        reqs, ev = self.run_case([lambda: chunks([{"content": "Visible partial answer"}], "length", u)])
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(ev[-1]["response"]["error"]["code"], "generation_interrupted")
+        self.assertEqual(ev[-1]["response"]["output"][0]["status"], "incomplete")
+
+    def test_native_context_stop_is_not_client_output_exhaustion(self):
+        u = {"prompt_tokens": 10, "completion_tokens": 2,
+             "qe_generation": {"stop_reason": "context_limit", "context_room": 2, "output_limit": 2}}
+        reqs, ev = self.run_case([lambda: chunks([], "length", u)])
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(ev[-1]["type"], "response.failed")
+        self.assertEqual(ev[-1]["response"]["error"]["code"], "context_length_exceeded")
+        def nonstream():
+            r = result(finish="length")
+            r["usage"] = u
+            return r
+        reqs, reply = self.run_case([nonstream], streaming=False)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reply.json()["error"]["code"], "context_length_exceeded")
+
+    def test_native_output_limit_remains_standard_incomplete(self):
+        u = {"prompt_tokens": 10, "completion_tokens": 2,
+             "qe_generation": {"stop_reason": "max_output_tokens", "context_room": 100, "output_limit": 2}}
+        reqs, ev = self.run_case([lambda: chunks([{"tool_calls": [CALL]}], "length", u)],
+                                 extra={"max_output_tokens": 2})
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(ev[-1]["type"], "response.incomplete")
+        self.assertEqual(ev[-1]["response"]["output"], [])
+        self.assertEqual(ev[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
+
     def test_normal_text_is_streamed_once(self):
         reqs, ev = self.run_case([lambda: chunks([{"content": " "}, {"content": "hello"}, {"content": " world"}])])
         self.assertEqual(len(reqs), 1)

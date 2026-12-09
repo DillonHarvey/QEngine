@@ -19,6 +19,7 @@ from codex_completion import (TurnError, retries, validate_turn, accumulate_usag
                               checked_usage, checked_phase, resolve_message_phase, NONFINAL_PHASES,
                               legacy_progress_prefixes, progress_candidate, response_usage)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
+from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
 def error(message, param=None):
@@ -632,6 +633,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         summaries.notify_foreground()
         native_events = req.scope.get("qe_ws_native_events", False)
         prepare_start = time.perf_counter_ns()
+        rid = "resp_" + uuid.uuid4().hex
         try:
             body = await req.json()
             unavailable = check_model(body)
@@ -648,6 +650,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                       else translated.get("reasoning_effort") or default_effort)
             remaining = response_limit(body.get("max_output_tokens"), greeting, effort=effort)
             translated["max_tokens"] = remaining
+            initial_limit = remaining
             reasoning_options = body.get("reasoning") or {}
             if isinstance(reasoning_options, dict) and "max_tokens" in reasoning_options:
                 translated["thinking_budget"] = reasoning_options["max_tokens"]
@@ -659,6 +662,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if not (native_events and body.get("generate") is False):
                 metrics.begin(context.scope, body, translated, registry, wire_bytes)
                 req.scope["qe_codex_metrics_scope"] = context.scope
+                metrics.budget.begin(rid, body, req.headers, context.scope, effort, initial_limit, greeting)
+                req.scope["qe_codex_budget_id"] = rid
         except HistoryError as ex:
             if "not found" in str(ex) or "another session" in str(ex):
                 return JSONResponse({"error": {"message": "Previous response not found; replay input items",
@@ -670,6 +675,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         initial_prefix = not context.history and all(
             m.get("role") in ("system", "developer", "user") for m in translated["messages"])
         correction = None
+        retry_thinking_cap = None
         retried_invalid = False
         code_mode = registry.code_mode_exec is not None
         progress_prefixes = legacy_progress_prefixes(translated)
@@ -688,6 +694,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             async def json(self):
                 payload = copy.deepcopy(translated)
                 payload["max_tokens"] = remaining
+                if retry_thinking_cap is not None:
+                    payload["thinking_budget"] = retry_thinking_cap
                 payload["messages"] = model_messages(payload["messages"])
                 if payload.get("tools") and payload.get("tool_choice") in (None, "auto"):
                     note = repeated_progress_note(payload["messages"])
@@ -699,19 +707,22 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     payload["messages"].append({"role": "developer", "content": correction})
                 return payload
         async def generate():
+            metrics.budget.start_attempt(rid, remaining, retry_thinking_cap)
             try:
-                return await chat(TranslatedRequest(req.scope, req.receive))
+                generated = await chat(TranslatedRequest(req.scope, req.receive))
+                if isinstance(generated, JSONResponse):
+                    metrics.budget.reject(rid, generated.status_code)
+                return generated
             except Exception as ex:
                 log.warning("Codex generation failed to start (%s)", type(ex).__name__)
                 return JSONResponse({"error": {"type": "server_error", "message": "QEngine generation failed to start."}},
                                     status_code=502)
-        rid = "resp_" + uuid.uuid4().hex
         base = {"id": rid, "object": "response", "created_at": int(time.time()), "model": body.get("model") or model_name, "status": "in_progress", "output": [], "error": None, "incomplete_details": None,
                 "previous_response_id": body.get("previous_response_id"), "instructions": body.get("instructions"),
                 "tools": body.get("tools", []), "tool_choice": body.get("tool_choice", "auto"),
                 "parallel_tool_calls": body.get("parallel_tool_calls", True), "store": body.get("store", True),
                 "metadata": body.get("metadata") or {}, "reasoning": body.get("reasoning"), "usage": None,
-                "max_output_tokens": body.get("max_output_tokens"), "temperature": body.get("temperature"), "top_p": body.get("top_p") }
+                "max_output_tokens": initial_limit, "temperature": body.get("temperature"), "top_p": body.get("top_p") }
         if native_events and body.get("generate") is False:
             # Same translated prompt and normal chunked scheduler; supported
             # native engines commit the penultimate row without decoding.
@@ -810,13 +821,25 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 item["phase"] = phase
             return item
 
+        def account_attempt(current_usage, attempt, finish, parsed_calls=0):
+            nonlocal remaining, retry_thinking_cap
+            metrics.attempt(current_usage, attempt)
+            remaining = retry_remaining(remaining, current_usage)
+            retry_thinking_cap = remaining_thinking(retry_thinking_cap, current_usage)
+            metrics.budget.observe(rid, attempt, current_usage, finish, remaining,
+                                   retry_thinking_cap, parsed_calls)
+
         def terminal(output, u, finish):
             reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish)
             metrics.add(incomplete_responses=int(bool(reason)), completed_responses=int(not reason),
                         recovered_tool_turns=int(retried_invalid and not reason and any(
                             item.get("call_id") for item in output)))
-            return dict(base, status="incomplete" if reason else "completed", output=output, usage=usage(u), incomplete_details={"reason": reason} if reason else None)
+            status = "incomplete" if reason else "completed"
+            metrics.budget.terminal(rid, status, reason or finish, sum(bool(item.get("call_id")) for item in output))
+            return dict(base, status=status, output=output, usage=usage(u), incomplete_details={"reason": reason} if reason else None)
         def failed(ex, u, output=()):
+            metrics.budget.terminal(rid, "failed", getattr(ex, "code", "server_error"),
+                                    sum(bool(item.get("call_id")) and item.get("status") == "completed" for item in output))
             metrics.add(failed_responses=1, stream_failures=int(bool(body.get("stream"))))
             log.warning("Codex response failed (%s)", getattr(ex, "code", "server_error"))
             return dict(base, status="failed", output=list(output), usage=usage(u),
@@ -832,7 +855,16 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 metrics.add(first_attempt_tool_call_slots=size,
                             first_attempt_valid_native_tool_calls=valid_native if attempt == 0 else 0)
 
-        def check_calls(calls, text, finish, malformed, attempt, explicit_phase=None):
+        def check_calls(calls, text, finish, malformed, attempt, explicit_phase=None, generation_usage=None):
+            # Distinguish real output exhaustion from local decoder failures.
+            # Standard max_output_tokens remains reserved for the actual ceiling
+            # (or an older backend that does not expose a native stop reason).
+            if finish == "length":
+                stop = native_stop(generation_usage or {}, finish)
+                if stop == "context_limit":
+                    raise TurnError("context_length_exceeded", "The QEngine context window has no generation room left. Compact the conversation before continuing.")
+                if stop in RETRYABLE_STOPS:
+                    raise TurnError("generation_interrupted", "QEngine interrupted generation (" + stop + "). Continue from confirmed tool results using a smaller next action.", True)
             # A truncated structured item never becomes executable. Validate parse
             # state first so no corrupt raw fragment reaches the legacy bridge.
             if malformed or finish in ("length", "content_filter"):
@@ -885,6 +917,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     "If the work is complete or blocked, provide the actual result or explain the blocker. "
                     "Do not return an investigation announcement alone or claim unfinished work is done."
                 )
+            elif ex.code == "generation_interrupted":
+                correction = ("The previous generation was interrupted before a valid continuation. "
+                              "Use confirmed tool results and existing files. Make the next necessary "
+                              "small tool call or return the actual result or blocker; do not repeat the entire task.")
             log.warning("Codex empty/invalid response: %s; %s request %d/%d", ex.code,
                         "correcting tool protocol and retrying" if correction else "resampling",
                         attempt + 1, retry_limit)
@@ -905,15 +941,16 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     return JSONResponse({"error": {**failure["error"], "type": "server_error"}}, status_code=502)
                 msg = copy.deepcopy(choice["message"])
                 finish = choice.get("finish_reason")
-                metrics.attempt(current_usage, attempt)
-                remaining = retry_remaining(remaining, current_usage)
-                u = accumulate_usage(first_usage, current_usage, spent)
                 calls = msg.get("tool_calls") or []
+                account_attempt(current_usage, attempt, finish, len(calls))
+                u = accumulate_usage(first_usage, current_usage, spent)
                 try:
                     calls, items, phase = check_calls(calls, msg.get("content"), finish,
                                                       result.get("qe_tool_parse_error", False), attempt,
-                                                      msg.get("phase"))
+                                                      msg.get("phase"), current_usage)
+                    metrics.budget.validate(rid, attempt, len(items))
                 except TurnError as ex:
+                    metrics.budget.validate(rid, attempt, error=ex.code)
                     invalid_attempt(ex)
                     if ex.retry and attempt < retry_limit and remaining > 0:
                         retry_note(attempt, ex)
@@ -1044,14 +1081,15 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         close = getattr(stream.body_iterator, "aclose", None)
                         if close is not None:
                             await close()
-                    metrics.attempt(current_usage, attempt)
+                    account_attempt(current_usage, attempt, finish, len(calls))
                     attempt_accounted = True
-                    remaining = retry_remaining(remaining, current_usage)
                     u = accumulate_usage(first_usage, current_usage, spent)
                     calls = [calls[i] for i in sorted(calls)]
                     try:
-                        calls, items, phase = check_calls(calls, text, finish, malformed, attempt, explicit_phase)
+                        calls, items, phase = check_calls(calls, text, finish, malformed, attempt, explicit_phase, current_usage)
+                        metrics.budget.validate(rid, attempt, len(items))
                     except TurnError as ex:
+                        metrics.budget.validate(rid, attempt, error=ex.code)
                         invalid_attempt(ex)
                         # No retries after sending visible output, and no tools have been dispatched yet.
                         if ex.retry and mid is None and attempt < retry_limit and remaining > 0:
@@ -1138,7 +1176,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     yield event("response.output_item.done", output_index=0, item=mid)
                     output.append(mid)
                 if current_usage and not attempt_accounted:
-                    metrics.attempt(current_usage, attempt)
+                    account_attempt(current_usage, attempt, finish, len(calls))
                     u = accumulate_usage(first_usage, current_usage, spent)
                 failure = ex if isinstance(ex, TurnError) else TurnError(
                     "model_stream_error", "QEngine generation stream failed.")

@@ -196,3 +196,7 @@ Baseline `707b1d9`: CPU/interoperability workflow [48274917574](https://github.c
 ### Phase 1: replica failure boundaries and compaction
 
 `f0e63c3` passed all four CPU/interoperability jobs (Windows/Ubuntu) in [48288776966](https://github.com/DillonHarvey/QEngine/actions/runs/48288776966) and [tokenizer/direct-tool CI](https://github.com/DillonHarvey/QEngine/actions/runs/48288776969). Added bounded progress-prefix scanning, validated compaction failures and usage, stable replica missing-response error codes, and preservation of delivered text/completed items when an HTTP replica stream tears. Added CPU regressions for incomplete compaction and partial relay failure. New commit verification pending; continue from branch head. Live Qwen GPU generation and actual task-completion benchmarks are still outstanding. No launcher or native engine changes.
+
+## P0 — Codex subagent budget reliability
+
+Added bounded per-request/per-attempt budget observations, hashed client worker correlation, default-on budget log lines, native context-aware output limits, measured thinking-budget sharing across internal retries, and distinct handling of native context versus guard stops. Model catalog and AGENTS.md now specify incremental validated worker writes and Codex-owned resumption. See docs/codex-budget-reliability.md for the live acceptance gate. Historical failed worker limits require original traces; CPU CI and concurrent live GPU/Codex acceptance must be verified separately.

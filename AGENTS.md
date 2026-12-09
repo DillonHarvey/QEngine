@@ -6,6 +6,8 @@ Work from the current branch head and preserve unrelated changes. Check PROGRESS
 
 Use the tagged OpenAI Codex implementation as the wire protocol authority. Keep client tool declarations, aliases and retry state request-local. The Codex host executes JavaScript, shell commands and MCP tools and owns cell, subagent and permission state. Validate a whole tool batch before publishing any call.
 
+Delegated workers must make small, independently verifiable writes, check tool results, and leave concise handovers (files, checks, remaining work, blockers). Resume from verified files and tool results after interruption; do not restart completed work or claim a truncated tool call succeeded. The coordinator uses Codex-owned resumption, not a second scheduler.
+
 Keep prompt construction deterministic. Preserve exact custom input, namespace, call ID and output item ID through replay. Only share compatible token prefixes across independent requests. Record CPU fixture results separately from live checkpoint results. Update PROGRESS.md when a verification gate changes.
 
 Qwen4 normally loads `chat_template.jinja` from the checkpoint. Exercise the effective `Profile.tokenizer()` and that template when changing prompt construction. The sanitized Codex 0.174.0 fixture records real HTTP replay and declared host tools. Use the Windows acceptance procedure for first-attempt generation, DFlash2 and post-restart KV measurements.

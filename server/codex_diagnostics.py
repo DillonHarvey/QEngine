@@ -1,5 +1,6 @@
 """Per-server transport counters. Store no tool arguments, schema text or identities."""
 from collections import Counter
+from codex_budget import BudgetLedger, RECENT_LIMIT
 import hashlib
 import json
 from threading import Lock
@@ -69,6 +70,7 @@ class CodexDiagnostics:
         self.latest = dict(last_request_ns=0, delivery_mode=None, top_level_tool_entries=0, tool_definition_bytes=0,
                            model_tool_count=0, model_tool_definition_bytes=0)
         self.active_sessions = Counter()
+        self.budget = BudgetLedger()
 
     def begin(self, scope, body, translated, registry, wire_bytes):
         body_tools = body.get("tools") or []
@@ -120,7 +122,8 @@ class CodexDiagnostics:
             retried = self.totals["retried_tool_turns"]
             return dict(self.totals, **self.latest, active_identified_sessions=len(self.active_sessions),
                         tool_recovery_rate=self.totals["recovered_tool_turns"] / retried if retried else None,
-                        launched_at=self.launched_at, instance_id=self.instance_id, **self.capabilities)
+                        launched_at=self.launched_at, instance_id=self.instance_id, **self.capabilities,
+                        **self.budget.snapshot())
 
 
 def merge_snapshots(rows, expected):
@@ -134,6 +137,10 @@ def merge_snapshots(rows, expected):
         # may be issuing requests to two replicas. Expose per-worker values.
         result["peak_active_requests"] = result["active_identified_sessions"] = None
     result["replica_peaks"] = [row["peak_active_requests"] for row in rows]
+    result["active_budget_requests"] = [record for row in rows for record in row.get("active_budget_requests", [])]
+    result["recent_budget_requests"] = sorted(
+        (record for row in rows for record in row.get("recent_budget_requests", [])),
+        key=lambda record: record["ended_ns"])[-RECENT_LIMIT:]
     for key in ("dflash_loaded", "tool_grammar_available", "tool_grammar_enabled"):
         values = {row[key] for row in rows}
         result[key] = values.pop() if len(values) == 1 else None
@@ -156,22 +163,29 @@ class ResponseLifetime:
             return await self.app(scope, receive, send)
         streaming = False
         delivered_terminal = False
+        delivered_body = False
+        http_status = None
 
         async def observe(message):
-            nonlocal streaming, delivered_terminal
+            nonlocal streaming, delivered_terminal, delivered_body, http_status
             await send(message)
             if message["type"] == "http.response.start":
+                http_status = message.get("status")
                 streaming = any(k.lower() == b"content-type" and v.startswith(b"text/event-stream")
                                 for k, v in message.get("headers", ()))
-            elif streaming and message["type"] == "http.response.body":
+            elif message["type"] == "http.response.body":
+                delivered_body = not message.get("more_body", False)
                 # The adapter yields exactly one SSE frame per chunk.
-                if message.get("body", b"").startswith((b"event: response.completed\n",
+                if streaming and message.get("body", b"").startswith((b"event: response.completed\n",
                         b"event: response.failed\n", b"event: response.incomplete\n")):
                     delivered_terminal = True
 
         try:
             await self.app(scope, receive, observe)
         finally:
+            rid = scope.pop("qe_codex_budget_id", None)
+            if rid is not None:
+                self.metrics.budget.end(rid, delivered_terminal if streaming else delivered_body, http_status)
             if "qe_codex_metrics_scope" in scope:
                 if streaming and not delivered_terminal:
                     self.metrics.add(stream_disconnects=1)

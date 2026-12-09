@@ -2321,6 +2321,8 @@ class Generator:
                 print(f"engine: slot {j.slot} ({len(j.ids)} prompt tokens, {getattr(j, 'n', 0)} generated): {msg}; the "
                       f"reply ends with finish_reason length", flush=True)
                 j.max_new = getattr(j, "n", 0)  # (review rel1 L6: through feed, which flushes the held-back tail text)
+                if j.p.get("codex_response"):
+                    j.codex_guard_reason = "kv_pool_full"
                 j.feed([])
                 j.finish, j.finished = "length", True
                 continue
@@ -3304,6 +3306,10 @@ class Job:
             room = e.slots[self.slot] - len(self.ids) - 8
             top = self.max_new + self.p["think_budget"] + g.think_ids.wrap_max
             self.max_new = min(top, room) if room > 0 else self.max_new
+        if self.p.get("codex_response"):
+            # Reserve the answer tail against actual slot capacity, not the
+            # advertised client ceiling when a long prompt leaves less room.
+            self.max_new = min(self.max_new, max(1, e.slots[self.slot] - len(self.ids) - 8))
         e.set_limit(self.slot, self.max_new - 1)
         if self.p.get("ignore_eos") and hasattr(e, "set_ignore_eos"):  # review r25-M2 (GLM: no EOS cut in the steps)
             e.set_ignore_eos(self.slot, True)
@@ -3856,7 +3862,21 @@ class Job:
             if self.p.get("codex_response") and getattr(self, "det", None) is not None:
                 if getattr(self, "codex_guard_reason", None):
                     self.stats["qe_generation_guard"] = self.codex_guard_reason
+                from codex_budget import native_stop_reason
                 from codex_diagnostics import tool_token_count
+                room = max(0, self.gen.engine.slots[self.slot] - len(self.ids) - 8)
+                requested = self.p.get("max_tokens")
+                tc = getattr(self, "tc", None)
+                self.stats["qe_generation"] = dict(
+                    output_limit=min(requested, room) if requested is not None else room,
+                    context_room=room,
+                    thinking_budget=tc.budget if tc is not None else (None if self.p.get("thinking") else 0),
+                    thinking_budget_source=tc.src if tc is not None else (
+                        "unavailable" if self.p.get("thinking") else "disabled"),
+                    thinking_close_reason=tc.forced if tc is not None else None,
+                    stop_reason=native_stop_reason(self.finish, self.n, requested, room,
+                                                   getattr(self, "codex_guard_reason", None),
+                                                   cancelled=self.cancelled(), shutdown=getattr(self, "shut", False)))
                 token = self.gen.tok.token_to_id
                 self.stats["qe_tool_tokens"] = tool_token_count(
                     self.det.ids, token("<tool_call>"), token("</tool_call>"), token("<think>"),
@@ -4907,6 +4927,8 @@ def build_app(gen: Generator, args):
                 u["qe_tool_tokens"] = st["qe_tool_tokens"]
             if "qe_generation_guard" in st:
                 u["qe_generation_guard"] = st["qe_generation_guard"]
+            if "qe_generation" in st:
+                u["qe_generation"] = st["qe_generation"]
             if st.get("think"):
                 u["completion_tokens_details"] = {"reasoning_tokens": st["think"]["tokens"]}
             return u

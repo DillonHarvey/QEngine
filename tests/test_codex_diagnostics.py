@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from codex_live_acceptance import restore_probe
 from codex_cache_identity import prompt_cache_signature
 from codex_diagnostics import CodexDiagnostics, ResponseLifetime, merge_snapshots, tool_token_count
+from codex_budget import BudgetLedger, native_stop_reason
 from codex_responses import install_responses
 
 
@@ -181,6 +182,57 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIsNone(combined["dflash_loaded"])
         self.assertEqual(combined["wire_bytes"], 3)
         self.assertNotEqual(combined["instance_id"], merge_snapshots(rows[:1], 2)["instance_id"])
+
+    def test_independent_request_budget_records_and_native_limits(self):
+        async def chat(req):
+            body = await req.json()
+            limit = body["max_tokens"]
+            return {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": ""}}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": limit,
+                              "completion_tokens_details": {"reasoning_tokens": 2},
+                              "qe_generation": {"output_limit": limit, "context_room": 100,
+                                                "thinking_budget": 4, "stop_reason": "max_output_tokens"}}}
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            ids = []
+            for limit, thread in ((5, "private-worker-a"), (9, "private-worker-b")):
+                r = client.post("/v1/responses", headers={"thread-id": thread, "x-openai-subagent": "collab_spawn",
+                    "x-codex-parent-thread-id": "private-parent"}, json={"input": "private", "max_output_tokens": limit})
+                self.assertEqual(r.json()["status"], "incomplete")
+                ids.append(r.json()["id"])
+            stats = client.get("/v1/codex/diagnostics").json()
+        self.assertEqual(stats["active_budget_requests"], [])
+        rows = {r["response_id"]: r for r in stats["recent_budget_requests"]}
+        a, b = (rows[i] for i in ids)
+        self.assertNotEqual(a["thread_hash"], b["thread_hash"])
+        self.assertEqual(a["parent_thread_hash"], b["parent_thread_hash"])
+        self.assertEqual(a["agent_role"], "subagent")
+        for row, limit in ((a, 5), (b, 9)):
+            self.assertEqual(row["requested_output_tokens"], limit)
+            self.assertEqual(row["remaining_output_tokens"], 0)
+            self.assertEqual(row["remaining_thinking_tokens"], 2)
+            self.assertEqual(row["attempts"][0]["native_stop_reason"], "max_output_tokens")
+            self.assertEqual(row["complete_tool_calls"], 0)
+            self.assertTrue(row["transport_delivered"])
+        self.assertNotIn("private", json.dumps(stats))
+
+    def test_budget_ledger_disconnect_and_bounded_history(self):
+        ledger = BudgetLedger()
+        with patch.dict("os.environ", QE_CODEX_BUDGET_TRACE="0"):
+            for i in range(130):
+                rid = str(i)
+                ledger.begin(rid, {}, {}, None, "xhigh", 131072, False)
+                ledger.start_attempt(rid, 131072, None)
+                ledger.end(rid, False)
+        rows = ledger.snapshot()["recent_budget_requests"]
+        self.assertEqual(len(rows), 128)
+        self.assertEqual(rows[0]["response_id"], "2")
+        self.assertIsNone(rows[-1]["remaining_output_tokens"])
+        self.assertEqual(rows[-1]["termination_reason"], "transport_interrupted")
+        self.assertEqual(native_stop_reason("length", 10, 20, 10), "context_limit")
+        self.assertEqual(native_stop_reason("length", 20, 20, 100), "max_output_tokens")
+        self.assertEqual(native_stop_reason("length", 10, 20, 100, "prose_repetition"), "prose_repetition")
 
     def test_real_marker_ids_and_partial_calls(self):
         # First 11 is quoted inside reasoning. Second and third start real calls.

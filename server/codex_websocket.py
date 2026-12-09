@@ -177,6 +177,10 @@ def install_websocket(app, responses, metrics):
                     if stream is not None:
                         await stream.aclose()
                 finally:
+                    if scope is not None:
+                        rid = scope.pop("qe_codex_budget_id", None)
+                        if rid is not None:
+                            metrics.budget.end(rid, terminal)
                     if scope is not None and "qe_codex_metrics_scope" in scope:
                         if started and not terminal:
                             metrics.add(stream_disconnects=1)
