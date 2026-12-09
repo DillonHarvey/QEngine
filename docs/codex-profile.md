@@ -30,3 +30,7 @@ Qwen entries including all reasoning aliases advertise `tool_mode: code_mode_onl
 The Codex client owns discovery, execution and permissions. Do not disable MCP servers to reduce prompt size. Start a fresh Codex session after updating the server/profile. Strict Code Mode requires a working `codex-code-mode-host` companion. If necessary, deliberately start QEngine with `QENGINE_CODEX_TOOL_MODE=direct` for compatibility (or `code_mode` for optional Code Mode), restart the server and refresh the profile. Non-Qwen checkpoints retain their direct-mode default. Do not mix modes across replicas.
 
 Validate with fresh hey sessions, local read-only commands, MCP discovery/execution, concurrent calls, subagents and /goal. Compare actual logical input tokens, not just cached input. CPU tests simulate the model; real Windows/CUDA/Codex validation is required before claiming a token reduction.
+
+The native Windows single-server startup refreshes the local Qwen profile on a loopback port 8080. The profile preserves a valid selected model alias, reasoning preference, reasoning-summary setting and provider-specific options when refreshed. Set `QENGINE_CODEX_AUTO_PROFILE=0` to opt out of server-side refresh. A supervised launch with `--home` updates only the requested profile directory.
+
+See the pinned source matrix, CPU host checks and Windows live test commands in the [Code Mode acceptance guide](codex-code-mode-acceptance.md).

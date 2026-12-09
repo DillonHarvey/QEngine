@@ -1,0 +1,77 @@
+# Codex Code Mode compatibility and acceptance
+
+The protocol baseline is upstream Codex CLI 0.174.0, tag `rust-v0.174.0`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`. QEngine adapts the model to the tool declarations on each Responses request. Codex runs the JavaScript and owns the tools, execution cells, approvals, sandbox and agents.
+
+## Protocol matrix
+
+| Capability | QEngine handling | Evidence and limits |
+| --- | --- | --- |
+| Code Mode selection | Qwen model entries and reasoning aliases default to `code_mode_only` with `supports_search_tool`. Generated named profile enables the four Code Mode features. Explicit direct mode is supported. | Upstream catalog mode takes precedence over feature flags. Strict-only mode stays strict when the host is unavailable. [Mode selection](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/core/src/tools/mod.rs) · [Features](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/features/src/lib.rs) |
+| Freeform execution | Native Qwen tool envelope carries the exact JavaScript input. The request registry restores the original custom name and namespace and preserves call/item identities. | The upstream exec grammar accepts source and an optional first-line pragma. QEngine reserves native delimiter lines and rejects ambiguous batches. JavaScript syntax and runtime exceptions belong to the client. [Exec declaration](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/core/src/tools/code_mode/execute_spec.rs) |
+| JSON functions, namespaces, tool choice, parallel calls | Request-scoped aliases, offline schema validation, selected/allowed/required tools and all-or-nothing batch admission. | Function arguments travel as a JSON string. Custom input travels as an uninterpreted string. [Wire item definitions](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/protocol/src/models.rs) |
+| Discovery | `ALL_TOOLS`, nested ranked search and deferred schemas are provided by Codex. QEngine transports client-side `tool_search_call`, search outputs, namespaces and incremental additions. | Client-side discovery can change between calls. The adapter handles the stock removal/update wording and structured declarations. Arbitrarily customized prose does not authorize a shell bridge. A client owns the complete private inventory. [Description format](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/code-mode-protocol/src/description.rs) · [Incremental updates](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/core/src/context/world_state/top_level_tools.rs) |
+| Async cells and interruption | Exec and wait replay as separate tool types. Cell IDs, partial results, repeated notifications and final results remain client data. A declared wait function can carry its terminate argument. | The bundled function requires `cell_id` and permits `yield_time_ms`, `max_tokens`, `terminate`. QEngine stores no cell scheduler. [Wait declaration](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/core/src/tools/code_mode/wait_spec.rs) · [Wait handler](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/core/src/tools/code_mode/wait_handler.rs) |
+| Subagents and goals | Each agent has its own requests, identities, scoped history and selected tools. QEngine transports agent tool calls and goal continuations. | The runner checks the real goal-completed event and verifies subagent spawn plus result exchange. Codex exec serializes only certain collaboration events, including spawn, send-input, wait/resume and close. [CLI event mapping](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/exec/src/event_processor_with_jsonl_output.rs) · [Goal lifecycle](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/app-server/tests/suite/v2/thread_goal_empty_responses.rs) |
+| Streaming and request cancellation | HTTP SSE provides creation, progress, item, text/reasoning or tool deltas, and one terminal event on a writable stream. Invalid batches have no runnable item. Disconnects propagate to inference and replica workers. | Pinned Codex consumes custom-input deltas and completed output items. Function-argument delta/done events are accepted informational events. A closed connection cannot receive a terminal frame. Background Responses jobs, provider WebSockets and the OpenAI background cancel endpoint are outside this local synchronous HTTP provider. [Codex SSE decoder](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/codex-api/src/sse/responses.rs) |
+| Replay and compaction | Supports `previous_response_id`, full replay, result-only continuation, dynamic tool metadata and QEngine compaction references. Explicit thread IDs scope continuity. | Fresh sessions do not inherit another conversation. Opaque summaries refer to the producing QEngine store. Shared storage or origin routing is necessary across replicas. [Response and compaction items](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/protocol/src/models.rs) |
+| Reasoning and model discovery | Catalog reports fitted per-agent context and supported efforts. Responses include optional generated reasoning summaries. | Raw hidden reasoning is not a public reasoning summary. Catalog aliases address one loaded checkpoint. [Model metadata](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/protocol/src/openai_models.rs) |
+| Native constraints and persistent cache | Tool envelopes use the existing token mask/verification path. Matching prompt prefixes may reuse compatible live or persisted state. Changes to relevant tokenizer/template/model inputs affect the compatibility signature. | Validation includes CPU simulated tokens, optional real checkpoint tokenizer, source/build checks and a real GPU workload. First-attempt validity, DFlash effects, 12–15k input and ≥99% cache hit require local measurements. |
+| Hosted features and media | Direct client tools execute under the client. Structured text and supported inline images replay through QEngine's supported model modalities. | Provider-hosted web search, image generation, remote MCP execution, foreign encrypted content and full audio replay need separate provider support. Client tool success is directly asserted by the acceptance client and cannot be inferred from a valid transport item alone. |
+
+## Reproducible checks
+
+From the checked-out repository run the CPU tests in `.github/workflows/codex-cpu.yml`. The `interoperability` job installs the exact Codex CLI and calls the real host against a loopback QEngine adapter with scripted model output. Each CI artifact contains structural request captures collected by that job. Captures omit paths, instructions, tool arguments and results. The committed sample under `tests/fixtures/codex` is from the named older client version.
+
+For an installed Codex CLI 0.174.0 with its official host and the Python dependencies listed in the workflow, the following are independent commands.
+
+```powershell
+python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
+python tests/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json
+python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
+```
+
+The normal smoke uses read-only permissions and verifies a real V8 calculation, a yielded cell, an explicit wait, matching result IDs and a final model-facing message. The no-environment smoke uses an app-server thread without attached filesystem environments. The goal smoke sets a genuine thread goal through the public app-server API and waits for Codex to confirm completion. All three replace generation with fixed output.
+
+### Windows GPU acceptance
+
+Use a rebuilt native executable/DLL from this branch, the Windows Qwen profile and an otherwise idle server. Reusing the current launcher preserves the machine's checkpoint, fitted context, RAM pool and persistent cache settings. Stop the server gracefully before switching configurations. Keep its existing disk cache. Start a new Codex process after a profile refresh. The single-server Windows launcher automatically refreshes a local Qwen endpoint on port 8080. For a non-default endpoint use `python server/codex_profile.py --base-url http://127.0.0.1:PORT/v1`.
+
+In PowerShell, set the two options **in the terminal that starts QEngine** and run the usual launcher in that terminal. Repeat for the four combinations in the table. Values reported by `/v1/codex/diagnostics` must match the requested settings. The loaded-drafter flag confirms availability; Qwen4 may still choose MTP for individual steps. Keep the same build, model, tokenizer, server settings and cache directory between a matrix run and its restore.
+
+| Matrix | Server environment `FLASH_DFLASH` | Server environment `QE_CODEX_TOOL_GRAMMAR` | Arguments for both commands |
+| --- | ---: | ---: | --- |
+| DFlash2 and constrained | 1 | 1 | `--dflash on --grammar on` |
+| DFlash2 and unconstrained | 1 | 0 | `--dflash on --grammar off` |
+| MTP and constrained | 0 | 1 | `--dflash off --grammar on` |
+| MTP and unconstrained | 0 | 0 | `--dflash off --grammar off` |
+
+Example for the first row, using the model path on the local machine and two PowerShell terminals.
+
+```powershell
+$env:FLASH_DFLASH = '1'
+$env:QE_CODEX_TOOL_GRAMMAR = '1'
+```
+
+Start the existing launcher. If starting the single server directly from its configured Python environment, this invocation reads the checkpoint and the same cache settings as that environment. Set `$env:FLASH_DFLASH_MODEL` to the actual drafter safetensors path if the checkpoint is outside standard locations.
+
+```powershell
+$model = 'C:\Users\Dillon\Desktop\Qwen4\Models\Qwen4-35B-A3B-KF4-DenseINT8-QEngine'
+python server/codex_profile.py --launch -- --model "$model" --port 8080 --devices 0,1 --max-ctx 1M --reasoning-effort xhigh
+```
+
+In the test terminal run this command after the server is ready. The default three trials cover each advertised reasoning level. On the described Qwen4 catalog this yields 180 observed client tasks per matrix combination. The results file is updated after every task. It contains statistics and failure categories. A private temporary workspace and one synthetic read-only MCP server provide verifiable challenges without using a personal connector for the test.
+
+```powershell
+$model = 'C:\Users\Dillon\Desktop\Qwen4\Models\Qwen4-35B-A3B-KF4-DenseINT8-QEngine'
+python tests/codex_live_acceptance.py --dflash on --grammar on --tokenizer "$model\tokenizer.json" --report acceptance-on-on.json --trials 3
+```
+
+After the run, gracefully stop and restart QEngine using identical settings. Before any other workload, check the saved prefix with the same report. The runner verifies that the QEngine instance ID changed and that at least 99% of the identical probe's input came from cache.
+
+```powershell
+python tests/codex_live_acceptance.py --phase restore --dflash on --grammar on --tokenizer "$model\tokenizer.json" --report acceptance-on-on.json
+```
+
+Run the other rows with the corresponding flags and a distinct report file. A failed task, stream disconnect, invalid call, failed restoration or reliability below threshold returns a nonzero exit. Read the per-task outcome and server counters alongside the CLI usage. Retries and shell bridges have separate counters. The native fraction covers first-attempt native JS calls divided by all delivered native or bridged orchestration calls. Ordinary wait/function calls are outside that denominator.
+
+The 12,000–15,000 input-token band is the supplied baseline under Dillon's original local configuration. The CLI's installed skills, date, workspace path and offered tools can change the measured value. If establishing a different controlled baseline, pass measured limits using `--min-context` and `--max-context`, retain the original failing run and explain the difference using top-level tool count, tool bytes and initial logical versus cached input. No tool schema, secret, generated command or private connector output is needed in a shared report.
