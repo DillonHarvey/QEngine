@@ -290,7 +290,21 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
         if durable is not None:
             durable.close()
 
-    app.add_event_handler("shutdown", close_stores)
+    # Chain the existing lifespan rather than using removed FastAPI event APIs.
+    # TestClient and ASGI servers both execute this, releasing SQLite handles
+    # before temporary directories are deleted (particularly on Windows).
+    from contextlib import asynccontextmanager
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        try:
+            async with original_lifespan(application) as state:
+                yield state
+        finally:
+            close_stores()
+
+    app.router.lifespan_context = lifespan
 
     def lookup(rid):
         return records.get(rid) or (durable.get(rid) if durable is not None else None)
