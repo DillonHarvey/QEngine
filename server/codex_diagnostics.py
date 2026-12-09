@@ -57,6 +57,9 @@ COUNTERS = (
     "summary_jobs_started", "summary_jobs_preempted", "summary_inference_calls", "summary_inference_ns",
     "summary_inference_input_tokens", "summary_inference_cached_tokens", "summary_inference_output_tokens",
     "summary_blocking_calls", "summary_blocking_ns", "websocket_active_warmups", "active_compactions",
+    "repetition_guidance_requests", "repetition_polling_exempt_requests",
+    "repetition_command", "repetition_read", "repetition_test", "repetition_failed_edit",
+    "repetition_failed_agent", "repetition_resolved_investigation", "repetition_commentary", "repetition_reasoning",
 )
 
 

@@ -259,3 +259,7 @@ Added request-local classification and actionable recovery guidance for matched 
 
 
 P0: user's third non-temp scripted restricted report shows WinError 5 during absolute-path stat, mismatched cwd, missing relative target, exact patch transport and no file changes. User explicitly clarified ordinary Codex uses Code Mode Only with full access and no sandbox. Previous acceptance used workspace-write plus unelevated, a different configuration. Added opt-in scripted-native-only --full-access to request the official CLI mode and omit Windows backend overrides. Default restricted tests, CI permissions and production settings unchanged. No live inference is allowed in full-access diagnostic mode. Full-access host acceptance and exact restricted-mode cause remain unverified.
+
+## P1 — intelligent repetition detection
+
+Implemented bounded task-local evidence comparison for commands, unchanged reads, tests, failed edits and agents, completed-plan investigation, commentary and replayed reasoning. Polls and transient failures are exempt; possible mutations and changed evidence invalidate stale observations. Guidance is render-only, enabled by default, and exposes aggregate diagnostics. Existing native generation safety guards and independent error recovery remain intact. See [policy, controls and limitations](docs/codex-repetition.md). Added CPU regression coverage and a Windows/Ubuntu CI entry; CI and live model results have not yet been verified by this implementation.
