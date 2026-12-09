@@ -3798,14 +3798,22 @@ class Job:
             # as soon as the client has the reply, so they run before done (review q27_1card3 M1: a fast agent turn
             # inside the release window would otherwise re-tokenize the reply text and miss the prefix cache)
             keep_out = None
-            if getattr(self, "det", None) and not getattr(self.ids, "mm", None) and (
+            discard = bool(self.p.get("codex_response") and (
+                self.cancelled() or getattr(self, "shut", False) or self.finish != "stop"
+                or getattr(self, "codex_guard_reason", None) or (not call and not unmark(ans).strip())))
+            if not discard and getattr(self, "det", None) and not getattr(self.ids, "mm", None) and (
                     not self.cut or getattr(self, "keep", None) is not None):
                 keep_out = self.det.ids if not self.cut else self.det.ids[:self.keep]
                 if not promoted:  # (the next turn renders a </think> the tokens don't have: not a changed reply)
                     self.gen.remember(self.affinity, self.ids, keep_out)
                 self.gen.remember_turn(self.ids, keep_out)
             self.done.set()
-            self.gen.engine.release(self.slot)
+            engine = self.gen.engine
+            if discard and hasattr(engine, "discard_reply"):
+                engine.discard_reply(self.slot)
+                self.gen.cur_slot = -1
+            else:
+                engine.release(self.slot)
             if getattr(self, "client_gone", False):
                 self.gen.cancel_note(self, f"it generated ({getattr(self, 'n', 0)} tokens out)")
             if keep_out is not None:
@@ -3815,7 +3823,12 @@ class Job:
     def fail(self, ex):
         if self.slot >= 0:
             try:
-                self.gen.engine.release(self.slot)
+                engine = self.gen.engine
+                if self.p.get("codex_response") and hasattr(engine, "discard_reply"):
+                    engine.discard_reply(self.slot)
+                    self.gen.cur_slot = -1
+                else:
+                    engine.release(self.slot)
             except Exception:
                 pass
         self.error = ex

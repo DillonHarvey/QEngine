@@ -41,6 +41,7 @@ int qe_spec_step(void* e, int* out);
 int qe_last_reused(void* e);  // prompt tokens taken from cache by the last start
 int qe_last_slot(void* e);    // slot of the last start / start_finish
 void qe_release(void* e, int slot);  // generation over; its tokens stay cached for the next turn
+void qe_discard_reply(void* e, int slot);  // optional: abandon incomplete/failed reply, preserve independent prefixes
 void qe_prefill_cancel(void* e, int slot);  // optional: the client of the slot's prompt in flight left; qe_release follows
 
 // ======================================================= TIER 1: single functions (each optional)

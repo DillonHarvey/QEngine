@@ -139,6 +139,7 @@ class CompletionTests(unittest.TestCase):
         async def body():
             yield 'data: {"qe_tool_parse_error":true,"choices":[{"delta":{"content":"broken tool"}}]}\n\n'
             yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield 'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
             yield "data: [DONE]\n\n"
         _, ev = self.run_case([lambda: StreamingResponse(body()), lambda: chunks([{"content": "Recovered"}])])
         self.assertEqual(ev[-1]["type"], "response.completed")

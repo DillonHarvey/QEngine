@@ -1446,11 +1446,12 @@ struct FE {
         each([&](Worker* w) { const unsigned x = w->take_nf(); std::lock_guard<std::mutex> l(mm); m |= x; }, "take_nf");
         return m;
     }
-    void fault(int s, const char* what, int pos) {
+    void fault(int s, const char* what, int pos, bool numerical = true) {
         Slot& q = sl[s];
         char b[640];
-        snprintf(b, sizeof b, "non-finite values in the forward (%s, slot %d, position %d, %zu tokens, conversation %d, "
-                 "steering %s)", what, s, pos, q.hist.size(), q.conv ? q.conv->id : -1,
+        snprintf(b, sizeof b, "%s (%s, slot %d, position %d, %zu tokens, conversation %d, "
+                 "steering %s)", numerical ? "non-finite values in the forward" : "invalid speculative acceptance",
+                 what, s, pos, q.hist.size(), q.conv ? q.conv->id : -1,
                  q.conv && q.conv->steer >= 0 ? "on" : "off");
         std::string env;
         for (char** v = environ; v && *v; v++)
@@ -1534,7 +1535,7 @@ struct FE {
             const bool keep_it = budget && kve::reachable(*c);
             const int id = c->id, prio = c->prio, kept = c->kv_n;
             const size_t u0 = hpool.used();
-            if (dk && keep_it && q.synced && !q.fault) dk_enqueue(*c, false);
+            if (dk && keep_it && q.synced && !q.fault && !q.active) dk_enqueue(*c, false);
             if (!keep_it) forget(c);
             if (part && keep_it)
                 fprintf(stderr, "[qflash] archive: conversation %d (%zu tokens, prio %d) left VRAM, the archive could not take all of it: "
@@ -2477,7 +2478,9 @@ struct FE {
     // bound (a skipped one is written by the next reply's or the idle save), and the conversation's write in flight finishes
     // (a newer one waits behind it and replaces only a queued one)
     void dk_enqueue(Conv& c, bool force, bool eager = false) {
-        if (!dk || c.dk_no || (int)c.toks.size() < dk_min) return;
+        // Active and parked requests have not completed.
+        if (!dk || c.dk_no || c.parked > 0 ||
+            (c.slot >= 0 && sl[c.slot].active) || (int)c.toks.size() < dk_min) return;
         const double t = now_ms();
         if (t < dk_retry_at) return;
         const uint64_t sig = dk_sig(c);
@@ -6925,6 +6928,16 @@ static int spec_step_impl(void* p, int* out) {
             }
         };
         e->run("spec_step_impl");
+        // Never publish invalid verification results to host history.
+        if (e->take_nf()) {
+            e->fault(e->cs, "constrained decode", (int)q.hist.size());
+            return 0;
+        }
+        if (cnt < 1 || cnt > kv + 1 || std::any_of(em.begin(), em.begin() + cnt,
+                [](int t) { return t < 0 || t >= VOCAB; })) {
+            e->fault(e->cs, "constrained decode", (int)q.hist.size(), false);
+            return 0;
+        }
         e->prev_lk = false;
         e->lk_next = 0;
         q.lk_stale = true; q.ck = -1;
@@ -7434,7 +7447,8 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     // ahead (bahead), so the caller's buffers are read by this step only. With no drafts each slot still has its
     // single target mask row. Mode B, per-slot logprobs and FLASH_CON_BATCH=0 retain the individual path.
     static const bool conb_on = env_int("FLASH_CON_BATCH", 1) != 0;
-    auto conb = [&](const Slot& q) { return q.con && conb_on && !e->ppb && !q.lp && q.fz.empty(); };
+    static const bool conb_zero = env_int("FLASH_CON_BATCH_K0", 0) != 0;
+    auto conb = [&](const Slot& q) { return q.con && conb_on && !e->ppb && (kb > 0 || conb_zero) && !q.lp && q.fz.empty(); };
     auto conlim = [&](int s) {
         const Slot& q = e->sl[s];
         int l = std::max(0, std::min({e->sio(s)[16], kb, (int)Worker::MASK_ROWS - 1}));
@@ -7631,7 +7645,7 @@ void qe_expert_cache_stats(void* p, long long* out) {
 
 int qe_last_reused(void* p) { return ((FE*)p)->last_reused; }
 int qe_last_slot(void* p) { FE* e = (FE*)p; return e->batch_api ? e->last_pf_slot : 0; }
-void qe_release(void* p, int slot) {
+static void release_impl(void* p, int slot, bool discard) {
     FE* e = (FE*)p;
     e->drain();
     // FLASH_EC_VERIFY=2 (debug): every live expert-cache slot (the lent slot-state blocks too) against its host group at
@@ -7670,7 +7684,7 @@ void qe_release(void* p, int slot) {
             }
     e->ppb_quiesce(sid, true);  // mode B: its prompt's micro-batches still queued are skipped, the running ones finish
     e->pfs.remove_if([&](const FE::Pf& x) { return x.slot == sid; });  // a prompt abandoned in flight
-    if (ppb_row == -2 && !q.fault) {  // no consistent live end: the slot goes without an archive write (the archive keeps its earlier state)
+    if (ppb_row == -2 && !q.fault && !discard) {  // no consistent live end: the slot goes without an archive write (the archive keeps its earlier state)
         q.active = false;
         if (q.con) {
             q.con = false;
@@ -7688,19 +7702,23 @@ void qe_release(void* p, int slot) {
     }
     if (ppb_row >= 0 && e->log)
         fprintf(stderr, "[qflash] PP: slot %d prompt cancelled in the pipeline at row %d (from %d)\n", sid, ppb_row, ppb_i0);
-    if (q.fault) {  // failed by the NaN guard: its conversation is gone, the slot and its region are freed
+    if (q.fault || discard) {  // fault or rejected/cancelled reply: no generated suffix is admitted
         q.active = false;
         if (q.con) {
             e->job = [&](int r) { e->W[r]->set_constrained(sid, false); };
             e->run("qe_release");
         }
         if (q.conv) e->forget(q.conv);  // never a source again (the next turn recomputes it)
-        {
+        if (q.fault) {
             auto st = std::move(q.f_st);
             auto segs = std::move(q.f_segs);
-            e->drop_source(st, segs);  // [q4-archive-nan] nor what it resumed from
+            e->drop_source(st, segs);  // only faults implicate source bytes
         }
-        e->evict_slot(sid, true, "fault (NaN guard)");
+        if (q.ban) {
+            q.ban = false;
+            e->each([&](Worker* w) { w->set_ban(sid, nullptr, 0); }, "discard reply");
+        }
+        e->evict_slot(sid, false, discard ? "discard incomplete reply" : "fault (NaN guard)");
         e->update_top();
         e->rebind();
         return;
@@ -7739,6 +7757,10 @@ void qe_release(void* p, int slot) {
         e->each([&](Worker* w) { w->set_ban(s, nullptr, 0); }, "qe_release");
     }
 }
+
+void qe_release(void* p, int slot) { release_impl(p, slot, false); }
+void qe_discard_reply(void* p, int slot) { release_impl(p, slot, true); }
+
 // ---- [qfn-ttft-park] park / unpark (the 27B's [q27-park-c] design): a reply beyond the decode seats gets its first token
 // from a prompt seat and is parked: its host fields and each card's per-slot rows (speculative state with the drafts,
 // sampling parameters with their counter, penalty counts) go to a record, its conversation is held (archive copy never
@@ -7918,10 +7940,24 @@ void qe_park_drop(void* p, int h) {
     if (it->second.pf_slot >= 0) {  // a resume in progress (qe_unpark -4): its slot goes, the conversation was counted already
         const int s = it->second.pf_slot;
         e->parked.erase(it);
-        qe_release(p, s);
+        qe_discard_reply(p, s);
         return;
     }
-    if (Conv* c = e->conv_by_id(it->second.conv)) c->parked = std::max(0, c->parked - 1);
+    // Only abandon the exact parked branch; a later owner is left alone.
+    const auto& rec = it->second;
+    if (Conv* c = e->conv_by_id(rec.conv)) {
+        c->parked = std::max(0, c->parked - 1);
+        if (!c->parked) {
+            if (c->slot >= 0) {
+                const int s = c->slot;
+                const Slot& q = e->sl[s];
+                if (!q.active && q.conv == c && q.hist == rec.hist && q.pending == rec.pending)
+                    qe_discard_reply(p, s);
+            } else if (c->toks == rec.hist) {
+                e->forget(c);
+            }
+        }
+    }
     e->parked.erase(it);
 }
 

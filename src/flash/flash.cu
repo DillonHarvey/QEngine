@@ -11620,7 +11620,10 @@ void Worker::spec_launch(int k, bool lookup, int planned_depth) {
         tp_stamp();
         dpath_use(0);
         CUDA_CHECK(cudaSetDevice(dev_));
-        const int mode = dfl_pick();
+        // Constrained steps default to MTP proposals until constrained DFlash
+        // has passed live parity. Ordinary DFlash remains available.
+        static const bool constrained_dfl = env_int("FLASH_DFLASH_CONSTRAINED", 0) != 0;
+        const int mode = planned_depth >= 0 && (!constrained_dfl || planned_depth == 0) ? 0 : dfl_pick();
         // k caps the verified drafts (reply limit / context end; fewer than the drafts present is always valid)
         // A constrained step verifies the caller's uploaded, grammar-checked drafts.
         const int kv = planned_depth >= 0 ? k : std::max(0, std::min(dfl_kv_, k));

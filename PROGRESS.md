@@ -113,3 +113,7 @@ The table lists the GitHub branch hashes in delivery order. The final report-onl
 ## Live incident 3d656fc — containment patch
 
 70,579 generated tokens for a greeting, one cancelled stream, a separate cold prefill non-finite fault. Bound default output, Qwen thinking, and the total retry budget; detect repeated prose and reject incomplete calls. Experimental always-on Code Mode GPU grammar is opt-in; native freeform parsing, validation and client-owned execution stay enabled. This is containment, not proof of the CUDA root cause. Live RTX 3090 testing is required.
+
+### Native containment and archive admission
+
+Constrained steps default to MTP proposals, with DFlash2 still available for ordinary decoding. Experimental constrained DFlash and zero-draft constrained batching have explicit opt-ins. The verifier rejects non-finite or invalid acceptance before history publication; the optional discard API releases cancelled/incomplete branches without disk admission. Parked replies cannot be persisted as completed turns. Live numerical parity remains unverified.

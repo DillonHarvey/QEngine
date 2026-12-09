@@ -31,6 +31,7 @@ SIGS = {
     "qe_last_reused": (c_int, [c_void_p]),
     "qe_last_slot": (c_int, [c_void_p]),
     "qe_release": (None, [c_void_p, c_int]),
+    "qe_discard_reply": (None, [c_void_p, c_int]),
     "qe_par_info": (c_int, [c_void_p, c_char_p, c_int]),
     # ---- optional
     "qe_vocab": (c_int, [c_void_p]),
@@ -504,6 +505,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         self._active.discard(slot)
         self._pending.pop(slot, None)
         self.lib.qe_release(self.h, slot)
+
+    def discard_reply(self, slot):
+        """Drop an unsuccessful reply branch without archiving its suffix."""
+        if "qe_discard_reply" not in self.fns:
+            self.release(slot)
+            return
+        self._active.discard(slot)
+        self._pending.pop(slot, None)
+        self.lib.qe_discard_reply(self.h, slot)
 
     def prefill_cancel(self, slot):
         """[glm-rel-pfgate] stop the slot's prompt inside its prefill (optional; the engine keeps what it finished)."""
