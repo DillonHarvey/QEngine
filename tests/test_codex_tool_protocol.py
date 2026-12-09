@@ -52,6 +52,70 @@ class ProtocolTests(unittest.TestCase):
                                      {"type": "function_call_output", "name": "goal", "output": "local result"}]})
         self.assertEqual(out["messages"][-1]["role"], "user")
 
+    def test_discovery_schemas_not_duplicated_in_visible_output(self):
+        large = ns("files")
+        large["tools"][0]["parameters"]["properties"]["path"]["description"] = "SCHEMA_SENTINEL" * 1000
+        out, _ = translate({"tools": [SEARCH], "input": [
+            {"type": "tool_search_call", "call_id": "call_s", "execution": "client", "arguments": {"query": "files"}},
+            {"type": "tool_search_output", "call_id": "call_s", "execution": "client", "tools": [large]}]})
+        output = out["messages"][-1]
+        self.assertNotIn("SCHEMA_SENTINEL", output["content"])
+        self.assertEqual(output["_qe_codex_tools"], [large])
+        self.assertIn(wire_name("files", "read"), output["content"])
+        self.assertIn("SCHEMA_SENTINEL", json.dumps(out["tools"]))
+        replay, _ = translate({"input": "continue", "tools": [SEARCH]}, out["messages"])
+        self.assertEqual(len(replay["tools"]), 2)
+
+    def test_code_mode_exec_stream_and_replay(self):
+        # Simulate native model output. Codex, not QEngine, executes JavaScript.
+        source = '// @exec: {"yield_time_ms":1000}\nconst r = await tools.mcp__files__read({path:"café"});\ntext(r);'
+        exec_tool = {"type": "custom", "name": "exec",
+                     "description": "Run JavaScript code. Discover nested tools through ALL_TOOLS.",
+                     "format": {"type": "grammar", "syntax": "lark", "definition": r"start: /[\s\S]+/"}}
+        wait_tool = {"type": "function", "name": "wait", "parameters": {"type": "object",
+                     "properties": {"cell_id": {"type": "string"}}}}
+        tools = [{"type": "namespace", "name": "functions", "tools": [exec_tool, wait_tool]}]
+        alias = wire_name("functions", "exec")
+        seen = []
+        async def chat(req):
+            b = await req.json()
+            seen.append(b)
+            if len(seen) == 1:
+                delta = {"tool_calls": [{"index": 0, "id": "call_exec", "function": {
+                    "name": alias, "arguments": json.dumps({"input": source}, ensure_ascii=False)}}]}
+                finish = "tool_calls"
+            else:
+                delta = {"content": "ok"}
+                finish = "stop"
+            async def chunks():
+                yield "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(chunks())
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            res = client.post("/v1/responses", json={"input": "read a file", "tools": tools, "stream": True})
+            self.assertEqual(res.status_code, 200)
+            events = [json.loads(l[6:]) for l in res.text.splitlines() if l.startswith("data: ")]
+            self.assertEqual(events[-1]["type"], "response.completed")
+            item = events[-1]["response"]["output"][0]
+            self.assertEqual((item["type"], item["namespace"], item["name"], item["call_id"]),
+                             ("custom_tool_call", "functions", "exec", "call_exec"))
+            self.assertEqual(item["input"], source)
+            self.assertEqual(len(seen[0]["tools"]), 2)
+            self.assertTrue(any(e["type"] == "response.custom_tool_call_input.delta" and e["delta"] == source for e in events))
+            self.assertTrue(any(e["type"] == "response.custom_tool_call_input.done" and e["input"] == source for e in events))
+            res2 = client.post("/v1/responses", json={"previous_response_id": events[-1]["response"]["id"],
+                               "input": [{"type": "custom_tool_call_output", "call_id": "call_exec", "output": "file contents"}],
+                               "tools": tools, "stream": True})
+            self.assertEqual(res2.status_code, 200)
+            events2 = [json.loads(l[6:]) for l in res2.text.splitlines() if l.startswith("data: ")]
+            self.assertEqual(events2[-1]["type"], "response.completed")
+            self.assertEqual(seen[-1]["messages"][-1]["tool_call_id"], "call_exec")
+            self.assertEqual(len(seen[-1]["tools"]), 2)
+            prior = next(c for m in seen[-1]["messages"] for c in m.get("tool_calls", []) if c["id"] == "call_exec")
+            self.assertEqual(json.loads(prior["function"]["arguments"])["input"], source)
+
     def test_additional_tools(self):
         out, _ = translate({"input": [{"type": "additional_tools", "role": "developer", "tools": [ns("new")]},
                                      {"role": "user", "content": "read"}]})

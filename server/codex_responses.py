@@ -170,7 +170,13 @@ def translate(body, history=(), content_store=None, registry=None):
         elif kind == "custom":
             name = tool["name"]
             custom.add(name)
-            tools.append({"type": "function", "function": {"name": name, "description": tool.get("description", ""), "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}}})
+            # Qwen emits JSON function arguments; Codex receives raw freeform input.
+            description = (tool.get("description") or "") + (
+                "\nPass the exact raw tool input as the JSON string field input. "
+                "Do not wrap the input in Markdown fences or a second JSON object.")
+            tools.append({"type": "function", "function": {"name": name, "description": description,
+                          "parameters": {"type": "object", "properties": {"input": {"type": "string"}},
+                                         "required": ["input"], "additionalProperties": False}}})
         else:
             skipped.append(kind)
     if skipped:
@@ -324,12 +330,21 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
 
     trace = os.environ.get("QE_CODEX_CONTEXT_TRACE", "1") != "0"
 
-    def trace_context(context, translated, wire_bytes):
+    def trace_context(context, translated, wire_bytes, wire_body):
         if trace:
+            def json_bytes(value):
+                return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            wire_tools = wire_body.get("tools") or []
+            model_tools = translated.get("tools") or []
+            # Serialized byte counts, not token estimates. Never log payload contents.
             print(f"[codex] context mode={context.mode} wire_bytes={wire_bytes} "
                   f"input_items={context.input_count} inherited_messages={len(context.history)} "
                   f"replayed_items_removed={context.replayed} "
-                  f"prompt_messages={len(translated['messages'])}", flush=True)
+                  f"prompt_messages={len(translated['messages'])} "
+                  f"wire_tool_entries={len(wire_tools)} wire_tools_json_bytes={json_bytes(wire_tools)} "
+                  f"model_tool_count={len(model_tools)} model_tools_json_bytes={json_bytes(model_tools)} "
+                  f"wire_input_json_bytes={json_bytes(wire_body.get('input'))} "
+                  f"wire_instructions_json_bytes={json_bytes(wire_body.get('instructions'))}", flush=True)
 
     def save(body, translated, response, assistant, context):
         nonlocal record_bytes
@@ -367,7 +382,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 return unavailable
             context = prepare_history(body, previous_record(body), req.headers)
             translated, _ = translate(context.body, context.history, content_store)
-            trace_context(context, translated, len(await req.body()))
+            trace_context(context, translated, len(await req.body()), body)
             if not translated["messages"]:
                 return error("empty compaction input", "input")
         except HistoryError as ex:
@@ -412,7 +427,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             context = prepare_history(body, previous_record(body), req.headers)
             registry = ToolRegistry()
             translated, custom = translate(context.body, context.history, content_store, registry)
-            trace_context(context, translated, len(await req.body()))
+            trace_context(context, translated, len(await req.body()), body)
         except HistoryError as ex:
             return error(str(ex), "previous_response_id")
         except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:

@@ -150,7 +150,24 @@ class ToolRegistry:
                         item = {"type": "message", "role": "user", "content": "[Client tool inventory updated]",
                                 "_qe_codex_tools": declarations}
                     else:
-                        item.update(type="function_call_output", name="tool_search", output=json.dumps(declarations, ensure_ascii=False),
+                        # Full schemas are already in the model's active tool list.
+                        # Preserve declarations for replay without a second visible copy.
+                        found = []
+                        def collect(spec, namespace=None):
+                            if spec.get("type") == "namespace":
+                                for child in spec.get("tools", []):
+                                    collect(child, spec.get("name"))
+                            elif spec.get("type") in ("function", "custom"):
+                                ns = spec.get("namespace", namespace)
+                                name = spec["name"]
+                                found.append({"name": name, "namespace": ns,
+                                              "model_tool_name": wire_name(ns, name)})
+                            else:
+                                found.append({"type": spec.get("type"), "name": spec.get("name")})
+                        for spec in declarations:
+                            collect(spec)
+                        item.update(type="function_call_output", name="tool_search",
+                                    output=json.dumps({"discovered_tools": found}, ensure_ascii=False),
                                     _qe_codex_tools=declarations)
                 elif kind in ("function_call", "custom_tool_call"):
                     item["name"] = self.register(kind, item.get("namespace"), item.get("name"))
