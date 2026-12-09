@@ -16,6 +16,8 @@ BAD = dict(CALL, function={"name": "not_available", "arguments": "{}"})
 
 
 def chunks(deltas, finish="stop", usage=None, done=True):
+    if usage is None:
+        usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
     async def body():
         for delta in deltas:
             yield "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": None}]}) + "\n\n"
@@ -66,7 +68,9 @@ class CompletionTests(unittest.TestCase):
              "prompt_tokens_details": {"cached_tokens": 9}, "completion_tokens_details": {"reasoning_tokens": 1}}
         reqs, ev = self.run_case([lambda: chunks([{"reasoning_content": "hidden"}, {"content": " \n"}], usage=u),
                                  lambda: chunks([{"tool_calls": [CALL]}], "tool_calls", v)])
-        self.assertEqual(reqs[0], reqs[1])
+        self.assertEqual(reqs[0]["max_tokens"] - reqs[1]["max_tokens"], 4)
+        self.assertEqual({k: v for k, v in reqs[0].items() if k != "max_tokens"},
+                         {k: v for k, v in reqs[1].items() if k != "max_tokens"})
         self.assertEqual(ev[-1]["type"], "response.completed")
         self.assertEqual(ev[-1]["response"]["output"][0]["call_id"], "call_good")
         self.assertEqual(ev[-1]["response"]["usage"]["output_tokens"], 7)
@@ -110,6 +114,14 @@ class CompletionTests(unittest.TestCase):
         _, ev = self.run_case([lambda: chunks([], finish=None)])
         self.assertEqual(ev[-1]["type"], "response.failed")
         self.assertEqual(ev[-1]["response"]["error"]["code"], "invalid_model_finish")
+
+    def test_total_budget_prevents_retry(self):
+        reqs, ev = self.run_case([lambda: chunks([{"reasoning_content": "hidden"}],
+                                                 usage={"prompt_tokens": 10, "completion_tokens": 2})],
+                                 extra={"max_output_tokens": 2})
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["max_tokens"], 2)
+        self.assertEqual(ev[-1]["type"], "response.failed")
 
     def test_length_is_incomplete_no_partial_tool(self):
         _, ev = self.run_case([lambda: chunks([{"tool_calls": [dict(CALL, function={"name": "shell", "arguments": "{"})]}], "length")])

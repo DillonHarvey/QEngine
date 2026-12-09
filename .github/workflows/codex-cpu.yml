@@ -23,6 +23,7 @@ jobs:
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v
+      - run: python tests/test_codex_guard.py -v
       - name: Fetch the official Qwen4 tokenizer and template at a pinned revision
         run: python tests/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
       - run: python tests/test_qwen_code_mode_native.py -v

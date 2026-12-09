@@ -1523,7 +1523,10 @@ class Generator:
         from codex_diagnostics import CodexDiagnostics
         grammar_available = (TOOL_FORMAT == "qwen" and self.tool_tier is not None
                              and all(self.tok.token_to_id(t) is not None for t in ("<tool_call>", "</tool_call>")))
-        self.code_mode_grammar = grammar_available and bool(env_int("QE_CODEX_TOOL_GRAMMAR", 1))
+        self.code_mode_grammar = grammar_available and bool(env_int("QE_CODEX_TOOL_GRAMMAR", 0))
+        if grammar_available and not self.code_mode_grammar:
+            print("[codex] Native tool parsing/validation on; experimental always-on token grammar off "
+                  "(QE_CODEX_TOOL_GRAMMAR=1 for live A/B testing)", flush=True)
         self.codex_metrics = CodexDiagnostics(dflash_loaded=getattr(self.engine, "dflash_loaded", None),
                                               grammar_available=grammar_available, grammar_enabled=self.code_mode_grammar)
         self.metrics = Metrics(stats, args.served_name)
@@ -3252,6 +3255,8 @@ class Job:
         self.n, self.finish, self.text_all, self.cut = 0, "length", "", False
         self.text_mk = ""
         self.loop_checked = 0
+        self.codex_prose_checked = 0
+        self.codex_guard_reason = None
         self.tc = None  # thinking state / forced close (server/think_budget.py)
         if g.think_ids.ok and g.think_ids.open_at_end(self.ids, g.im_start):
             self.tc = ThinkControl(self, self.p.get("think_budget"), g.think_ids, g.can_force,
@@ -3392,7 +3397,20 @@ class Job:
             p = repetition_period(self.det.ids, min_span=g.args.loop_guard_tokens)
             if p:  # degenerate loop: end the turn instead of streaming up to max_tokens of it
                 print(f"stopping a repetition loop (period {p} tokens) after {self.n} tokens", flush=True)
-                self.finish, stop_now = "stop", True
+                self.finish, stop_now = ("length" if self.p.get("codex_response") else "stop"), True
+                if self.p.get("codex_response"):
+                    self.codex_guard_reason = "exact_repetition"
+        if (not stop_now and self.p.get("codex_response") and self.n >= 1600
+                and self.n - self.codex_prose_checked >= 256 and not self.p.get("ignore_eos")):
+            self.codex_prose_checked = self.n
+            tool_token = getattr(g, "tool_tier_call", None)
+            if tool_token is None or tool_token not in self.det.ids:
+                from codex_guard import prose_loop
+                recent = g.tok.decode(self.det.ids[-3072:], skip_special_tokens=False)
+                if prose_loop(recent, reasoning=bool(self.tc and self.tc.open)):
+                    self.finish, stop_now = "length", True
+                    self.codex_guard_reason = "prose_repetition"
+                    print(f"[codex] stopping repeated prose after {self.n} tokens", flush=True)
         if stop_now or gdone or self.n >= self.max_new or len(self.ids) + self.n + 8 >= g.engine.slots[self.slot]:
             s += self.det.flush()  # the last text of the reply, whichever step it arrived in
         if STEP_PROF:
@@ -3440,6 +3458,9 @@ class Job:
             # at a time (step_logprobs): a close is started only after the step's last token, never between tokens the
             # same step already emitted (they would be checked against the close: "failed after 0 of N tokens")
             self.tc.after(pending)
+            if self.p.get("codex_response") and self.tc.failed:
+                self.finish, self.finished = "length", True
+                self.codex_guard_reason = "forced_close_failed"
         if self.tcb is not None and not self.finished:
             self.tcb_after(len(pending))
 
@@ -3720,6 +3741,8 @@ class Job:
                           "prefill_s": self.t1 - self.t0, "decode_s": t2 - self.t1,
                           "queue_s": max(0.0, self.t0 - self.t_enq)}
             if self.p.get("codex_response") and getattr(self, "det", None) is not None:
+                if getattr(self, "codex_guard_reason", None):
+                    self.stats["qe_generation_guard"] = self.codex_guard_reason
                 from codex_diagnostics import tool_token_count
                 token = self.gen.tok.token_to_id
                 self.stats["qe_tool_tokens"] = tool_token_count(
@@ -3992,6 +4015,8 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
             first = st
         no_calls = tchoice is not None and tchoice["mode"] == tool_choice.NONE
         calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls, req)
+        if getattr(req, "qe_codex_response", False) and st["finish"] in ("length", "content_filter"):
+            calls, raw_tool = [], ""
         empty = not calls and not parts["content"].strip() and st["finish"] == "stop"
         if st.get("cancelled"):  # [srv-disconnect] the client left: no retry
             break
@@ -4659,6 +4684,12 @@ def build_app(gen: Generator, args):
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
             ids.guard = None
         budget, budget_src = guard_budget(ids, budget, budget_src)
+        if (getattr(req, "qe_codex_response", False) and getattr(gen.profile, "q35", False)
+                and budget is None and budget_src == "none" and kw.get("enable_thinking") is not False):
+            from codex_guard import reasoning_limit
+            budget = reasoning_limit(gen.effort_rules.level(kw.get("reasoning_effort")),
+                                     getattr(req, "qe_codex_greeting", False))
+            budget_src = "codex_default"
         stop = body.get("stop")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "min_p": body.get("min_p"), "seed": body.get("seed"),
@@ -4696,6 +4727,8 @@ def build_app(gen: Generator, args):
                  "prompt_tokens_details": {"cached_tokens": st["cached_tokens"]}}
             if "qe_tool_tokens" in st:
                 u["qe_tool_tokens"] = st["qe_tool_tokens"]
+            if "qe_generation_guard" in st:
+                u["qe_generation_guard"] = st["qe_generation_guard"]
             if st.get("think"):
                 u["completion_tokens_details"] = {"reasoning_tokens": st["think"]["tokens"]}
             return u
@@ -4746,6 +4779,8 @@ def build_app(gen: Generator, args):
                                 continue
                             yield chunk({"reasoning_content" if kind == "reasoning" else "content": t})
                         calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls, req)
+                        if getattr(req, "qe_codex_response", False) and st["finish"] in ("length", "content_filter"):
+                            calls, raw_tool = [], ""
                         if raw_tool:
                             yield chunk({"content": raw_tool}, extra={"qe_tool_parse_error": raw_tool if TOOL_FORMAT == "qwen" else True}
                                         if getattr(req, "qe_codex_response", False) else None)

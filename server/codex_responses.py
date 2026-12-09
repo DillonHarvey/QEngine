@@ -14,6 +14,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
 from codex_completion import TurnError, retries, validate_turn, accumulate_usage
+from codex_guard import response_limit, retry_remaining, simple_greeting
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
 def error(message, param=None):
@@ -519,6 +520,12 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             context = prepare_history(body, previous_record(body), req.headers)
             registry = ToolRegistry()
             translated, custom = translate(context.body, context.history, content_store, registry, context.scope, compact_store)
+            greeting = context.mode == "fresh" and simple_greeting(translated["messages"])
+            remaining = response_limit(body.get("max_output_tokens"), greeting)
+            translated["max_tokens"] = remaining
+            reasoning_options = body.get("reasoning") or {}
+            if isinstance(reasoning_options, dict) and "max_tokens" in reasoning_options:
+                translated["thinking_budget"] = reasoning_options["max_tokens"]
             wire_bytes = len(await req.body())
             trace_context(context, translated, wire_bytes, body)
             metrics.begin(context.scope, body, translated, registry, wire_bytes)
@@ -535,6 +542,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
+            qe_codex_greeting = greeting
             qe_code_mode_exec = registry.code_mode_exec
             qe_code_mode_shell = registry.code_mode_shell
             qe_code_mode_wait = registry.code_mode_wait
@@ -543,6 +551,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
 
             async def json(self):
                 payload = copy.deepcopy(translated)
+                payload["max_tokens"] = remaining
                 payload["messages"] = model_messages(payload["messages"])
                 if correction:
                     # Qwen's template renders in-place developer messages as system
@@ -672,13 +681,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 finish = choice.get("finish_reason")
                 current_usage = result.get("usage") or {}
                 metrics.attempt(current_usage, attempt)
+                remaining = retry_remaining(remaining, current_usage)
                 u = accumulate_usage(first_usage, current_usage, spent)
                 calls = msg.get("tool_calls") or []
                 try:
                     calls, items = check_calls(calls, msg.get("content"), finish, result.get("qe_tool_parse_error", False), attempt)
                 except TurnError as ex:
                     invalid_attempt(ex)
-                    if ex.retry and attempt < retry_limit:
+                    if ex.retry and attempt < retry_limit and remaining > 0:
                         retry_note(attempt, ex)
                         first_usage = first_usage if first_usage is not None else current_usage
                         spent = u
@@ -714,6 +724,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             yield event("response.created", response=base)
             yield event("response.in_progress", response=base)
             output, text, calls, u = [], "", {}, {}
+            nonlocal remaining
             first_usage, spent = None, {}
             stream = result
             try:
@@ -768,6 +779,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         if close is not None:
                             await close()
                     metrics.attempt(current_usage, attempt)
+                    remaining = retry_remaining(remaining, current_usage)
                     u = accumulate_usage(first_usage, current_usage, spent)
                     calls = [calls[i] for i in sorted(calls)]
                     try:
@@ -775,7 +787,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     except TurnError as ex:
                         invalid_attempt(ex)
                         # No retries after sending visible output, and no tools have been dispatched yet.
-                        if ex.retry and mid is None and attempt < retry_limit:
+                        if ex.retry and mid is None and attempt < retry_limit and remaining > 0:
                             retry_note(attempt, ex)
                             first_usage = first_usage if first_usage is not None else current_usage
                             spent = u

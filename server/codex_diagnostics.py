@@ -39,7 +39,7 @@ COUNTERS = (
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
     "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
     "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
-    "generated_tokens", "retry_generated_tokens", "tool_generation_tokens",
+    "generated_tokens", "retry_generated_tokens", "tool_generation_tokens", "generation_guard_stops",
 )
 
 
@@ -93,7 +93,8 @@ class CodexDiagnostics:
         self.add(logical_input_tokens=prompt if not index else 0, cached_input_tokens=cached if not index else 0,
                  computed_prefill_tokens=computed, retry_prefill_tokens=computed if index else 0,
                  generated_tokens=generated, retry_generated_tokens=generated if index else 0,
-                 tool_generation_tokens=usage.get("qe_tool_tokens", 0))
+                 tool_generation_tokens=usage.get("qe_tool_tokens", 0),
+                 generation_guard_stops=int(bool(usage.get("qe_generation_guard"))))
 
     def add(self, **counts):
         with self.lock:

@@ -109,3 +109,7 @@ The table lists the GitHub branch hashes in delivery order. The final report-onl
 | [`405ea67bad6d137ef9238471a5a437fe22d2b548`](https://github.com/DillonHarvey/QEngine/commit/405ea67bad6d137ef9238471a5a437fe22d2b548) | Resolve the forced Windows compatibility header on the MSVC include path |
 | [`3f42c5d97db13bda24ce5e44d6d05c5c13068865`](https://github.com/DillonHarvey/QEngine/commit/3f42c5d97db13bda24ce5e44d6d05c5c13068865) | Keep the Windows POSIX rename macro outside the standard filesystem header |
 | [`2831e3a6546dc194d3f1730c277468de6dc45a30`](https://github.com/DillonHarvey/QEngine/commit/2831e3a6546dc194d3f1730c277468de6dc45a30) | Measure advertised Code Mode independently of per-turn tool choice |
+
+## Live incident 3d656fc — containment patch
+
+70,579 generated tokens for a greeting, one cancelled stream, a separate cold prefill non-finite fault. Bound default output, Qwen thinking, and the total retry budget; detect repeated prose and reject incomplete calls. Experimental always-on Code Mode GPU grammar is opt-in; native freeform parsing, validation and client-owned execution stay enabled. This is containment, not proof of the CUDA root cause. Live RTX 3090 testing is required.
