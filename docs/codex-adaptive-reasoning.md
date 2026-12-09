@@ -1,10 +1,19 @@
-# P1: Adaptive reasoning allocation
+# P1: Adaptive-only reasoning allocation
 
-Default-on for Qwen Codex responses. None/Low/Medium/High/Extra high/Max
-retain the native thinking-close thresholds 0/4096/8192/16384/32768/65536.
-Default total output is unchanged: 131072, or 262144 for Max. Smaller
-explicit budgets are honored. Native forced-close overhead can add a
-small number of thinking tokens; context and answer-tail limits still apply.
+Default-on for Qwen Codex Responses (HTTP, SSE and WebSocket). The ordinary
+4K/8K/16K/32K/64K effort-based thinking ceilings and configured server thinking
+budget maps are bypassed in adaptive mode. All non-off effort values use the
+same native template default and adaptive allocation policy. The existing
+Codex effort names/aliases remain accepted; no new wire enum is required.
+None/off disables thinking. Max retains its 262144-token total output default;
+other presets retain 131072. Explicit max_output_tokens, real context room,
+the answer-tail reservation, repetition/loop guards and cancellation remain
+in force. The existing short fresh-greeting output guard also remains.
+
+A client that explicitly supplies a numeric reasoning.max_tokens still gets
+that limit (0 disables thinking, negative means no separate cap). Internal
+retries of explicitly capped requests retain their measured unused allowance.
+These are request contracts, not automatic effort ceilings.
 
 | Next action | Suggested thinking tokens |
 | --- | ---: |
@@ -17,38 +26,42 @@ small number of thinking tokens; context and answer-tail limits still apply.
 | Complex debugging | 4096–16384 |
 | Architecture and difficult reasoning | 16384–65536 |
 
-A stable render-only system policy guides each next action without adding
-turn-specific text to history or altering tool payloads. Both warmup and
-generation render it. The upgrade changes the prompt prefix once: old KV
-entries only match the unchanged portion, with normal reuse afterward.
+Ranges are soft targets, not fixed ceilings. Difficult work can exceed
+65536 if total generation and actual context capacity allow it. A stable
+render-only system policy guides each next action without modifying stored
+history or tool payloads. Warmup and generation use the same policy.
+Updating the rendered prefix causes a one-time matching-prefix change.
 
-Most ranges are soft and the model can escalate immediately. The strict
-standalone listing/reading/process classifier alone reduces the native first
-attempt threshold, only with tools, auto choice, no explicit budget and no
-loop guard. Ambiguous or ongoing work retains the full selected ceiling.
-If existing response validation allows a retry before visible output or
-tool dispatch, measured unused reasoning from the shared ceiling becomes
-available. No additional retries or host tool execution are introduced.
-A valid but incorrect answer is not automatically detected by the adapter.
+The conservative standalone listing/reading/process classifier can apply
+a temporary native first-attempt threshold, only for unambiguous requests
+with tools, auto choice, no explicit cap, and no guard. If existing whole
+response validation permits retry before visible output or tool dispatch,
+the temporary threshold is removed. The retry shares the remaining total
+generation capacity; no new output allowance, fixed thinking cap, additional
+retry count, or host-side execution is introduced. A syntactically valid but
+incorrect response cannot automatically be detected by this adapter.
 
-Set QE_CODEX_ADAPTIVE_REASONING=0 before starting QEngine to disable both
-the guidance and fast threshold. The selected ceiling still applies.
-Ordinary chat-completions, Anthropic, and non-Qwen models are unchanged.
-Native enforcement requires existing tokenizer/grammar support.
+Set QE_CODEX_ADAPTIVE_REASONING=0 only for rollback/comparison: this restores
+the legacy preset ceilings. Ordinary Chat Completions, Anthropic and non-Qwen
+models are unchanged. Native forced closing still requires supported
+tokenizer/grammar APIs.
 
 ## Verification
 
-Run python tests/test_codex_reasoning.py -v and the Codex guard/diagnostics
-regressions. CI runs the new suite on Windows and Ubuntu. Compare flag 0/1
-on the same real checkpoint, DFlash2 settings, effort and disposable tasks
-using existing workload/native patch acceptance harnesses. Include fresh
-and replayed HTTP/WS requests, simple read-only tasks, edits, passing/failing
-tests, complex debugging, architecture and parallel workers.
+Run python tests/test_codex_reasoning.py -v and Codex guard/diagnostics
+regressions. CI includes this suite on Windows and Ubuntu. Scripted tests
+cover uncapped adaptive requests, explicit limits, fast-path retries,
+catalog labels and budget telemetry. Compare flag 0/1 on the real checkpoint
+using disposable Codex workloads across HTTP and WebSocket. Test exact edits,
+correctness, concurrent workers, median/p95 reasoning tokens and wall time,
+and prefix reuse after warmup. Exercise a hard task that actually needs more
+than the former 32K/64K thinking limit. Keep synthetic and live results separate.
 
-Record median/p95 reasoning tokens and wall time, task completion, exact
-file bytes, first-attempt valid tool calls, retries, and cached tokens.
-Diagnostics include preset_thinking_budget, per-attempt thinking_budget,
-thinking_ceiling, adaptive_action, reasoning_tokens and remaining_thinking_tokens.
-No raw prompt or reasoning content is added to telemetry.
-Acceptance: lower simple-task reasoning/latency without worse correctness,
-completion or warm-cache reuse. The initial ranges are not measured optima.
+In /v1/codex/diagnostics adaptive requests report thinking_policy=adaptive
+and preset_thinking_budget=null. Per-attempt thinking_budget=null and source
+adaptive mean no independent thinking cap. A temporary threshold reports
+adaptive_fast with its action label and numeric thinking_budget. Remaining
+thinking allowance is null when uncapped; remaining_output_tokens and
+remaining_generation_capacity remain finite. Explicit/legacy caps retain
+numeric remaining_thinking_tokens. No raw prompt or reasoning text is added
+to these diagnostics. The suggested ranges are not measured optima.

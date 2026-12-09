@@ -7,6 +7,7 @@ import copy
 import os
 
 from codex_guard import CODEX_THINKING_LIMITS, CODEX_OUTPUT_LIMIT, CODEX_MAX_OUTPUT_LIMIT
+from codex_reasoning import enabled as adaptive_enabled
 
 EFFORT_DESCRIPTIONS = {
     "none": "Thinking disabled; fastest direct answers.",
@@ -49,6 +50,11 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
         raise ValueError("model context window must be positive")
     native = tuple(dict.fromkeys(e for e in rules.levels if e in EFFORT_DESCRIPTIONS and e != "none"))
     qwen = rules.name.startswith("qwen")
+    adaptive = qwen and adaptive_enabled()
+    instructions = (BASE_INSTRUCTIONS.replace(
+        "Higher reasoning effort is a ceiling, not a requirement to exhaust the budget.",
+        "Use adaptive next-action reasoning; think only as much as necessary, with no fixed effort-based thinking cap.")
+        if adaptive else BASE_INSTRUCTIONS)
     # The catalog overrides Codex feature flags. Default Qwen to compact,
     # client-owned orchestration; retain an explicit compatibility escape hatch.
     if tool_mode is None:
@@ -56,9 +62,9 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
     if tool_mode not in CODEX_TOOL_MODES:
         raise ValueError("QENGINE_CODEX_TOOL_MODE must be direct, code_mode or code_mode_only")
     code_mode = tool_mode != "direct"
-    # Qwen's native renderer has fewer levels than Codex. Its client aliases
-    # map Medium/High/Max to supported template levels, but the budget uses the
-    # original Codex effort. All presets still share the same weights.
+    # Keep Codex's recognized effort values and old aliases wire-compatible.
+    # In adaptive mode all enabled choices share the native template default
+    # and reasoning policy. Max still selects the larger total output limit.
     levels = tuple(CODEX_THINKING_LIMITS) if qwen else native
     if not levels:
         levels = ("none",)
@@ -68,8 +74,12 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
     def describe(e):
         if not qwen:
             return EFFORT_DESCRIPTIONS[e]
-        thinking = CODEX_THINKING_LIMITS[e]
         output = CODEX_MAX_OUTPUT_LIMIT if e == "max" else CODEX_OUTPUT_LIMIT
+        if adaptive:
+            if e == "none":
+                return f"Thinking disabled; {output:,} total generation tokens (default)."
+            return f"Adaptive reasoning; no fixed thinking cap; {output:,} total generation tokens (default)."
+        thinking = CODEX_THINKING_LIMITS[e]
         return f"Up to {thinking:,} thinking tokens; {output:,} total generation tokens (default limits). Reason only as needed."
 
     def entry(slug, name, options, effort, priority, description, *, visibility="list"):
@@ -79,8 +89,8 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
             "supported_reasoning_levels": [{"effort": e, "description": describe(e)} for e in options],
             "shell_type": "shell_command", "visibility": visibility, "supported_in_api": True,
             "priority": priority, "availability_nux": None, "upgrade": None,
-            "base_instructions": BASE_INSTRUCTIONS,
-            "model_messages": {"instructions_template": BASE_INSTRUCTIONS},
+            "base_instructions": instructions,
+            "model_messages": {"instructions_template": instructions},
             "supports_reasoning_summaries": True,
             "supports_reasoning_summary_parameter": True,
             "default_reasoning_summary": "none" if effort == "none" else "auto",
@@ -105,7 +115,7 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
             # Codex already displays these efforts under the primary model.
             # Keep legacy slugs resolvable, but never list them as separate models.
             models.append(entry(slug, model_name + " / " + ("Off" if effort == "none" else effort.upper()),
-                                (effort,), effort, i, "Same loaded checkpoint; fixed " + effort + " reasoning.",
+                                (effort,), effort, i, ("Same loaded checkpoint; " + describe(effort)),
                                 visibility="hide"))
     return {"models": models}, aliases
 

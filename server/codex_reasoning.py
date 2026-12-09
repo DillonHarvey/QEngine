@@ -20,11 +20,15 @@ _LABELS = ("list files", "read a known file", "check a process",
            "straightforward edit", "interpret tests", "implement a module",
            "complex debugging", "architecture or difficult reasoning")
 POLICY = (
-    "Adaptive reasoning: the selected effort is a maximum, not a quota. "
+    "Adaptive reasoning is the only ordinary thinking allocation policy. "
+    "There is no separate fixed effort-based thinking-token ceiling. "
     "Assess the complexity of the NEXT action, not the entire project. "
     "Suggested thinking-token ranges: "
     + "; ".join(f"{label} {lo}-{hi}" for label, (lo, hi) in zip(_LABELS, TARGETS.values()))
-    + ". These are soft targets within the selected ceiling, never minimums. "
+    + ". These are soft targets, never minimums or hard ceilings. "
+    "Stop when the next correct action is clear; exceed a suggested range "
+    "when genuinely necessary. Respect the request's total generation and "
+    "context capacity, and any explicit client thinking limit. "
     "For an obvious authorized action, stop thinking and call the declared "
     "tool immediately. Reuse confirmed facts and paths. After each tool result "
     "reassess the next action; if evidence is missing, ambiguous, conflicting, "
@@ -88,10 +92,21 @@ def standalone_action(messages):
     return None
 
 
-def selected_budget(effort, greeting, budget, source, thinking):
-    """Preserve smaller native/request budgets and the selected hard ceiling."""
+def selected_budget(effort, greeting, budget, source, thinking, *, adaptive=False):
+    """Adaptive mode bypasses every fixed server/effort thinking cap.
+
+    Explicit client limits (including remaining retry limits) still apply.
+    None/off stays disabled. The legacy cap is available only with the
+    explicit adaptive opt-out, for rollback and comparison.
+    """
     if not thinking or reasoning_limit(effort) == 0:
         return None, "disabled"
+    if adaptive:
+        if source == "request":
+            return budget, source
+        # Defaults, effort maps and legacy preset limits are not client limits.
+        # A negative explicit request budget also means no separate cap.
+        return None, "adaptive"
     ceiling = reasoning_limit(effort)
     if budget is None:
         return reasoning_limit(effort, greeting), "codex_default"
@@ -102,12 +117,14 @@ def selected_budget(effort, greeting, budget, source, thinking):
 
 def first_attempt_budget(action, budget, source, *, attempt, tools, choice,
                          guarded, can_force, explicit=False):
-    """Return close threshold, source, optional larger shared retry ceiling."""
-    if (action not in FAST_ACTIONS or budget is None or explicit or source == "request"
-            or attempt != 0 or not tools or choice not in (None, "auto")
+    """Return a temporary fast-path threshold, source, and action label.
+
+    This threshold is not a request-wide ceiling. Validation retries are
+    allowed the remaining total generation capacity, not a preset budget.
+    Only the unbounded adaptive path can be tightened here.
+    """
+    if (action not in FAST_ACTIONS or source != "adaptive" or budget is not None
+            or explicit or attempt != 0 or not tools or choice not in (None, "auto")
             or guarded or not can_force):
         return budget, source, None
-    target = TARGETS[action][1]
-    if budget <= target:
-        return budget, source, None
-    return target, "adaptive", budget
+    return TARGETS[action][1], "adaptive_fast", action

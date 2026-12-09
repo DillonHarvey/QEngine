@@ -15,3 +15,7 @@ Qwen4 normally loads `chat_template.jinja` from the checkpoint. Exercise the eff
 ## Live inference regression gate
 
 Read docs/codex-live-regression.md before enabling experimental constrained DFlash2 or always-on Code Mode grammar by default. Preserve existing cache namespaces. Never interpret mock inference or CUDA compilation as a live correctness result. Record bounded live GPU runs and exact failing settings in PROGRESS.md.
+
+## Adaptive Qwen reasoning
+
+In default Codex adaptive mode, do not reintroduce fixed effort-based thinking ceilings or server budget-map defaults. All non-off efforts share the adaptive policy; the ranges are soft next-action targets, and temporary read-only fast-path thresholds must not constrain eligible retries. Preserve explicit client limits, total output/context capacity, off mode, and existing safety guards. Keep telemetry explicit about uncapped reasoning versus finite total generation.

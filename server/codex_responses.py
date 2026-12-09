@@ -408,7 +408,8 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
             metrics.add(summary_inference_ns=time.perf_counter_ns() - started)
 
 def install_responses(app, chat, model_name, cache_dir=None, models=None, diagnostics=None,
-                      *, model_aliases=None, default_effort=None, resolve_effort=None, native_prefill=False):
+                      *, model_aliases=None, default_effort=None, resolve_effort=None, native_prefill=False,
+                      adaptive_reasoning=False):
     from codex_models import route_model
     aliases = model_aliases or {}
     from codex_diagnostics import CodexDiagnostics, ResponseLifetime
@@ -686,7 +687,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if not (native_events and body.get("generate") is False):
                 metrics.begin(context.scope, body, translated, registry, wire_bytes)
                 req.scope["qe_codex_metrics_scope"] = context.scope
-                metrics.budget.begin(rid, body, req.headers, context.scope, effort, initial_limit, greeting)
+                metrics.budget.begin(rid, body, req.headers, context.scope, effort, initial_limit, greeting,
+                                     adaptive=adaptive_reasoning)
                 req.scope["qe_codex_budget_id"] = rid
         except HistoryError as ex:
             if "not found" in str(ex) or "another session" in str(ex):

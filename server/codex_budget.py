@@ -12,7 +12,7 @@ from threading import Lock
 import time
 
 from codex_guard import reasoning_limit, preset_effort, CODEX_THINKING_LIMITS
-from codex_reasoning import FAST_ACTIONS
+from codex_reasoning import FAST_ACTIONS, TARGETS
 
 RECENT_LIMIT = 128
 NATIVE_STOPS = frozenset(("max_output_tokens", "context_limit", "engine_length",
@@ -99,10 +99,16 @@ def safe_native_details(usage):
     if isinstance(source, str):
         result["thinking_budget_source"] = source if source in (
             "request", "default", "none", "codex_default", "codex_ceiling",
-            "adaptive", "loop_guard", "disabled", "unavailable") or source in (
+            "adaptive", "adaptive_fast", "loop_guard", "disabled", "unavailable") or source in (
                 "effort:low", "effort:medium", "effort:high", "effort:xhigh",
                 "effort:max", "effort:none", "effort:minimal") else "other"
-    # A short adaptive attempt may use the remaining request ceiling on retry.
+    # New adaptive fast paths have no separate request-wide ceiling.
+    # Accept only a known action paired with its exact native threshold.
+    action = raw.get("adaptive_action")
+    if (source == "adaptive_fast" and isinstance(action, str)
+            and action in FAST_ACTIONS and result["thinking_budget"] == TARGETS[action][1]):
+        result["adaptive_action"] = action
+    # Decode older worker telemetry during rolling upgrades only.
     ceiling = _count(raw.get("thinking_ceiling"))
     action = raw.get("adaptive_action")
     cap = result["thinking_budget"]
@@ -115,10 +121,17 @@ def safe_native_details(usage):
     return result
 
 
+def _request_thinking_cap(details):
+    # A validated temporary threshold is not a cap on a subsequent attempt.
+    if details.get("thinking_budget_source") == "adaptive_fast" and details.get("adaptive_action") in FAST_ACTIONS:
+        return None
+    return details.get("thinking_ceiling", details.get("thinking_budget"))
+
+
 def remaining_thinking(previous, usage):
-    """Share one measured ceiling across retries, including adaptive escalation."""
+    """Track explicit/legacy caps; adaptive retries share total output only."""
     details = safe_native_details(usage)
-    cap = details.get("thinking_ceiling", details.get("thinking_budget"))
+    cap = _request_thinking_cap(details)
     if previous is not None:
         cap = previous if cap is None else min(previous, cap)
     if cap is None:
@@ -146,7 +159,7 @@ class BudgetLedger:
             except OSError:
                 pass  # diagnostic output must never fail generation
 
-    def begin(self, rid, body, headers, scope, effort, limit, greeting):
+    def begin(self, rid, body, headers, scope, effort, limit, greeting, *, adaptive=False):
         options = body.get("reasoning") or {}
         explicit_think = options.get("max_tokens") if isinstance(options, dict) else None
         row = dict(response_id=rid, started_ns=time.time_ns(), **correlation(body, headers, scope),
@@ -156,7 +169,10 @@ class BudgetLedger:
                    output_limit_source="client" if body.get("max_output_tokens") is not None
                    else ("greeting_default" if greeting else "preset_default"),
                    requested_thinking_budget=explicit_think if type(explicit_think) is int else None,
-                   preset_thinking_budget=reasoning_limit(effort, greeting),
+                   thinking_policy="disabled" if preset_effort(effort) == "none" else (
+                       "adaptive" if adaptive else "legacy"),
+                   preset_thinking_budget=(None if adaptive and preset_effort(effort) != "none"
+                                           else reasoning_limit(effort, greeting)),
                    remaining_output_tokens=limit, remaining_thinking_tokens=None,
                    remaining_generation_capacity=None,
                    attempts=[], response_status="in_progress", termination_reason=None,
@@ -194,7 +210,7 @@ class BudgetLedger:
                            remaining_generation_capacity=available)
             row["remaining_generation_capacity"] = available
             row["remaining_output_tokens"] = max(0, attempt["requested_output_limit"] - generated)
-            cap = native.get("thinking_ceiling", native.get("thinking_budget"))
+            cap = _request_thinking_cap(native)
             row["remaining_thinking_tokens"] = (max(0, cap - reasoning_tokens)
                                                 if cap is not None and reasoning_tokens is not None else None)
 
