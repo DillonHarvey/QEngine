@@ -13,6 +13,7 @@ from collections import OrderedDict
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
+from codex_completion import TurnError, retries, validate_turn, accumulate_usage
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
@@ -420,11 +421,14 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             m.get("role") in ("system", "developer", "user") for m in translated["messages"])
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
+            qe_codex_response = True
 
             async def json(self):
-                return translated
-        proxy = TranslatedRequest(req.scope, req.receive)
-        result = await chat(proxy)
+                return copy.deepcopy(translated)
+        async def generate():
+            return await chat(TranslatedRequest(req.scope, req.receive))
+        result = await generate()
+        retry_limit = retries()
         if isinstance(result, JSONResponse):
             return result
         rid = "resp_" + uuid.uuid4().hex
@@ -456,24 +460,68 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
         def message(content):
             return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
         def terminal(output, u, finish):
-            truncated = finish == "length"
-            return dict(base, status="incomplete" if truncated else "completed", output=output, usage=usage(u), incomplete_details={"reason": "max_output_tokens"} if truncated else None)
-        if not isinstance(result, StreamingResponse):
-            msg = copy.deepcopy(result["choices"][0]["message"])
-            if body.get("parallel_tool_calls") is False and msg.get("tool_calls"):
-                msg["tool_calls"] = msg["tool_calls"][:1]
+            reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish)
+            return dict(base, status="incomplete" if reason else "completed", output=output, usage=usage(u), incomplete_details={"reason": reason} if reason else None)
+        def failed(ex, u, output=()):
+            log.warning("Codex response failed: %s (%s)", str(ex), getattr(ex, "code", "server_error"))
+            return dict(base, status="failed", output=list(output), usage=usage(u),
+                        error={"code": getattr(ex, "code", "server_error"), "message": str(ex)})
+        def check_calls(calls, text, finish, malformed=False):
+            validate_turn(text, calls, finish, translated, malformed)
+            if finish in ("length", "content_filter"):
+                return [], []
             try:
-                output = ([message(msg["content"])] if msg.get("content") else []) + [call_item(c) for c in msg.get("tool_calls", [])]
+                # Validate the whole batch before exposing any call to Codex.
+                return calls, [call_item(c) for c in calls]
             except (ValueError, KeyError, TypeError) as ex:
-                log.warning("Invalid generated tool call: %s", ex)
-                return JSONResponse({"error": {"message": "invalid generated tool call", "type": "server_error"}}, status_code=502)
-            summary = await generate_reasoning_summary(chat, req, body, model_name, msg.get("reasoning_content"), msg.get("content"), msg.get("tool_calls", []))
-            if summary:
-                output.append(summary)
-            response = terminal(output, result.get("usage", {}), result["choices"][0].get("finish_reason"))
-            msg["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
-            save(body, translated, response, msg, context)
-            return response
+                raise TurnError("invalid_model_tool_call", "QEngine generated an invalid custom or client tool payload.", True) from ex
+        def retry_note(attempt, ex):
+            log.warning("Codex empty/invalid response: %s; resampling request %d/%d", ex.code, attempt + 1, retry_limit)
+        if not isinstance(result, StreamingResponse):
+            first_usage, spent = None, {}
+            for attempt in range(retry_limit + 1):
+                if isinstance(result, JSONResponse):
+                    return result
+                if isinstance(result, StreamingResponse):
+                    await result.body_iterator.aclose()
+                    return JSONResponse({"error": {"message": "unexpected streaming retry", "type": "server_error"}}, status_code=502)
+                choice = result["choices"][0]
+                msg = copy.deepcopy(choice["message"])
+                finish = choice.get("finish_reason")
+                current_usage = result.get("usage") or {}
+                u = accumulate_usage(first_usage, current_usage, spent)
+                calls = msg.get("tool_calls") or []
+                if body.get("parallel_tool_calls") is False:
+                    calls = calls[:1]
+                try:
+                    calls, items = check_calls(calls, msg.get("content"), finish, result.get("qe_tool_parse_error", False))
+                except TurnError as ex:
+                    if ex.retry and attempt < retry_limit:
+                        retry_note(attempt, ex)
+                        first_usage = first_usage if first_usage is not None else current_usage
+                        spent = u
+                        result = await generate()
+                        continue
+                    failure = failed(ex, u)
+                    return JSONResponse({"error": {**failure["error"], "type": "server_error"}}, status_code=502)
+                if calls:
+                    msg["tool_calls"] = calls
+                else:
+                    msg.pop("tool_calls", None)
+                if result.get("qe_tool_parse_error"):
+                    msg["content"] = ""
+                output = ([message(msg["content"])] if isinstance(msg.get("content"), str) and msg["content"].strip() else []) + items
+                if finish in ("length", "content_filter"):
+                    for item in output:
+                        item["status"] = "incomplete"
+                summary = (await generate_reasoning_summary(chat, req, body, model_name, msg.get("reasoning_content"), msg.get("content"), calls)
+                           if finish in ("stop", "tool_calls") else None)
+                if summary:
+                    output.append(summary)
+                response = terminal(output, u, finish)
+                msg["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
+                save(body, translated, response, msg, context)
+                return response
         async def events():
             seq = 0
             def event(kind, **fields):
@@ -484,60 +532,97 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             yield event("response.created", response=base)
             yield event("response.in_progress", response=base)
             output, text, calls, u = [], "", {}, {}
-            mid = None
-            finished = False
-            finish = None
-            reasoning = ""
+            first_usage, spent = None, {}
+            stream = result
             try:
-                async for raw in chat_sse(result.body_iterator):
-                    if raw is None:
-                        yield ": keep-alive\n\n"
-                        continue
-                    if raw == "[DONE]":
-                        finished = True
-                        continue
-                    data = json.loads(raw)
-                    if "error" in data:
-                        raise RuntimeError(data["error"].get("message", "generation error"))
-                    u = data.get("usage", u)
-                    for c in data.get("choices", []):
-                        delta = c.get("delta", {})
-                        finish = c.get("finish_reason") or finish
-                        reasoning += delta.get("reasoning_content") or ""
-                        if delta.get("content"):
-                            if mid is None:
-                                mid = message("")
-                                yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
-                                yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
-                            text += delta["content"]
-                            yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=delta["content"])
-                        for fragment in delta.get("tool_calls", []):
-                            merge_call_delta(calls, fragment)
-                if not finished:
-                    raise RuntimeError("generation stream ended prematurely")
-                if mid is not None:
-                    mid["content"][0]["text"] = text
-                    yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
-                    yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
-                    yield event("response.output_item.done", output_index=0, item=mid)
-                    output.append(mid)
-                calls = [calls[i] for i in sorted(calls)]
-                if body.get("parallel_tool_calls") is False:
-                    calls = calls[:1]
-                for call in calls:
-                    item = call_item(call)
-                    i = len(output)
-                    if item["type"] in ("function_call", "custom_tool_call"):
-                        field = "input" if item["type"] == "custom_tool_call" else "arguments"
-                        yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress", **{field: ""}))
-                        prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
-                        yield event(prefix + ".delta", item_id=item["id"], output_index=i, delta=item[field])
-                        yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
-                    else:
-                        yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress"))
-                    yield event("response.output_item.done", output_index=i, item=item)
-                    output.append(item)
-                summary = await generate_reasoning_summary(chat, req, body, model_name, reasoning, text, calls)
+                for attempt in range(retry_limit + 1):
+                    mid, finished, finish, reasoning = None, False, None, ""
+                    text, calls, current_usage, malformed = "", {}, {}, False
+                    if not isinstance(stream, StreamingResponse):
+                        if isinstance(stream, JSONResponse):
+                            raise RuntimeError("generation retry failed (HTTP %d)" % stream.status_code)
+                        raise RuntimeError("generation retry did not return a stream")
+                    try:
+                        async for raw in chat_sse(stream.body_iterator):
+                            if raw is None:
+                                yield ": keep-alive\n\n"
+                                continue
+                            if raw == "[DONE]":
+                                finished = True
+                                continue
+                            if finished:
+                                raise RuntimeError("generation emitted data after [DONE]")
+                            data = json.loads(raw)
+                            if "error" in data:
+                                raise RuntimeError(data["error"].get("message", "generation error"))
+                            current_usage = data.get("usage") or current_usage
+                            malformed |= bool(data.get("qe_tool_parse_error"))
+                            for c in data.get("choices", []):
+                                delta = c.get("delta", {})
+                                finish = c.get("finish_reason") or finish
+                                reasoning += delta.get("reasoning_content") or ""
+                                # Do not send parser fallback markup as a successful final answer.
+                                if delta.get("content") and not data.get("qe_tool_parse_error"):
+                                    part = delta["content"]
+                                    text += part
+                                    if mid is None and text.strip():
+                                        mid = message("")
+                                        yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
+                                        yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                                        yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=text)
+                                    elif mid is not None:
+                                        yield event("response.output_text.delta", item_id=mid["id"], output_index=0, content_index=0, delta=part)
+                                for fragment in delta.get("tool_calls", []):
+                                    merge_call_delta(calls, fragment)
+                        if not finished:
+                            raise RuntimeError("generation stream ended prematurely")
+                    finally:
+                        close = getattr(stream.body_iterator, "aclose", None)
+                        if close is not None:
+                            await close()
+                    u = accumulate_usage(first_usage, current_usage, spent)
+                    calls = [calls[i] for i in sorted(calls)]
+                    if body.get("parallel_tool_calls") is False:
+                        calls = calls[:1]
+                    try:
+                        calls, items = check_calls(calls, text, finish, malformed)
+                    except TurnError as ex:
+                        # No retries after sending visible output, and no tools have been dispatched yet.
+                        if ex.retry and mid is None and attempt < retry_limit:
+                            retry_note(attempt, ex)
+                            first_usage = first_usage if first_usage is not None else current_usage
+                            spent = u
+                            yield ": retrying empty or invalid model response\n\n"
+                            stream = await generate()
+                            continue
+                        if mid is not None:
+                            mid["content"][0]["text"] = text
+                            output.append(dict(mid, status="incomplete"))
+                        yield event("response.failed", response=failed(ex, u, output))
+                        return
+                    if mid is not None:
+                        mid["content"][0]["text"] = text
+                        if finish in ("length", "content_filter"):
+                            mid["status"] = "incomplete"
+                        yield event("response.output_text.done", item_id=mid["id"], output_index=0, content_index=0, text=text)
+                        yield event("response.content_part.done", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
+                        yield event("response.output_item.done", output_index=0, item=mid)
+                        output.append(mid)
+                    for item in items:
+                        i = len(output)
+                        if item["type"] in ("function_call", "custom_tool_call"):
+                            field = "input" if item["type"] == "custom_tool_call" else "arguments"
+                            yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress", **{field: ""}))
+                            prefix = "response.custom_tool_call_input" if field == "input" else "response.function_call_arguments"
+                            yield event(prefix + ".delta", item_id=item["id"], output_index=i, delta=item[field])
+                            yield event(prefix + ".done", item_id=item["id"], output_index=i, **{field: item[field]})
+                        else:
+                            yield event("response.output_item.added", output_index=i, item=dict(item, status="in_progress"))
+                        yield event("response.output_item.done", output_index=i, item=item)
+                        output.append(item)
+                    break
+                summary = (await generate_reasoning_summary(chat, req, body, model_name, reasoning, text, calls)
+                           if finish in ("stop", "tool_calls") else None)
                 if summary:
                     i = len(output)
                     part = summary["summary"][0]
@@ -560,9 +645,5 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 yield event("response." + response["status"], response=response)
             except Exception as ex:
                 log.exception("Responses stream failed")
-                yield event("response.failed", response=dict(base, status="failed", error={"code": "server_error", "message": str(ex)}))
-            finally:
-                close = getattr(result.body_iterator, "aclose", None)
-                if close is not None:
-                    await close()
+                yield event("response.failed", response=failed(ex, u, output))
         return StreamingResponse(events(), media_type="text/event-stream")

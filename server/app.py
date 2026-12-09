@@ -3978,7 +3978,8 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
             raw = diag_dump("tool", unmark(parser.tool_text))
             print(f"WARNING empty reply: a tool call that does not parse ({st['completion_tokens']} tokens"
                   f"{', raw: ' + raw if raw else ''}); retry {attempt + 1}/{tries} follows", flush=True)
-    if raw_tool:  # the last try's tool text did not parse: returned as text, never an empty reply
+    if raw_tool:  # the last try's tool text did not parse: returned as text to chat clients
+        st = dict(st, qe_tool_parse_error=True)
         parts["content"] += raw_tool
     if spent:
         # usage over all tries (review server F4): the client's prompt usage and the prefill are the first try's (the
@@ -4690,7 +4691,8 @@ def build_app(gen: Generator, args):
                             yield chunk({"reasoning_content" if kind == "reasoning" else "content": t})
                         calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls)
                         if raw_tool:
-                            yield chunk({"content": raw_tool})
+                            yield chunk({"content": raw_tool}, extra={"qe_tool_parse_error": True}
+                                        if getattr(req, "qe_codex_response", False) else None)
                         if calls:
                             yield chunk({"tool_calls": tool_calls_out(calls)})
                         finish = "tool_calls" if calls else st["finish"]
@@ -4756,6 +4758,8 @@ def build_app(gen: Generator, args):
                "choices": [choice], "usage": usage(st)}
         if dsv4:
             out["timings"] = timings(st)
+        if getattr(req, "qe_codex_response", False) and st.get("qe_tool_parse_error"):
+            out["qe_tool_parse_error"] = True
         return out
 
     # ---------------- Anthropic messages ----------------

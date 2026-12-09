@@ -21,6 +21,7 @@ jobs:
       - run: python tests/test_codex_adapter.py -v
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
+      - run: python tests/test_codex_completion.py -v
       - run: python tests/test_cache_routing.py -v
       - name: Test native repeat-prefix policy
         if: runner.os == 'Linux'
