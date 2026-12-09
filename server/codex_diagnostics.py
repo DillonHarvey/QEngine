@@ -1,5 +1,6 @@
 """Per-server transport counters. Store no tool arguments, schema text or identities."""
 from collections import Counter
+import hashlib
 import json
 from threading import Lock
 import time
@@ -30,6 +31,17 @@ def declaration_count(entries):
                for t in entries if isinstance(t, dict))
 
 
+COUNTERS = (
+    "requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
+    "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
+    "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
+    "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
+    "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
+    "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
+    "generated_tokens", "retry_generated_tokens", "tool_generation_tokens",
+)
+
+
 class CodexDiagnostics:
     def __init__(self, *, dflash_loaded=None, grammar_available=None, grammar_enabled=None):
         self.capabilities = dict(dflash_loaded=dflash_loaded, tool_grammar_available=grammar_available,
@@ -37,16 +49,8 @@ class CodexDiagnostics:
         self.lock = Lock()
         self.instance_id = uuid.uuid4().hex
         self.launched_at = int(time.time())
-        self.totals = Counter(dict.fromkeys((
-            "requests", "wire_bytes", "tool_definition_bytes_total", "active_requests",
-            "peak_active_requests", "validated_calls", "native_js_calls", "first_attempt_native_calls",
-            "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
-            "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
-            "stream_disconnects", "incomplete_responses", "completed_responses", "discovery_calls", "discovered_declarations",
-            "logical_input_tokens", "cached_input_tokens", "computed_prefill_tokens", "retry_prefill_tokens",
-            "generated_tokens", "retry_generated_tokens", "tool_generation_tokens",
-        ), 0))
-        self.latest = dict(delivery_mode=None, top_level_tool_entries=0, tool_definition_bytes=0,
+        self.totals = Counter(dict.fromkeys(COUNTERS, 0))
+        self.latest = dict(last_request_ns=0, delivery_mode=None, top_level_tool_entries=0, tool_definition_bytes=0,
                            model_tool_count=0, model_tool_definition_bytes=0)
         self.active_sessions = Counter()
 
@@ -62,7 +66,7 @@ class CodexDiagnostics:
                     observed += declaration_count(item.get("tools") or [])
         wire_size = size(body_tools)
         with self.lock:
-            self.latest = dict(delivery_mode="code_mode" if registry.code_mode_exec else "direct",
+            self.latest = dict(last_request_ns=time.time_ns(), delivery_mode="code_mode" if registry.code_mode_exec else "direct",
                                top_level_tool_entries=len(body_tools), tool_definition_bytes=wire_size,
                                model_tool_count=len(model_tools), model_tool_definition_bytes=size(model_tools))
             self.totals.update(requests=1, active_requests=1, wire_bytes=wire_bytes,
@@ -99,6 +103,28 @@ class CodexDiagnostics:
             return dict(self.totals, **self.latest, active_identified_sessions=len(self.active_sessions),
                         tool_recovery_rate=self.totals["recovered_tool_turns"] / retried if retried else None,
                         launched_at=self.launched_at, instance_id=self.instance_id, **self.capabilities)
+
+
+def merge_snapshots(rows, expected):
+    """Report only measurements the router can combine across ready replicas."""
+    latest = max(rows, key=lambda row: row["last_request_ns"])
+    result = dict(latest)
+    for key in COUNTERS:
+        result[key] = sum(row[key] for row in rows)
+    if len(rows) > 1:
+        # Two independent historical peaks need not coincide, and one session
+        # may be issuing requests to two replicas. Expose per-worker values.
+        result["peak_active_requests"] = result["active_identified_sessions"] = None
+    result["replica_peaks"] = [row["peak_active_requests"] for row in rows]
+    for key in ("dflash_loaded", "tool_grammar_available", "tool_grammar_enabled"):
+        values = {row[key] for row in rows}
+        result[key] = values.pop() if len(values) == 1 else None
+    retried = result["retried_tool_turns"]
+    result["tool_recovery_rate"] = result["recovered_tool_turns"] / retried if retried else None
+    result.update(replicas_reporting=len(rows), replicas_expected=expected,
+                  launched_at=min(row["launched_at"] for row in rows),
+                  instance_id=hashlib.sha256("|".join(row["instance_id"] for row in rows).encode()).hexdigest())
+    return result
 
 
 class ResponseLifetime:

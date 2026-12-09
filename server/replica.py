@@ -420,6 +420,15 @@ class Router:
                             self.kill_hung(i, f"did not answer /health {self.misses[i]} times in a row")
             if not self.ready and all(self.up):
                 self.ready = True
+                if IS_WIN and self.args.port == 8080:
+                    from codex_models import merge_replica_catalogs
+                    from codex_profile import install_local_windows_profile
+                    try:
+                        replies = await asyncio.gather(*(c.get("/v1/codex/models", timeout=10) for c in self.clients))
+                        catalog = merge_replica_catalogs([r.raise_for_status().json() for r in replies])
+                        await asyncio.to_thread(install_local_windows_profile, catalog, self.args.host, self.args.port)
+                    except (httpx.HTTPError, KeyError, ValueError, TypeError) as ex:
+                        print(f"[Codex] Replica catalog refresh failed ({type(ex).__name__})", flush=True)
                 print(f"[replica] {self.n} replicas serving (GPUs {', '.join(self.cards)}) after {time.time() - t0:.0f} s; "
                       f"n-gram table {'shared' if self.ngfd is not None else 'per replica'}", flush=True)
             await asyncio.sleep(0.5)
@@ -727,6 +736,14 @@ def build_router_app(rt: Router):
         if isinstance(result.get("default_generation_settings"), dict):
             result["default_generation_settings"] = dict(result["default_generation_settings"], n_ctx=result["max_model_len"])
         return result
+
+    @app.get("/v1/codex/diagnostics")
+    async def codex_diagnostics():
+        from codex_diagnostics import merge_snapshots
+        rows = await read_replicas("/v1/codex/diagnostics")
+        if not rows:
+            return JSONResponse({"status": "loading"}, status_code=503)
+        return merge_snapshots(rows, rt.n)
 
     @app.get("/v1/codex/models")
     async def codex_models():

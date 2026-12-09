@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from codex_cache_identity import prompt_cache_signature
-from codex_diagnostics import CodexDiagnostics, ResponseLifetime, tool_token_count
+from codex_diagnostics import CodexDiagnostics, ResponseLifetime, merge_snapshots, tool_token_count
 from codex_responses import install_responses
 
 
@@ -92,6 +92,24 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(stats["stream_failures"], 1)
             self.assertEqual(stats["stream_disconnects"], 0)
             self.assertEqual(stats["active_requests"], 0)
+
+    def test_replica_aggregate_reports_only_observable_totals(self):
+        left = CodexDiagnostics(dflash_loaded=True)
+        right = CodexDiagnostics(dflash_loaded=False)
+        right.add(retried_tool_turns=2, recovered_tool_turns=1)
+        for n, stats in enumerate((left, right)):
+            stats.begin("shared", {"tools": []}, {}, SimpleNamespace(code_mode_exec="exec" if n else None), n + 1)
+        rows = [left.snapshot(), right.snapshot()]
+        rows[1]["last_request_ns"] = rows[0]["last_request_ns"] + 1
+        combined = merge_snapshots(rows, 2)
+        self.assertEqual(combined["delivery_mode"], "code_mode")
+        self.assertEqual(combined["active_requests"], 2)
+        self.assertIsNone(combined["active_identified_sessions"])
+        self.assertIsNone(combined["peak_active_requests"])
+        self.assertEqual(combined["tool_recovery_rate"], 0.5)
+        self.assertIsNone(combined["dflash_loaded"])
+        self.assertEqual(combined["wire_bytes"], 3)
+        self.assertNotEqual(combined["instance_id"], merge_snapshots(rows[:1], 2)["instance_id"])
 
     def test_real_marker_ids_and_partial_calls(self):
         # First 11 is quoted inside reasoning. Second and third start real calls.
