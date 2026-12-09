@@ -210,3 +210,9 @@ Added bounded per-request/per-attempt budget observations, hashed client worker 
 ## P0 — lossless native file-edit routing
 
 The raw Begin Patch/End Patch input form is available only when the current Codex Code Mode declaration advertises the native freeform apply_patch signature. It is serialized as a JSON string literal in a deterministic native host call; QEngine never executes it or invokes a shell. Direct apply_patch and ordinary JavaScript remain unchanged. Separate native_patch_calls and first_attempt_patch_calls counters distinguish this route from generated JavaScript and shell bridges. Lone Unicode surrogates and incomplete patches fail before dispatch. CPU and real-client verification are pending; real checkpoint first-attempt success and Windows file-byte behavior remain separate acceptance gates.
+
+## Metrics dashboard redesign (2026-12-09)
+
+Replaced the single scrolling dashboard with six responsive views (Overview, Activity, Memory, Hardware, Statistics and Codex), retaining the existing SSE and reset endpoints and metric meanings. The self-contained dashboard uses persisted theme and view preferences, bounded request/GPU pages, search and state filtering, selectable chart windows and series, sparse-history gaps, status freshness, reduced-motion support, keyboard navigation and incremental visible-view rendering. No GPU or server-side dependency changes are required.
+
+Verification: compiled the embedded JavaScript and ran 63 assertions from `tests/test_dashboard.js` against a synthetic DOM/canvas and telemetry fixtures, including missing data, escaping, live prefill, inactive-view rendering, pagination, cache tiers, GPU disappearance, Codex counters, stream staleness and confirmed reset handling. Run `node tests/test_dashboard.js` to repeat. A real-browser visual/accessibility/performance check and a live GPU telemetry session are still outstanding; no FPS or live inference claims are made.

@@ -3,388 +3,495 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>qengine monitor</title>
+<meta name="color-scheme" content="light dark">
+<title>QEngine · Monitor</title>
 <style>
 :root {
-  --bg: #f4f5f7; --panel: #ffffff; --ink: #1c2230; --muted: #6b7385; --line: #e3e6ec;
-  --dec: #2f6fde; --pre: #e0802b; --act: #2aa876; --warn: #d94848; --free: #eef0f4;
+  color-scheme: light;
+  --bg:#f2f3f7; --surface:#fff; --sidebar:#e9ebf1; --ink:#17181d; --muted:#606775;
+  --line:#e3e5eb; --subtle:#f3f4f7; --accent:#0064d9; --accent-soft:#e8f1ff;
+  --blue:#006bdc; --orange:#b95a0a; --green:#157b50; --purple:#7951c1; --red:#c52a3e;
+  --track:#e7e9ef; --shadow:0 2px 4px #19223c06,0 8px 24px #19223c06;
+  --ease:cubic-bezier(.23,1,.32,1);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  font-size:14px; font-synthesis:none; -webkit-font-smoothing:antialiased;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --bg: #0f1218; --panel: #171b23; --ink: #e6e9ef; --muted: #8a93a6; --line: #262c38;
-          --dec: #5b93ff; --pre: #f2994a; --act: #3ccf91; --warn: #ff6b6b; --free: #222836; }
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  color-scheme:dark; --bg:#111216; --surface:#1c1e24; --sidebar:#17181e; --ink:#f3f4f7; --muted:#a0a6b3;
+  --line:#30333e; --subtle:#242630; --accent:#76adff; --accent-soft:#223652;
+  --blue:#75aaff; --orange:#ffb66e; --green:#62d4a1; --purple:#ba9cff; --red:#ff8291;
+  --track:#30333e; --shadow:0 2px 8px #0002,0 8px 24px #0001;
+}}
+:root[data-theme="dark"]{
+  color-scheme:dark; --bg:#111216; --surface:#1c1e24; --sidebar:#17181e; --ink:#f3f4f7; --muted:#a0a6b3;
+  --line:#30333e; --subtle:#242630; --accent:#76adff; --accent-soft:#223652;
+  --blue:#75aaff; --orange:#ffb66e; --green:#62d4a1; --purple:#ba9cff; --red:#ff8291;
+  --track:#30333e; --shadow:0 2px 8px #0002,0 8px 24px #0001;
 }
-:root[data-theme="dark"] { --bg: #0f1218; --panel: #171b23; --ink: #e6e9ef; --muted: #8a93a6; --line: #262c38;
-  --dec: #5b93ff; --pre: #f2994a; --act: #3ccf91; --warn: #ff6b6b; --free: #222836; }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink);
-       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px; flex-wrap: wrap; }
-header h1 { font-size: 18px; margin: 0; font-weight: 650; }
-header .ver { font-size: 14px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
-header .sub { color: var(--muted); }
-#status { margin-left: auto; font-weight: 600; }
-#theme { font: inherit; font-size: 12px; font-weight: 700; color: var(--ink); background: var(--panel);
-        border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
-#theme:hover { border-color: var(--muted); }
-.legend b { font-weight: inherit; }
-.tog { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid transparent;
-       border-radius: 6px; padding: 2px 7px; cursor: pointer; }
-.tog:hover { border-color: var(--line); }
-.tog.off { opacity: .45; text-decoration: line-through; }
-.legend .hint { margin-left: auto; opacity: .7; }
-#reset { font: inherit; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--panel);
-         border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
-#reset:hover { border-color: var(--muted); color: var(--ink); }
-#reset.armed { color: #fff; background: var(--warn); border-color: var(--warn); }
-#status.off { color: var(--warn); } #status.on { color: var(--act); }
-main { display: grid; gap: 14px; padding: 0 20px 24px; grid-template-columns: repeat(12, 1fr); }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
-.card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
-           margin: 0 0 10px; font-weight: 600; }
-.kpis { grid-column: span 12; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
-.kpi .v { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.kpi .l { color: var(--muted); font-size: 12px; }
-.chart { grid-column: span 8; } .gpus { grid-column: span 4; }
-.agents { grid-column: span 7; } .pool { grid-column: span 5; }
-.stats { grid-column: span 7; } .recent { grid-column: span 5; }
-@media (max-width: 1100px) { .chart, .gpus, .agents, .pool, .stats, .recent { grid-column: span 12; } }
-canvas { width: 100%; height: 220px; display: block; }
-.legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-top: 6px; flex-wrap: wrap; }
-.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th { color: var(--muted); font-weight: 600; font-size: 12px; }
-td.num, th.num { text-align: right; }
-.wrap { overflow-x: auto; }
-.state { font-size: 12px; padding: 1px 7px; border-radius: 9px; font-weight: 600; }
-.s-decode { background: color-mix(in srgb, var(--act) 18%, transparent); color: var(--act); }
-.s-prefill { background: color-mix(in srgb, var(--pre) 18%, transparent); color: var(--pre); }
-.ended td { opacity: .45; }
-.s-queued { background: color-mix(in srgb, var(--muted) 18%, transparent); color: var(--muted); }
-.empty { color: var(--muted); padding: 8px 0; }
-.bar { height: 10px; background: var(--free); border-radius: 5px; overflow: hidden; }
-.bar > div { height: 100%; background: var(--dec); }
-.gpu { margin-bottom: 12px; } .gpu:last-child { margin-bottom: 0; }
-.gpu .top { display: flex; justify-content: space-between; margin-bottom: 4px; }
-.gpu .meta { color: var(--muted); font-size: 12px; margin-top: 3px; font-variant-numeric: tabular-nums; }
-#poolbar { position: relative; height: 34px; background: var(--free); border-radius: 6px; overflow: hidden; }
-#poolbar .seg { position: absolute; top: 0; bottom: 0; border-right: 1px solid var(--panel); }
-#poolbar .seg .fill { position: absolute; left: 0; top: 0; bottom: 0; }
-#poolbar .seg span { position: absolute; left: 4px; top: 8px; font-size: 11px; font-weight: 700; color: #fff; }
-.grid2 { display: grid; grid-template-columns: auto 1fr 1fr; gap: 3px 16px; font-variant-numeric: tabular-nums; }
-.grid2 .h { color: var(--muted); font-size: 12px; font-weight: 600; }
-.grid2 .k { color: var(--muted); }
-.grid2 .n { text-align: right; }
-.note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;touch-action:manipulation}
+button:disabled{cursor:default;opacity:.45}
+button:focus-visible,input:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button:not(:disabled):active{transform:scale(.97)}
+button{transition:background-color 140ms,color 140ms,transform 120ms var(--ease)}
+h1,h2,h3,p{margin:0}
+svg{width:20px;height:20px;flex:none;display:block}
+.shell{display:grid;grid-template-columns:226px minmax(0,1fr);height:100vh;height:100dvh;overflow:hidden}
+.sidebar{background:var(--sidebar);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:24px 15px 16px;min-height:0;overflow:auto}
+.brand{display:flex;align-items:center;gap:11px;margin:0 8px 31px}
+.mark{width:39px;height:39px;display:grid;place-items:center;border-radius:13px;background:linear-gradient(145deg,#77b9ff,#1761d7 75%);color:#fff;box-shadow:0 4px 10px #0064d933}
+.mark svg{width:25px;height:25px}
+.brand strong{display:block;font-size:20px;font-weight:750;letter-spacing:-.8px}
+.brand small,.nav-label{font-size:11px;color:var(--muted);font-weight:650;letter-spacing:.065em;text-transform:uppercase}
+.nav-label{padding:0 12px;margin-bottom:9px}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav button{display:flex;align-items:center;gap:12px;border:0;background:transparent;text-align:left;padding:11px 12px;border-radius:11px;color:var(--muted);font-weight:600;min-height:44px;white-space:nowrap}
+.nav button:hover{background:var(--subtle);color:var(--ink)}
+.nav button[aria-selected="true"]{background:var(--accent-soft);color:var(--accent)}
+.nav button svg{width:18px;height:18px}
+.sidebar-bottom{margin-top:auto;padding:24px 8px 0;display:grid;gap:12px}
+.server-card{display:grid;gap:5px;padding:12px;background:var(--surface);border:1px solid var(--line);border-radius:13px;min-width:0}
+.server-card small{color:var(--muted);font-size:11px}
+#server-name{font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#version{overflow-wrap:anywhere;line-height:1.5}
+.workspace{display:flex;flex-direction:column;min-width:0;min-height:0}
+.topbar{height:63px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 30px;border-bottom:1px solid var(--line);background:var(--surface)}
+.crumb{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:13px;min-width:0}
+.crumb strong{color:var(--ink);font-weight:650;white-space:nowrap}
+.top-actions{display:flex;align-items:center;gap:9px;flex:none}
+.status{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;font-weight:600;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.status[data-state="live"] .dot{background:var(--green);box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 14%,transparent)}
+.status[data-state="offline"] .dot,.status[data-state="stale"] .dot{background:var(--orange)}
+.action,.segment button,.pager button{border:1px solid var(--line);background:var(--surface);border-radius:9px;min-height:34px;padding:7px 11px;font-size:12px;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.action:hover,.pager button:not(:disabled):hover{background:var(--subtle)}
+.action svg{width:16px;height:16px}
+.content{flex:1;min-height:0;min-width:0;overflow:auto;padding:26px 30px 20px;scrollbar-width:thin;scrollbar-color:var(--track) transparent;overscroll-behavior:contain}
+.inner{max-width:1560px;margin:0 auto}
+.page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:20px}
+.eyebrow{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.09em;color:var(--accent);margin-bottom:5px}
+h1{font-size:clamp(27px,3vw,39px);font-weight:740;letter-spacing:-.045em;line-height:1.08}
+.subtitle{margin-top:7px;color:var(--muted);font-size:13px;line-height:1.45}
+.page-meta{color:var(--muted);font-size:12px;white-space:nowrap}
+.view{display:grid;gap:15px;min-width:0}
+.view.enter{animation:enter 210ms var(--ease) both}
+@keyframes enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+.grid{display:grid;gap:15px;min-width:0}
+.grid.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.grid.hero{grid-template-columns:minmax(0,1.8fr) minmax(245px,1fr);align-items:stretch}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:17px 19px;min-width:0;overflow:hidden}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:13px}
+.card h2{font-size:15px;font-weight:680;letter-spacing:-.02em}
+.card h3{font-size:13px;font-weight:650}
+.small,.note{font-size:12px;color:var(--muted);line-height:1.5}
+.note{margin-top:10px;overflow-wrap:anywhere}
+.metric{display:flex;flex-direction:column;min-height:115px;justify-content:space-between;gap:10px}
+.metric-top{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:12px;font-weight:650}
+.metric-icon{width:30px;height:30px;display:grid;place-items:center;border-radius:9px;background:var(--accent-soft);color:var(--accent)}
+.metric-icon svg{width:17px;height:17px}
+.metric-value{font-size:clamp(26px,3.1vw,39px);line-height:1.03;letter-spacing:-.055em;font-weight:730;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.unit{font-size:12px;letter-spacing:0;font-weight:500;color:var(--muted);margin-left:5px}
+.metric-foot{font-size:11px;color:var(--muted);line-height:1.4}
+.accent{color:var(--accent)}.green{color:var(--green)}.orange{color:var(--orange)}.danger{color:var(--red)}.muted{color:var(--muted)}
+.segment{display:flex;gap:2px;padding:3px;border-radius:10px;background:var(--subtle);flex-wrap:wrap}
+.segment button{border:0;background:transparent;min-height:27px;padding:5px 10px;color:var(--muted)}
+.segment button[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 4px #0001}
+.chart-card{min-height:286px;display:flex;flex-direction:column}
+.chart-frame{position:relative;min-width:0;flex:1}
+canvas{width:100%;height:clamp(185px,29vh,285px);display:block}
+.chart-tip{position:absolute;top:4px;left:0;pointer-events:none;white-space:nowrap;background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:9px;padding:8px 10px;font-size:11px;line-height:1.5;z-index:1}
+.legend{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.legend button{border:0;background:transparent;padding:5px 7px;border-radius:7px;font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center}
+.legend button:hover{background:var(--subtle)}
+.legend button[aria-pressed="false"]{opacity:.5;text-decoration:line-through}
+.swatch{width:9px;height:9px;border-radius:3px;display:inline-block;flex:none}
+.blue-bg{background:var(--blue)}.orange-bg{background:var(--orange)}.green-bg{background:var(--green)}
+.lines{display:grid;gap:0}
+.line{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:10px 0;border-bottom:1px solid var(--line);min-width:0}
+.line:last-child{border:0}
+.line span:first-child{color:var(--muted);font-size:12px;min-width:0}
+.line strong{font-size:13px;font-weight:650;text-align:right;overflow-wrap:anywhere;min-width:0}
+.strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}
+.strip-item{padding:5px 0;min-width:0}
+.strip-item:not(:first-child){padding-left:13px;border-left:1px solid var(--line)}
+.strip-item strong{display:block;margin:5px 0 2px;font-size:20px;font-weight:700;letter-spacing:-.035em;overflow-wrap:anywhere}
+.strip-item span{color:var(--muted);font-size:11px}
+.table-card{padding:15px 19px}
+.table-wrap{max-width:100%;overflow:auto;scrollbar-width:thin;max-height:360px;border:1px solid var(--line);border-radius:11px}
+table{border-collapse:separate;border-spacing:0;width:100%;text-align:left;font-size:12px}
+thead th{position:sticky;top:0;z-index:1;background:var(--subtle);font-size:11px;color:var(--muted);font-weight:650}
+td,th{padding:10px 11px;white-space:nowrap;border-bottom:1px solid var(--line)}
+tbody tr:last-child td{border:0}
+tbody tr:hover{background:var(--subtle)}
+td:first-child{max-width:clamp(150px,25vw,350px);overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.num{text-align:right}
+.state{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:650}
+.state:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.state.decode{color:var(--green)}.state.prefill{color:var(--orange)}.state.queued,.state.ended{color:var(--muted)}
+.ended-row{color:var(--muted)}
+.empty{padding:22px!important;text-align:center;color:var(--muted);font-weight:400!important}
+.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+input[type="search"],select{min-height:34px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--subtle);max-width:100%;font-size:12px}
+input[type="search"]{width:200px}
+.pager{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:10px}
+.pager span{font-size:11px;color:var(--muted);margin-right:auto}
+.pager button{min-height:29px;padding:4px 9px}
+.meter{height:8px;background:var(--track);border-radius:99px;overflow:hidden;margin:9px 0 5px}
+.meter i{display:block;height:100%;border-radius:99px;background:var(--blue);transition:width 220ms var(--ease)}
+.meter.green i{background:var(--green)}.meter.orange i{background:var(--orange)}.meter.purple i{background:var(--purple)}
+.poolbar{height:32px;position:relative;background:var(--track);border-radius:8px;overflow:hidden;margin:14px 0 10px}
+.pool-seg{position:absolute;top:0;bottom:0;border-right:1px solid var(--surface);overflow:hidden}
+.pool-seg i{height:100%;display:block}
+.pool-seg span{position:absolute;top:8px;left:5px;color:#fff;font-size:10px;font-weight:700;text-shadow:0 1px 2px #0009}
+.gpu-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+.gpu{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:19px;box-shadow:var(--shadow);min-width:0}
+.gpu-top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:15px}
+.gpu-top h2{font-size:16px;font-weight:680}
+@property --pct{syntax:"<percentage>";inherits:false;initial-value:0%}
+.gpu-ring{transition:--pct 220ms var(--ease);width:72px;height:72px;border-radius:50%;display:grid;place-items:center;position:relative;flex:none;background:conic-gradient(var(--blue) var(--pct),var(--track) 0)}
+.gpu-ring:before{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--surface)}
+.gpu-ring strong{position:relative;font-size:18px;font-weight:700;letter-spacing:-.04em}
+.stat-grid{display:grid;grid-template-columns:minmax(110px,1.3fr) minmax(65px,1fr) minmax(65px,1fr);font-size:12px;gap:0 8px;align-items:center}
+.stat-grid>div{min-width:0;padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.stat-grid .key{color:var(--muted)}.stat-grid .value{text-align:right;font-weight:600}.stat-grid .heading{font-size:11px;color:var(--muted);font-weight:650}
+.footer{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--muted);font-size:11px;margin-top:16px}
+dialog{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:20px;max-width:min(400px,calc(100% - 32px));padding:23px;box-shadow:0 18px 80px #0005}
+dialog::backdrop{background:#12152266}
+dialog h2{font-size:20px;letter-spacing:-.03em;margin-bottom:9px}
+dialog p{color:var(--muted);font-size:13px;line-height:1.55}
+.dialog-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
+.destructive{background:var(--red);color:white;border-color:var(--red)}
+.destructive:hover{background:var(--red);filter:brightness(.93)}
+#reset-result{font-size:12px;color:var(--muted);max-width:155px;overflow:hidden;text-overflow:ellipsis}
+@media(min-width:1450px){.content{padding:30px 40px 22px}.topbar{padding:0 40px}.card{padding:20px 22px}}
+@media(max-width:1150px){.shell{grid-template-columns:188px minmax(0,1fr)}.sidebar{padding-inline:10px}.content{padding:20px}.topbar{padding:0 20px}.grid.four{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{min-height:102px}.grid.hero{grid-template-columns:minmax(0,1.5fr) minmax(210px,1fr)}}
+@media(max-width:850px){.shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.sidebar{padding:10px 12px 7px;border-right:0;border-bottom:1px solid var(--line);overflow:hidden}.brand{margin:0 0 8px 4px}.brand strong{font-size:18px}.mark{width:30px;height:30px;border-radius:9px}.mark svg{width:20px;height:20px}.brand small,.nav-label,.sidebar-bottom{display:none}.nav{flex-direction:row;overflow-x:auto;scrollbar-width:thin;gap:3px}.nav button{padding:8px 10px;min-height:40px;gap:7px;font-size:12px;flex:none}.nav button svg{width:16px;height:16px}.topbar{height:48px;padding:0 14px}.content{padding:18px 14px}.grid.hero,.grid.two{grid-template-columns:1fr}.page-meta{display:none}.page-head{margin-bottom:15px}.crumb>span{display:none}.strip{grid-template-columns:repeat(2,minmax(0,1fr))}.strip-item:nth-child(3){padding-left:0;border-left:0}.gpu-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:480px){.top-actions{gap:5px}.action{padding:6px 8px}.action .optional,#reset-result{display:none}.status{font-size:11px}.card{padding:14px}.grid,.view{gap:10px}.grid.four{gap:10px}.metric-value{font-size:26px}.metric{min-height:105px}.gpu-grid{grid-template-columns:1fr}.footer{flex-wrap:wrap}.stat-grid{font-size:11px}.chart-card{min-height:250px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 </style>
 </head>
 <body>
-<header>
-  <h1>QEngine <span class="ver" id="ver"></span></h1><span class="sub" id="sub">—</span>
-  <span id="status" class="off" data-i18n="connecting">connecting…</span>
-  <button id="reset" data-i18n="reset">reset session</button>
-  <button id="theme" title="theme: system / light / dark">◐</button>
-</header>
-<main>
-  <section class="kpis">
-    <div class="card kpi"><div class="v" id="k-tps">–</div><div class="l" data-i18n="k_tps">decode tok/s (10 s)</div></div>
-    <div class="card kpi"><div class="v" id="k-tps1">–</div><div class="l" data-i18n="k_tps1">tok/s now (1 s)</div></div>
-    <div class="card kpi"><div class="v" id="k-pre">–</div><div class="l" data-i18n="k_pre">prefill tok/s (last)</div></div>
-    <div class="card kpi"><div class="v" id="k-act">–</div><div class="l" data-i18n="k_act">active agents</div></div>
-    <div class="card kpi"><div class="v" id="k-q">–</div><div class="l" data-i18n="k_q">queued</div></div>
-    <div class="card kpi"><div class="v" id="k-tpstep">–</div><div class="l" data-i18n="k_tpstep">tokens / step (MTP)</div></div>
-    <div class="card kpi"><div class="v" id="k-step">–</div><div class="l" data-i18n="k_step">ms / step (median)</div></div>
-    <div class="card kpi"><div class="v" id="k-pow">–</div><div class="l" data-i18n="k_pow">GPU power (W)</div></div>
-  </section>
-
-  <section class="card chart">
-    <h2 data-i18n="h_chart">Throughput — last 5 minutes</h2>
-    <canvas id="chart"></canvas>
-    <div class="legend toggles">
-      <button class="tog" data-series="dec"><i style="background:var(--dec)"></i><b data-i18n="lg_dec">decode tok/s</b></button>
-      <button class="tog" data-series="pre"><i style="background:var(--pre)"></i><b>prefill tok/s</b></button>
-      <button class="tog" data-series="active"><i style="background:var(--act)"></i><b data-i18n="lg_act">agents (right axis)</b></button>
-      <span class="hint" data-i18n="lg_hint">click to hide / show</span></div>
-  </section>
-
-  <section class="card gpus"><h2 data-i18n="h_gpus">GPUs</h2><div id="gpus"><div class="empty" data-i18n="no_nvml">no NVML data</div></div></section>
-
-
-  <section class="card pool" id="codex-panel" hidden>
-    <h2>Codex tool transport</h2>
-    <div class="legend" id="codex-mode"></div>
-    <div class="note" id="codex-calls"></div>
-    <div class="note" id="codex-discovery"></div>
-    <div class="note" id="codex-tokens"></div>
-  </section>
-
-  <section class="card stats">
-    <h2 data-i18n="h_stats">Statistics</h2>
-    <div class="grid2" id="stats"></div>
-  </section>
-
-  <section class="card pool">
-    <h2 data-i18n="h_pool">KV pool</h2>
-    <div id="poolbar"></div>
-    <div class="legend" id="poollegend"></div>
-    <div class="note" id="poolnote"></div>
-    <div class="note" id="live-kv-tiers"></div>
-    <h2 style="margin-top:1.2rem">Persistent token cache</h2>
-    <div class="legend" id="token-cache-stats" aria-live="off">Loading token cache statistics…</div>
-    <div style="height:7px;border-radius:4px;background:#64748b33;overflow:hidden;margin-top:8px" role="progressbar" aria-label="Token cache payload utilisation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="token-cache-meter"><div id="token-cache-fill" style="height:100%;width:0;background:#22c55e"></div></div>
-    <div class="note" id="token-cache-note">Tokenisation reuse only — GPU KV reuse is reported above.</div>
-  </section>
-
-
-  <section class="card agents">
-    <h2 data-i18n="h_agents">Agents and queue</h2>
-    <div class="wrap"><table>
-      <thead><tr><th data-i18n="c_agent">agent</th><th data-i18n="c_state">state</th><th class="num">slot</th><th class="num" data-i18n="c_ctx">context</th>
-        <th class="num" data-i18n="c_cached">cached</th><th class="num" data-i18n="c_pre">computed</th><th class="num">prefill tok/s</th>
-        <th class="num" data-i18n="c_gen">generated</th><th class="num">tok/s</th>
-        <th class="num" data-i18n="c_avg">avg</th><th class="num" data-i18n="c_time">time</th></tr></thead>
-      <tbody id="jobs"></tbody></table></div>
-    <div id="nojobs" class="empty" data-i18n="no_jobs">nobody is working right now</div>
-  </section>
-
-  <section class="card recent">
-    <h2 data-i18n="h_recent">Recently finished</h2>
-    <div class="wrap"><table>
-      <thead><tr><th data-i18n="c_agent">agent</th><th class="num" data-i18n="c_ctx">context</th><th class="num" data-i18n="c_cached">cached</th>
-        <th class="num" data-i18n="c_gen">generated</th><th class="num">tok/s</th><th class="num">prefill</th></tr></thead>
-      <tbody id="recent"></tbody></table></div>
-  </section>
-</main>
+<div class="shell">
+  <aside class="sidebar" aria-label="Dashboard navigation">
+    <div class="brand"><div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13h4l3-8 4 14 3-6h4"/></svg></div><div><strong>QEngine</strong><small>Live monitor</small></div></div>
+    <div class="nav-label">Workspace</div>
+    <nav class="nav" role="tablist" aria-label="Metrics views" aria-orientation="vertical" id="nav">
+      <button role="tab" id="tab-overview" aria-controls="overview" aria-selected="true" data-view="overview"><span data-icon="overview"></span>Overview</button>
+      <button role="tab" id="tab-activity" aria-controls="activity" aria-selected="false" tabindex="-1" data-view="activity"><span data-icon="activity"></span>Activity</button>
+      <button role="tab" id="tab-memory" aria-controls="memory" aria-selected="false" tabindex="-1" data-view="memory"><span data-icon="memory"></span>Memory</button>
+      <button role="tab" id="tab-hardware" aria-controls="hardware" aria-selected="false" tabindex="-1" data-view="hardware"><span data-icon="hardware"></span>Hardware</button>
+      <button role="tab" id="tab-statistics" aria-controls="statistics" aria-selected="false" tabindex="-1" data-view="statistics"><span data-icon="statistics"></span>Statistics</button>
+      <button role="tab" id="tab-codex" aria-controls="codex" aria-selected="false" tabindex="-1" data-view="codex"><span data-icon="codex"></span>Codex</button>
+    </nav>
+    <div class="sidebar-bottom"><div class="server-card"><small>Connected model</small><div id="server-name">Waiting for server</div><small id="version">Version unavailable</small></div><small class="small">Local telemetry · QEngine</small></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="crumb"><span>Monitor</span><span aria-hidden="true">/</span><strong id="breadcrumb">Overview</strong></div>
+      <div class="top-actions">
+        <div class="status" id="status" data-state="connecting" role="status"><span class="dot" aria-hidden="true"></span><span id="status-text">Connecting</span></div>
+        <span id="reset-result" role="status"></span>
+        <button class="action" id="theme" aria-label="Change theme"><span data-icon="theme"></span><span class="optional" id="theme-label">System</span></button>
+        <button class="action" id="reset"><span data-icon="reset"></span><span class="optional">Reset session</span><span class="sr-only" hidden>Reset session</span></button>
+      </div>
+    </header>
+    <main class="content" id="content"><div class="inner">
+      <div class="page-head"><div><div class="eyebrow" id="eyebrow">Live telemetry</div><h1 id="page-title">Overview</h1><p class="subtitle" id="page-description">Everything running on your engine, at a glance.</p></div><div class="page-meta" id="page-meta">Waiting for data</div></div>
+      <section class="view" id="overview" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="grid four">
+          <article class="card metric"><div class="metric-top">Decode throughput<span class="metric-icon" data-icon="activity"></span></div><div class="metric-value"><span id="k-tps">—</span><span class="unit">tok/s</span></div><div class="metric-foot">10-second average · <span id="k-tps1">—</span> now</div></article>
+          <article class="card metric"><div class="metric-top">Prefill throughput<span class="metric-icon" data-icon="bolt"></span></div><div class="metric-value"><span id="k-pre">—</span><span class="unit">tok/s</span></div><div class="metric-foot" id="pre-label">Live or most recent prefill</div></article>
+          <article class="card metric"><div class="metric-top">Active requests<span class="metric-icon" data-icon="agents"></span></div><div class="metric-value"><span id="k-act">—</span></div><div class="metric-foot"><span id="k-q">—</span> queued · <span id="k-prefilling">—</span> prefilling</div></article>
+          <article class="card metric"><div class="metric-top">Prefix cache hit rate<span class="metric-icon" data-icon="memory"></span></div><div class="metric-value"><span id="k-hit">—</span></div><div class="metric-foot">Session prompt tokens · KV reuse</div></article>
+        </div>
+        <div class="grid hero">
+          <article class="card chart-card"><div class="card-head"><div><h2>Throughput</h2><p class="small">Decode, prefill and active requests</p></div><div class="segment" id="ranges" aria-label="Chart time range"><button data-range="60" aria-pressed="false">1m</button><button data-range="180" aria-pressed="false">3m</button><button data-range="300" aria-pressed="true">5m</button></div></div>
+            <div class="chart-frame"><canvas id="chart" tabindex="0" role="img" aria-label="Live throughput history. Use left and right arrow keys to inspect samples.">Historical throughput chart</canvas><div id="chart-tip" class="chart-tip" role="status" aria-live="polite" hidden></div></div>
+            <div class="legend" aria-label="Chart series"><button data-series="dec" aria-pressed="true"><i class="swatch blue-bg"></i>Decode tok/s</button><button data-series="pre" aria-pressed="true"><i class="swatch orange-bg"></i>Prefill tok/s</button><button data-series="active" aria-pressed="true"><i class="swatch green-bg"></i>Active (right axis)</button></div>
+          </article>
+          <article class="card"><div class="card-head"><div><h2>Engine pulse</h2><p class="small">Current session</p></div><span class="metric-icon" data-icon="hardware"></span></div><div class="lines" id="pulse"><p class="small">Waiting for data…</p></div><div class="note" id="pulse-note"></div></article>
+        </div>
+        <article class="card"><div class="card-head"><h2>Session snapshot</h2><span class="small">Since session start</span></div><div class="strip" id="overview-strip"></div></article>
+      </section>
+      <section class="view" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+        <div class="grid four" id="activity-kpis"></div>
+        <article class="card table-card"><div class="card-head"><div><h2>Requests &amp; queue</h2><p class="small">Live scheduling and recently ended requests</p></div><div class="tools"><input type="search" id="job-search" placeholder="Find a request" aria-label="Search requests"><select id="job-filter" aria-label="Filter request state"><option value="all">All states</option><option value="decode">Decoding</option><option value="prefill">Prefill</option><option value="queued">Queued</option><option value="ended">Finished</option></select></div></div>
+          <div class="table-wrap" tabindex="0" aria-label="Live request table"><table><thead><tr><th>Request</th><th>State</th><th class="num">Slot</th><th class="num">Context</th><th class="num">Cached</th><th class="num">Computed</th><th class="num">Prefill tok/s</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Avg</th><th class="num">Age</th></tr></thead><tbody id="jobs"></tbody></table></div><div class="pager" data-pager="jobs"><span id="jobs-count"></span><button data-page="-1" aria-label="Previous requests">Previous</button><button data-page="1" aria-label="Next requests">Next</button></div>
+        </article>
+        <article class="card table-card"><div class="card-head"><h2>Recently completed</h2><span class="small">Server's latest completed requests</span></div><div class="table-wrap" tabindex="0" aria-label="Completed request table"><table><thead><tr><th>Request</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Prefill tok/s</th></tr></thead><tbody id="recent"></tbody></table></div><div class="pager" data-pager="recent"><span id="recent-count"></span><button data-page="-1" aria-label="Previous completed requests">Previous</button><button data-page="1" aria-label="Next completed requests">Next</button></div></article>
+      </section>
+      <section class="view" id="memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+        <div class="grid four" id="memory-kpis"></div>
+        <div class="grid two">
+          <article class="card"><div class="card-head"><div><h2>KV pool allocation</h2><p class="small">Reserved ranges and occupied tokens by slot</p></div></div><div id="poolbar" class="poolbar" role="img" aria-label="KV pool slot allocation"></div><div class="lines" id="poollegend"></div><p class="note" id="poolnote"></p></article>
+          <article class="card"><div class="card-head"><div><h2>Live memory tiers</h2><p class="small">VRAM and RAM overflow capacity</p></div></div><div id="live-kv-tiers"></div><p class="note" id="archive-note"></p></article>
+        </div>
+        <div class="grid two">
+          <article class="card"><div class="card-head"><div><h2>Persistent token cache</h2><p class="small">Tokenisation reuse, separate from KV reuse</p></div></div><div class="lines" id="token-cache-stats"></div><div id="token-cache-meter" class="meter green" role="progressbar" aria-label="Token cache payload utilisation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="token-cache-fill"></i></div><p class="note" id="token-cache-note"></p></article>
+          <article class="card"><div class="card-head"><h2>Pool events</h2><span class="small">Engine counters</span></div><div class="lines" id="pool-events"></div></article>
+        </div>
+      </section>
+      <section class="view" id="hardware" role="tabpanel" aria-labelledby="tab-hardware" hidden>
+        <div class="grid four" id="hardware-kpis"></div><div class="gpu-grid" id="gpus"></div>
+        <div class="pager" data-pager="gpus"><span id="gpus-count"></span><button data-page="-1" aria-label="Previous GPUs">Previous</button><button data-page="1" aria-label="Next GPUs">Next</button></div>
+        <article class="card"><div class="card-head"><h2>Engine configuration</h2><span class="small">Reported by server</span></div><div class="strip" id="hardware-config"></div></article>
+      </section>
+      <section class="view" id="statistics" role="tabpanel" aria-labelledby="tab-statistics" hidden>
+        <div class="grid four" id="stats-kpis"></div>
+        <div class="grid two"><article class="card"><div class="card-head"><h2>Usage &amp; performance</h2></div><div class="stat-grid" id="stats"></div></article><article class="card"><div class="card-head"><h2>Efficiency &amp; records</h2></div><div class="stat-grid" id="records"></div></article></div>
+      </section>
+      <section class="view" id="codex" role="tabpanel" aria-labelledby="tab-codex" hidden>
+        <article class="card" id="codex-empty"><h2>Waiting for Codex telemetry</h2><p class="note">Connect a supported Codex client to see tool transport, token accounting and response diagnostics here. Older servers may not expose these counters.</p></article>
+        <div class="grid four" id="codex-kpis" hidden></div>
+        <div class="grid two" id="codex-details" hidden>
+          <article class="card"><div class="card-head"><h2>Tool transport</h2><span class="small" id="codex-mode"></span></div><div class="lines" id="codex-calls"></div></article>
+          <article class="card"><div class="card-head"><h2>Token accounting</h2><span class="small">Logical vs physical work</span></div><div class="lines" id="codex-tokens"></div></article>
+          <article class="card"><div class="card-head"><h2>Discovery &amp; schema</h2></div><div class="lines" id="codex-discovery"></div></article>
+          <article class="card"><div class="card-head"><h2>Response reliability</h2></div><div class="lines" id="codex-reliability"></div></article>
+        </div>
+      </section>
+      <footer class="footer"><span id="footer-update">No snapshot received</span><span>Live metrics · No external dependencies</span></footer>
+    </div></main>
+  </div>
+</div>
+<dialog id="reset-dialog" aria-labelledby="reset-title"><h2 id="reset-title">Reset session statistics?</h2><p>Current session counters and history will be cleared. All-time totals are retained. This does not stop requests or clear the model or KV cache.</p><div class="dialog-actions"><button class="action" id="reset-cancel" autofocus>Cancel</button><button class="action destructive" id="reset-confirm">Reset session</button></div></dialog>
 <script>
-const $ = id => document.getElementById(id);
-const T = {
-  en: {connecting: "connecting…", live: "live", offline: "server down — retrying…",
-    k_tps: "decode tok/s (10 s)", k_tps1: "tok/s now (1 s)", k_pre: "prefill tok/s (last)",
-    k_act: "active agents", k_q: "queued", k_tpstep: "tokens / step (MTP)", k_step: "ms / step (median)",
-    k_pow: "GPU power (W)", h_chart: "Throughput — last 5 minutes", lg_dec: "decode tok/s",
-    lg_act: "agents (right axis)", h_gpus: "GPUs", no_nvml: "no NVML data", h_agents: "Agents and queue",
-    c_agent: "agent", c_state: "state", c_ctx: "context", c_cached: "cached", c_gen: "generated", c_avg: "avg", c_pre: "computed", c_time: "time",
-    no_jobs: "nobody is working right now", h_pool: "KV pool", h_stats: "Statistics", h_recent: "Recently finished",
-    running: "up", run_no: "run #", now: "now", decode: "decoding", prefill: "prefill", queued: "waiting", ended: "finished",
-    pool: "pool", reserved: "reserved", in_use: "in use", max_ctx: "max context",
-    archive: "Archive", in_ram: "in RAM", on_disk: "on disk", events: "pool events",
-    grow: "grown", move: "moved", evict: "evicted", paused: "paused", pause: "preempted", resume: "resumed", since: "since start", total: "all time",
-    uptime: "uptime", requests: "requests (errors)", gen: "generated tokens", prompt: "prompt tokens",
-    hit: "prompt cache hits", pre_tok: "prefill computed", pre_tps: "avg prefill tok/s",
-    avg: "avg tok/s while busy", images: "images (tokens)", energy: "GPU energy", tpj: "tokens per joule",
-    records: "records", peak: "peak", agents_at_once: "agents at once", longest: "longest context",
-    nothing: "nothing yet", slot: "slot", active: "active", lg_hint: "click to hide / show",
-    rec_peak: "peak tok/s (10 s)", rec_agents: "most agents at once",
-    reset: "reset session", reset_sure: "sure? click again", reset_done: "session cleared",
-    agents_axis: "agents",
-    conv: n => n === 1 ? "conversation" : "conversations"},
+"use strict";
+const $=id=>document.getElementById(id);
+const all=selector=>Array.from(document.querySelectorAll(selector));
+const paths={
+  overview:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  activity:'<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+  memory:'<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h8M8 17v2m8-2v2M2 9h2m16 0h2M2 15h2m16 0h2"/>',
+  hardware:'<rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
+  statistics:'<path d="M4 4v16h16M8 16v-4m4 4V8m4 8v-6m4 6V5"/>',
+  codex:'<path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 4l-4 16"/>',
+  agents:'<circle cx="9" cy="7" r="3"/><path d="M3 19v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m3 9v-2a5 5 0 0 0-3-5"/>',
+  bolt:'<path d="m13 2-8 12h6l-1 8 9-12h-6z"/>',
+  theme:'<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/>',
+  reset:'<path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/>'
 };
-let VIS = {dec: true, pre: true, active: true};
-try { Object.assign(VIS, JSON.parse(localStorage.getItem("qe_vis") || "{}")); } catch (e) {}
-const LANG = "en";
-const t = k => T.en[k] ?? k;
-const LOC = () => "en-US";
-function applyLang() {
-  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-}
-const fmt = (n, d = 0) => n == null ? "–" : Number(n).toLocaleString(LOC(), {maximumFractionDigits: d, minimumFractionDigits: d});
-const big = n => n >= 1e9 ? fmt(n / 1e9, 2) + " G" : n >= 1e6 ? fmt(n / 1e6, 2) + " M" : n >= 1e4 ? fmt(n / 1e3, 1) + " k" : fmt(n);
-const dur = s => { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`; };
-const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
-const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const SLOT_COLORS = ["#2f6fde", "#2aa876", "#e0802b", "#9b59d0", "#d94848", "#16a3b8", "#c9a227", "#e05fa0"];
-
-function drawChart(hist) {
-  const c = $("chart"), dpr = window.devicePixelRatio || 1;
-  const W = c.clientWidth, H = c.clientHeight;
-  c.width = W * dpr; c.height = H * dpr;
-  const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const pad = {l: 44, r: 30, t: 8, b: 20}, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
-  const now = Math.floor(Date.now() / 1000), span = 300;
-  const by = new Map(hist.map(b => [b.t, b]));
-  const pts = [];
-  for (let t = now - span; t <= now; t++) pts.push(by.get(t) || {t, dec: 0, pre: 0, active: 0});
-  const tokSeries = ["dec", "pre"].filter(k => VIS[k]);
-  const onlyAgents = !tokSeries.length && VIS.active;  // agents alone: they take the left axis
-  const top = tokSeries.length ? Math.max(...pts.map(p => Math.max(...tokSeries.map(k => p[k])))) : 0;
-  // agents alone: whole numbers on the 4-step axis
-  const ymax = onlyAgents ? Math.ceil(Math.max(4, ...pts.map(p => p.active)) / 4) * 4 : Math.max(10, top) * 1.1;
-  const amax = onlyAgents ? ymax : Math.max(4, ...pts.map(p => p.active));
-  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = pad.t + h * i / 4; g.beginPath(); g.moveTo(pad.l, y); g.lineTo(pad.l + w, y); g.stroke();
-    g.textAlign = "right"; g.fillText(fmt(ymax * (1 - i / 4)), pad.l - 6, y + 4);
-  }
-  g.textAlign = "left";
-  for (let m = 5; m >= 0; m--) g.fillText(m ? `-${m} min` : t("now"), pad.l + w * (1 - m * 60 / span) - (m ? 14 : 28), H - 4);
-  const X = i => pad.l + w * i / (pts.length - 1);
-  const line = (key, color, max, area) => {
-    g.beginPath(); pts.forEach((p, i) => { const y = pad.t + h * (1 - p[key] / max); i ? g.lineTo(X(i), y) : g.moveTo(X(i), y); });
-    g.strokeStyle = color; g.lineWidth = 1.8; g.stroke();
-    if (area) { g.lineTo(X(pts.length - 1), pad.t + h); g.lineTo(X(0), pad.t + h); g.closePath();
-      g.globalAlpha = .12; g.fillStyle = color; g.fill(); g.globalAlpha = 1; }
-  };
-  if (VIS.pre) line("pre", css("--pre"), ymax, true);
-  if (VIS.dec) line("dec", css("--dec"), ymax, true);
-  if (VIS.active) {
-    g.setLineDash([4, 3]); line("active", css("--act"), amax, false); g.setLineDash([]);
-    if (!onlyAgents) { g.fillStyle = css("--act"); g.textAlign = "left"; g.fillText(amax, pad.l + w + 6, pad.t + 10); }
+const icon=name=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(paths[name]||paths.overview)+'</svg>';
+all("[data-icon]").forEach(el=>{el.innerHTML=icon(el.dataset.icon)});
+const esc=v=>String(v??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const number=v=>typeof v==="number"&&Number.isFinite(v);
+const f=(v,d=0)=>number(v)?v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}):"—";
+const big=v=>!number(v)?"—":Math.abs(v)>=1e9?f(v/1e9,2)+"B":Math.abs(v)>=1e6?f(v/1e6,2)+"M":Math.abs(v)>=1e4?f(v/1e3,1)+"K":f(v);
+const pct=(a,b,d=1)=>number(a)&&number(b)&&b>0?f(100*a/b,d)+"%":"—";
+const ratio=(a,b)=>number(a)&&number(b)&&b>0?Math.max(0,Math.min(100,100*a/b)):0;
+const div=(a,b)=>number(a)&&number(b)&&b>0?a/b:null;
+const gib=v=>number(v)?f(v/2**30,1)+" GiB":"—";
+const mib=v=>number(v)?f(v/2**20,1)+" MiB":"—";
+const dur=v=>{if(!number(v))return "—";const s=Math.max(0,Math.floor(v)),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?d+"d "+h+"h":h?h+"h "+m+"m":m?m+"m "+s%60+"s":s+"s"};
+const sum=(rows,key)=>rows.length&&rows.every(row=>number(row[key]))?rows.reduce((a,row)=>a+row[key],0):null;
+const arr=v=>Array.isArray(v)?v:[];
+const txt=(id,v)=>{const e=$(id),s=String(v??"—");if(e.textContent!==s)e.textContent=s};
+// Preserve small metric elements while telemetry changes; keep CSS meter transitions
+// alive without rebuilding GPU cards. Table bodies use bounded, escaped HTML.
+const stablePanels=new Set(["gpus","live-kv-tiers","hardware-kpis","activity-kpis","memory-kpis","stats-kpis","codex-kpis"]);
+function syncChildren(current,next){
+  if(current.childNodes.length!==next.childNodes.length){current.replaceChildren(...Array.from(next.childNodes));return}
+  for(let i=0;i<current.childNodes.length;i++){
+    const a=current.childNodes[i],b=next.childNodes[i];
+    if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName){a.replaceWith(b.cloneNode(true));continue}
+    if(a.nodeType===3){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;continue}
+    if(a.nodeType!==1)continue;
+    for(const attribute of Array.from(a.attributes))if(!b.hasAttribute(attribute.name))a.removeAttribute(attribute.name);
+    for(const attribute of Array.from(b.attributes))if(a.getAttribute(attribute.name)!==attribute.value)a.setAttribute(attribute.name,attribute.value);
+    syncChildren(a,b);
   }
 }
-
-function render(s) {
-  const r = s.rate, se = s.session, gl = s.global, en = s.engine || {};
-  $("ver").textContent = s.version ? `${s.version} (build ${s.build || "unknown"})` : "";  // older servers: none
-  $("sub").textContent = `${s.name || ""} · ${t("running")} ${dur(se.uptime_s)} · ${t("run_no")} ${s.runs}`;
-  $("k-tps").textContent = fmt(r.tok_s_10);
-  $("k-tps1").textContent = fmt(r.tok_s_1);
-  const jobs = s.jobs, act = jobs.filter(j => j.state !== "queued"), q = jobs.filter(j => j.state === "queued");
-  const livePre = act.filter(j => j.state === "prefill").reduce((a, j) => a + (j.prefill_tps || 0), 0);  // (as qetop: summed)
-  const lastPre = act.find(j => j.prefill_tps) || s.recent.find(j => j.prefill_tps);
-  $("k-pre").textContent = livePre ? fmt(livePre) : lastPre ? fmt(lastPre.prefill_tps) : "–";
-  $("k-act").textContent = act.length; $("k-q").textContent = q.length;
-  $("k-tpstep").textContent = fmt(r.tokens_per_step, 2);
-  $("k-step").textContent = fmt(r.step_ms, 1);
-  $("k-pow").textContent = fmt(s.gpus.reduce((a, g) => a + g.power, 0));
-  drawChart(s.history);
-  const kt = en.kv_tiers;
-  $("live-kv-tiers").textContent = kt ? `Live KV (${kt.mode}) · VRAM ${big(kt.vram_used_tokens)} / ${big(kt.vram_tokens)} tokens · RAM overflow ${big(kt.ram_used_tokens)} / ${big(kt.ram_tokens)} tokens · total capacity ${big(kt.max_tokens)}` : "";
-  const cx = s.codex;
-  $("codex-panel").hidden = !(cx && cx.requests);
-  if (cx && cx.requests) {
-    const mode = cx.delivery_mode === "code_mode" ? "Code Mode" : "Direct tools";
-    $("codex-mode").textContent = `${mode} · ${big(cx.native_js_calls)} native JavaScript calls · ${big(cx.bridge_calls)} bridged`;
-    const recovered = cx.tool_recovery_rate == null ? "–" : fmt(100 * cx.tool_recovery_rate, 1) + "%";
-    $("codex-calls").textContent = `${big(cx.validated_calls)} validated calls · ${big(cx.invalid_tool_attempts)} invalid attempts (${big(cx.unknown_tool_attempts)} unknown tool) · ${big(cx.tool_retries)} retries · ${recovered} recovered · ${big(cx.stream_failures)} failed streams · ${big(cx.stream_disconnects)} disconnected`;
-    $("codex-discovery").textContent = `${big(cx.top_level_tool_entries)} top-level entries · ${big(cx.tool_definition_bytes)} schema bytes on last request · ${big(cx.discovery_calls)} client search calls · ${big(cx.discovered_declarations)} returned declarations · ${big(cx.active_requests)} in flight`;
-    $("codex-tokens").textContent = `${big(cx.logical_input_tokens)} logical input tokens · ${big(cx.cached_input_tokens)} cached · ${big(cx.computed_prefill_tokens)} prefilled across attempts · ${big(cx.tool_generation_tokens)} tool tokens · ${big(cx.retry_generated_tokens)} generated on retries`;
-  }
-  const tc = s.token_cache || {};
-  const hitRate = 100 * (tc.hits || 0) / Math.max(1, (tc.hits || 0) + (tc.misses || 0));
-  const usedPct = Math.min(100, Math.max(0, 100 * (tc.payload_bytes || 0) / Math.max(1, tc.budget_bytes || 0)));
-  $("token-cache-stats").textContent = tc.enabled && !tc.error ? `Hits ${big(tc.hits || 0)} · Misses ${big(tc.misses || 0)} · Hit rate ${fmt(hitRate, 1)}% · Tokens reused ${big(tc.tokens_reused || 0)} · Segments ${big(tc.entries || 0)} · Writes ${big(tc.writes || 0)}` : tc.error ? "Cache statistics unavailable" : "Persistent token cache disabled or unavailable";
-  $("token-cache-fill").style.width = usedPct + "%";
-  $("token-cache-meter").setAttribute("aria-valuenow", String(Math.round(usedPct)));
-  $("token-cache-note").textContent = tc.enabled && !tc.error ? `${fmt((tc.payload_bytes || 0) / 2**20, 1)} / ${fmt((tc.budget_bytes || 0) / 2**20, 1)} MiB payload · Tokenisation reuse only; GPU KV reuse is separate. Counters since server start.` : "Tokenisation reuse only — GPU KV reuse is reported above.";
-
-  // agents
-  const order = {decode: 0, prefill: 1, queued: 2};
-  jobs.sort((a, b) => order[a.state] - order[b.state] || (b.gen || 0) - (a.gen || 0));
-  const ended = s.ended || [], mmss = x => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
-  $("jobs").innerHTML = jobs.concat(ended).map(j => { const done = ended.includes(j); return `<tr${done ? ' class="ended"' : ""}><td>${esc(j.label)}</td>
-    <td><span class="state s-${done ? "queued" : j.state}">${done ? t("ended") : t(j.state) + (j.state === "queued" ? " " + fmt(j.wait_s, 1) + " s" :
-      j.state === "prefill" ? " " + fmt(j.elapsed_s, 1) + " s" : "")}</span></td>
-    <td class="num">${j.slot >= 0 ? j.slot : "–"}</td><td class="num">${big(j.prompt + (j.gen || 0))}</td>
-    <td class="num">${j.state === "decode" ? fmt(100 * j.cached / Math.max(j.prompt, 1)) + " %" : "–"}</td>
-    <td class="num">${j.prefill_tok != null ? big(j.prefill_tok) : "–"}</td><td class="num">${j.prefill_tps ? fmt(j.prefill_tps) : "–"}</td>
-    <td class="num">${fmt(j.gen)}</td><td class="num">${j.tps_now != null ? fmt(j.tps_now) : "–"}</td>
-    <td class="num">${j.tps ? fmt(j.tps) : "–"}</td><td class="num">${j.age_s != null ? mmss(j.age_s) : "–"}</td></tr>`; }).join("");
-  $("nojobs").style.display = jobs.length + ended.length ? "none" : "block";
-
-  // KV pool
-  if (en.pool_tokens) {
-    const P = en.pool_tokens; let used = 0, held = 0;
-    $("poolbar").innerHTML = en.slots.map((x, i) => {
-      if (!x.cap) return ""; used += x.cap; held += x.pos;
-      const col = SLOT_COLORS[i % SLOT_COLORS.length];
-      return `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
-        style="left:${100 * x.off / P}%;width:${100 * x.cap / P}%;background:${col}55">
-        <div class="fill" style="width:${100 * Math.min(x.pos, x.cap) / x.cap}%;background:${col}${x.active ? "" : "99"}"></div>
-        <span>${i}</span></div>`;
-    }).join("");
-    $("poollegend").innerHTML = `<span>${t("pool")} ${big(P)} tok</span><span>${t("reserved")} ${big(used)} (${fmt(100 * used / P)} %)</span>
-      <span>${t("in_use")} ${big(held)}</span><span>${t("max_ctx")} ${big(en.max_context)}</span>`;
-    const a = en.archives, ev = en.events;
-    const conv = n => `${n} ${T[LANG].conv(n)}`;
-    $("poolnote").textContent = `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
-      + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`;
-  }
-
-  // GPUs
-  if (s.gpus.length) $("gpus").innerHTML = s.gpus.map(g => `<div class="gpu">
-    <div class="top"><b>GPU ${g.i}</b><span>${fmt(g.util)} %</span></div>
-    <div class="bar"><div style="width:${100 * g.mem / g.mem_total}%"></div></div>
-    <div class="meta">${fmt(g.mem / 2 ** 30, 1)} / ${fmt(g.mem_total / 2 ** 30, 1)} GB · ${fmt(g.power)} / ${fmt(g.limit)} W ·
-      ${g.temp} °C · ${fmt(g.clock)} MHz</div></div>`).join("");
-
-  // stats: session vs global
-  const row = (k, a, b) => `<div class="k">${k}</div><div class="n">${a}</div><div class="n">${b}</div>`;
-  const hit = x => x.prompt_tokens ? fmt(100 * x.cached_tokens / x.prompt_tokens) + " %" : "–";
-  const avg = x => x.decode_s ? fmt(x.gen_tokens / x.decode_s) : "–";
-  const tpj = x => x.energy_j ? fmt(x.gen_tokens / x.energy_j, 2) : "–";
-  const kwh = x => fmt(x.energy_j / 3.6e6, 3) + " kWh";
-  const pre = x => x.prefill_s ? fmt(x.prefill_tokens / x.prefill_s) : "–";
-  const rec = s.records, srec = s.session_records || {peak_tok_s: 0, max_agents: 0, longest_context: 0};
-  $("stats").innerHTML = `<div class="h"></div><div class="h n">${t("since")}</div><div class="h n">${t("total")}</div>`
-    + row(t("uptime"), dur(se.uptime_s), dur(gl.uptime_s))
-    + row(t("requests"), `${fmt(se.requests)} (${se.errors})`, `${fmt(gl.requests)} (${gl.errors})`)
-    + row(t("gen"), big(se.gen_tokens), big(gl.gen_tokens))
-    + row(t("prompt"), big(se.prompt_tokens), big(gl.prompt_tokens))
-    + row(t("hit"), hit(se), hit(gl))
-    + row(t("pre_tok"), big(se.prefill_tokens), big(gl.prefill_tokens))
-    + row(t("pre_tps"), pre(se), pre(gl))
-    + row(t("avg"), avg(se), avg(gl))
-    + row(t("images"), `${se.images} (${big(se.image_tokens)})`, `${gl.images} (${big(gl.image_tokens)})`)
-    + row(t("energy"), kwh(se), kwh(gl))
-    + row(t("tpj"), tpj(se), tpj(gl))
-    + row(t("rec_peak"), fmt(srec.peak_tok_s), fmt(rec.peak_tok_s))
-    + row(t("rec_agents"), fmt(srec.max_agents), fmt(rec.max_agents))
-    + row(t("longest"), big(srec.longest_context), big(rec.longest_context));
-
-  $("recent").innerHTML = s.recent.map(j => `<tr><td>${esc(j.label)}${j.error ? " ⚠" : ""}</td>
-    <td class="num">${big(j.prompt)}</td><td class="num">${fmt(100 * j.cached / Math.max(j.prompt, 1))} %</td>
-    <td class="num">${fmt(j.gen)}</td><td class="num">${fmt(j.tps)}</td><td class="num">${fmt(j.prefill_tps)}</td></tr>`).join("")
-    || `<tr><td colspan="6" class="empty">${t("nothing")}</td></tr>`;
-}
-
-let last = null;
-function connect() {
-  const es = new EventSource("api/stream");
-  es.onmessage = ev => { last = JSON.parse(ev.data); online = true; $("status").textContent = t("live"); $("status").className = "on"; render(last); };
-  es.onerror = () => { online = false; $("status").textContent = t("offline"); $("status").className = "off"; };
-}
-let online = false;
-const THEMES = ["auto", "light", "dark"], THEME_ICON = {auto: "◐", light: "☀", dark: "☾"};
-let THEME = "auto";
-try { THEME = localStorage.getItem("qe_theme") || "auto"; } catch (e) {}
-function applyTheme() {
-  if (THEME === "auto") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.dataset.theme = THEME;
-  $("theme").textContent = THEME_ICON[THEME];
-}
-applyTheme();
-$("theme").onclick = () => {
-  THEME = THEMES[(THEMES.indexOf(THEME) + 1) % THEMES.length];
-  try { localStorage.setItem("qe_theme", THEME); } catch (e) {}
-  applyTheme();
-  if (last) render(last);
+const setHTML=(id,v)=>{const e=$(id);if(e._qeHTML===v)return;
+  if(stablePanels.has(id)&&e.childNodes.length){const template=document.createElement("template");template.innerHTML=v;syncChildren(e,template.content)}
+  else e.innerHTML=v;
+  e._qeHTML=v;
 };
-document.querySelectorAll(".tog").forEach(b => {
-  const k = b.dataset.series;
-  b.classList.toggle("off", !VIS[k]);
-  b.onclick = () => {
-    VIS[k] = !VIS[k]; b.classList.toggle("off", !VIS[k]);
-    try { localStorage.setItem("qe_vis", JSON.stringify(VIS)); } catch (e) {}
-    if (last) drawChart(last.history);
-  };
-});
-let armed = null;
-$("reset").onclick = async () => {
-  const b = $("reset");
-  if (!armed) {  // first click arms it for 5 s (no browser dialog)
-    b.classList.add("armed"); b.textContent = t("reset_sure");
-    armed = setTimeout(() => { armed = null; b.classList.remove("armed"); b.textContent = t("reset"); }, 5000);
-    return;
-  }
-  clearTimeout(armed); armed = null; b.classList.remove("armed");
-  try { await fetch("api/reset", {method: "POST"}); b.textContent = t("reset_done"); }
-  catch (e) { b.textContent = t("offline"); }
-  setTimeout(() => { b.textContent = t("reset"); }, 2000);
+const getPref=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
+const putPref=(key,value)=>{try{localStorage.setItem(key,JSON.stringify(value))}catch{}};
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const COLORS=["#3478e5","#23865f","#b76718","#8761cb","#bf445e","#18859a","#a08326","#a95595"];
+const views={
+  overview:["Overview","Live telemetry","Everything running on your engine, at a glance."],
+  activity:["Activity","Request lifecycle","Follow decoding, prefill, queue activity and recent completions."],
+  memory:["Memory","Cache & allocation","Inspect KV capacity, overflow tiers and persistent token reuse."],
+  hardware:["Hardware","Compute resources","Monitor GPU memory, utilisation, thermals and power."],
+  statistics:["Statistics","Performance history","Compare session performance with all-time totals and records."],
+  codex:["Codex","Client diagnostics","Observe tool delivery, retries, token accounting and response health."]
 };
-window.addEventListener("resize", () => last && drawChart(last.history));
-applyLang();
-connect();
+let view="overview",last=null,frame=0,chartFrame=0,connected=false,receivedAt=0,chartKey="",hoverIndex=null,chartPoints=[],chartBounds=null;
+const pages={jobs:0,recent:0,gpus:0};
+let range=getPref("qe_range",300);if(![60,180,300].includes(range))range=300;
+let vis=Object.assign({dec:true,pre:true,active:true},getPref("qe_vis",{}));
+let theme="auto";try{theme=localStorage.getItem("qe_theme")||"auto"}catch{}
+if(!["auto","light","dark"].includes(theme))theme="auto";
+const pageButtons=all("[data-view]");
+function selectView(next,focus=false){
+  if(!Object.hasOwn(views,next))next="overview";
+  if(next!==view){$(view).hidden=true;view=next;$(view).hidden=false;$(view).classList.remove("enter");$(view).classList.add("enter");$("content").scrollTop=0;hoverIndex=null;$("chart-tip").hidden=true}
+  pageButtons.forEach(b=>{const active=b.dataset.view===view;b.setAttribute("aria-selected",String(active));b.tabIndex=active?0:-1;if(active&&focus)b.focus()});
+  const [title,eyebrow,description]=views[view];txt("breadcrumb",title);txt("page-title",title);txt("eyebrow",eyebrow);txt("page-description",description);
+  putPref("qe_view",view);chartKey="";schedule();
+}
+pageButtons.forEach(b=>{b.addEventListener("click",()=>selectView(b.dataset.view));b.addEventListener("keydown",e=>{
+  const keys=["ArrowDown","ArrowRight","ArrowUp","ArrowLeft","Home","End"];if(!keys.includes(e.key))return;e.preventDefault();
+  const i=pageButtons.indexOf(b),n=pageButtons.length;const next=e.key==="Home"?0:e.key==="End"?n-1:(i+(["ArrowDown","ArrowRight"].includes(e.key)?1:-1)+n)%n;selectView(pageButtons[next].dataset.view,true)
+})});
+all(".view").forEach(p=>p.addEventListener("animationend",()=>p.classList.remove("enter")));
+function applyTheme(){
+  if(theme==="auto")delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=theme;
+  txt("theme-label",theme==="auto"?"System":theme==="light"?"Light":"Dark");$("theme").setAttribute("aria-label","Theme: "+theme+". Change theme");chartKey="";schedule();
+}
+$("theme").addEventListener("click",()=>{const choices=["auto","light","dark"];theme=choices[(choices.indexOf(theme)+1)%3];try{localStorage.setItem("qe_theme",theme)}catch{}applyTheme()});
+if(window.matchMedia){window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{chartKey="";schedule()});const orientation=window.matchMedia("(max-width:850px)");const syncOrientation=()=> $("nav").setAttribute("aria-orientation",orientation.matches?"horizontal":"vertical");orientation.addEventListener("change",syncOrientation);syncOrientation()}
+all("[data-range]").forEach(b=>{b.setAttribute("aria-pressed",String(Number(b.dataset.range)===range));b.addEventListener("click",()=>{range=Number(b.dataset.range);putPref("qe_range",range);all("[data-range]").forEach(x=>x.setAttribute("aria-pressed",String(Number(x.dataset.range)===range)));hoverIndex=null;chartKey="";schedule()})});
+all("[data-series]").forEach(b=>{const k=b.dataset.series;b.setAttribute("aria-pressed",String(!!vis[k]));b.addEventListener("click",()=>{vis[k]=!vis[k];b.setAttribute("aria-pressed",String(vis[k]));putPref("qe_vis",vis);chartKey="";schedule()})});
+function metric(label,value,unit,foot,name){return '<article class="card metric"><div class="metric-top">'+esc(label)+'<span class="metric-icon">'+icon(name)+'</span></div><div class="metric-value">'+esc(value)+(unit?'<span class="unit">'+esc(unit)+'</span>':"")+'</div><div class="metric-foot">'+esc(foot)+'</div></article>'}
+function lines(rows){return rows.map(([label,value])=>'<div class="line"><span>'+esc(label)+'</span><strong>'+esc(value)+'</strong></div>').join("")}
+function strip(rows){return rows.map(([label,value,foot])=>'<div class="strip-item"><span>'+esc(label)+'</span><strong>'+esc(value)+'</strong><span>'+esc(foot||"")+'</span></div>').join("")}
+function meter(label,used,capacity,format,cls=""){const p=ratio(used,capacity);return '<div class="line"><span>'+esc(label)+'</span><strong>'+esc(format(used))+' / '+esc(format(capacity))+'</strong></div><div class="meter '+cls+'" role="progressbar" aria-label="'+esc(label)+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p)+'"><i style="width:'+p+'%"></i></div>'}
+function empty(text){return '<p class="small">'+esc(text)+'</p>'}
+function paged(id,rows,size){const total=rows.length,max=Math.max(0,Math.ceil(total/size)-1);pages[id]=Math.min(Math.max(0,pages[id]),max);const start=pages[id]*size;txt(id+"-count",total?(start+1)+"–"+Math.min(start+size,total)+" of "+total:"0 results");const p=document.querySelector('[data-pager="'+id+'"]');p.querySelector('[data-page="-1"]').disabled=pages[id]===0;p.querySelector('[data-page="1"]').disabled=pages[id]>=max;return rows.slice(start,start+size)}
+all("[data-pager]").forEach(p=>p.querySelectorAll("[data-page]").forEach(b=>b.addEventListener("click",()=>{pages[p.dataset.pager]+=Number(b.dataset.page);schedule()})));
+["job-search","job-filter"].forEach(id=>$(id).addEventListener(id==="job-search"?"input":"change",()=>{pages.jobs=0;schedule()}));
+function overview(s){
+  const r=s.rate||{},se=s.session||{},jobs=arr(s.jobs),gpus=arr(s.gpus),en=s.engine||{};
+  const act=jobs.filter(j=>j.state!=="queued"),queued=jobs.filter(j=>j.state==="queued"),pre=act.filter(j=>j.state==="prefill"),live=pre.filter(j=>number(j.prefill_tps)&&j.prefill_tps>0);
+  const previous=act.find(j=>j.state==="decode"&&number(j.prefill_tps))||arr(s.recent).find(j=>number(j.prefill_tps));
+  txt("k-tps",f(r.tok_s_10));txt("k-tps1",f(r.tok_s_1));txt("k-pre",live.length?f(sum(live,"prefill_tps")):pre.length?"—":previous?f(previous.prefill_tps):"—");
+  txt("pre-label",live.length?"Live prefill · "+pre.length+" request(s)":pre.length?"Prefilling · waiting for rate":previous?"Most recent completed prefill":"No prefill data");
+  txt("k-act",act.length);txt("k-q",queued.length);txt("k-prefilling",pre.length);txt("k-hit",pct(se.cached_tokens,se.prompt_tokens));
+  setHTML("pulse",lines([["Tokens / step (MTP)",f(r.tokens_per_step,2)],["Median step latency",number(r.step_ms)?f(r.step_ms,1)+" ms":"—"],["GPU power",number(sum(gpus,"power"))?f(sum(gpus,"power"))+" W":"—"],["GPU memory",gib(sum(gpus,"mem"))],["KV pool capacity",big(en.pool_tokens)],["Peak concurrency",f((s.session_records||{}).max_agents)]]));
+  txt("pulse-note","Uptime "+dur(se.uptime_s)+" · Run "+f(s.runs));
+  setHTML("overview-strip",strip([["Generated tokens",big(se.gen_tokens)],["Prompt tokens",big(se.prompt_tokens)],["Requests",f(se.requests),f(se.errors)+" errors"],["Peak decode",f((s.session_records||{}).peak_tok_s)+" tok/s"]]));
+  drawChart(s);
+}
+function historyPoints(s,seconds){
+  const source=arr(s.history),end=Math.floor(number(s.time)?s.time:source.length?source[source.length-1].t:Date.now()/1000);
+  const by=new Map(source.filter(b=>number(b.t)).map(b=>[b.t,b]));
+  return Array.from({length:seconds+1},(_,i)=>{const t=end-seconds+i;return by.get(t)||{t,dec:null,pre:null,active:null}});
+}
+function drawChart(s){
+  if(view!=="overview")return;
+  const c=$("chart"),W=c.clientWidth,H=c.clientHeight;if(W<100||H<60)return;
+  const dpr=Math.min(window.devicePixelRatio||1,2),points=historyPoints(s,range);
+  const key=JSON.stringify([W,H,dpr,theme,css("--ink"),range,vis,points,hoverIndex]);if(key===chartKey)return;chartKey=key;
+  if(c.width!==Math.round(W*dpr))c.width=Math.round(W*dpr);if(c.height!==Math.round(H*dpr))c.height=Math.round(H*dpr);
+  const g=c.getContext("2d");if(!g)return;g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);
+  const pad={l:45,r:35,t:12,b:24},w=W-pad.l-pad.r,h=H-pad.t-pad.b;
+  chartPoints=points;chartBounds={left:pad.l,width:w};
+  const tok=["dec","pre"].filter(k=>vis[k]),onlyAgents=!tok.length&&vis.active;
+  const top=Math.max(0,...points.flatMap(p=>tok.map(k=>number(p[k])?p[k]:0)));
+  const activeTop=Math.max(4,...points.map(p=>number(p.active)?p.active:0));
+  const amax=Math.ceil(activeTop/4)*4,ymax=onlyAgents?amax:Math.max(10,top*1.12);
+  const X=i=>pad.l+w*i/(points.length-1),Y=(v,max)=>pad.t+h*(1-v/max);
+  const muted=css("--muted"),line=css("--line");
+  g.font="10px system-ui";g.lineWidth=1;g.strokeStyle=line;g.fillStyle=muted;
+  for(let i=0;i<=4;i++){const y=pad.t+h*i/4;g.beginPath();g.moveTo(pad.l,y);g.lineTo(W-pad.r,y);g.stroke();g.textAlign="right";g.fillText(big(ymax*(1-i/4)),pad.l-6,y+3);if(vis.active&&!onlyAgents){g.textAlign="left";g.fillText(f(amax*(1-i/4)),W-pad.r+5,y+3)}}
+  g.textAlign="center";for(let i=0;i<=4;i++){const ago=Math.round(range*(1-i/4));g.fillText(ago?ago>=60?"−"+f(ago/60,ago%60?1:0)+"m":"−"+ago+"s":"Now",pad.l+w*i/4,H-4)}
+  function series(k,color,max,area){
+    let run=[];const flush=()=>{if(!run.length)return;g.beginPath();run.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));if(run.length===1){g.lineTo(run[0][0]+.1,run[0][1])}g.strokeStyle=color;g.lineWidth=1.8;g.lineJoin="round";g.stroke();
+      if(area&&run.length>1){g.lineTo(run[run.length-1][0],pad.t+h);g.lineTo(run[0][0],pad.t+h);g.closePath();const gradient=g.createLinearGradient(0,pad.t,0,pad.t+h);gradient.addColorStop(0,color);gradient.addColorStop(1,"transparent");g.fillStyle=gradient;g.globalAlpha=.13;g.fill();g.globalAlpha=1}run=[]};
+    points.forEach((p,i)=>number(p[k])?run.push([X(i),Y(p[k],max)]):flush());flush();
+  }
+  if(vis.pre)series("pre",css("--orange"),ymax,true);if(vis.dec)series("dec",css("--blue"),ymax,true);
+  if(vis.active){g.setLineDash([4,3]);series("active",css("--green"),amax,false);g.setLineDash([])}
+  if(!points.some(p=>number(p.dec)||number(p.pre)||number(p.active))){g.fillStyle=muted;g.textAlign="center";g.fillText("Waiting for throughput samples",pad.l+w/2,pad.t+h/2)}
+  const tip=$("chart-tip");
+  if(hoverIndex!==null){const i=Math.max(0,Math.min(points.length-1,hoverIndex)),p=points[i],x=X(i);g.strokeStyle=muted;g.beginPath();g.moveTo(x,pad.t);g.lineTo(x,pad.t+h);g.stroke();
+    tip.hidden=false;tip.textContent=new Date(p.t*1000).toLocaleTimeString()+" · Decode "+f(p.dec)+" · Prefill "+f(p.pre)+" · Active "+f(p.active);tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,x+8))+"px";
+  }else tip.hidden=true;
+}
+$("chart").addEventListener("pointermove",e=>{if(!chartBounds||!chartPoints.length)return;const rect=$("chart").getBoundingClientRect();hoverIndex=Math.round(Math.max(0,Math.min(1,(e.clientX-rect.left-chartBounds.left)/chartBounds.width))*(chartPoints.length-1));scheduleChart()});
+["pointerleave","blur"].forEach(event=>$("chart").addEventListener(event,()=>{hoverIndex=null;scheduleChart()}));
+$("chart").addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","Escape"].includes(e.key)||!chartPoints.length)return;e.preventDefault();hoverIndex=e.key==="Escape"?null:Math.max(0,Math.min(chartPoints.length-1,(hoverIndex??chartPoints.length-1)+(e.key==="ArrowLeft"?-1:1)));scheduleChart()});
+function activity(s){
+  const jobs=arr(s.jobs),ended=arr(s.ended),recent=arr(s.recent),count=state=>jobs.filter(j=>j.state===state).length;
+  setHTML("activity-kpis",metric("Decoding",f(count("decode")),"","Generating tokens","activity")+metric("Prefilling",f(count("prefill")),"","Processing context","bolt")+metric("Queued",f(count("queued")),"","Waiting for capacity","agents")+metric("Session requests",f((s.session||{}).requests),"","All requests since reset","statistics"));
+  const filter=$("job-filter").value,search=$("job-search").value.trim().toLowerCase(),order={decode:0,prefill:1,queued:2,ended:3};
+  const list=jobs.map(j=>({j,state:j.state})).concat(ended.map(j=>({j,state:"ended"}))).filter(x=>(filter==="all"||x.state===filter)&&String(x.j.label??"").toLowerCase().includes(search)).sort((a,b)=>(order[a.state]??4)-(order[b.state]??4)||(b.j.gen||0)-(a.j.gen||0));
+  setHTML("jobs",paged("jobs",list,6).map(({j,state})=>{
+    const kind=Object.hasOwn(order,state)?state:"queued",label={decode:"Decoding",prefill:"Prefill",queued:"Queued",ended:"Finished"}[kind];
+    const age=kind==="queued"?j.wait_s:kind==="prefill"?j.elapsed_s:null,context=number(j.prompt)&&number(j.gen)?j.prompt+j.gen:null;
+    return '<tr'+(kind==="ended"?' class="ended-row"':"")+'><td title="'+esc(j.label)+'">'+esc(j.label)+'</td><td><span class="state '+kind+'">'+label+(number(age)?" "+f(age,1)+"s":"")+'</span></td>'+cells([number(j.slot)&&j.slot>=0?f(j.slot):"—",big(context),kind==="decode"||kind==="ended"||kind==="prefill"?pct(j.cached,j.prompt,0):"—",big(j.prefill_tok),f(j.prefill_tps),f(j.gen),f(j.tps_now),f(j.tps),dur(j.age_s)])+'</tr>';
+  }).join("")||'<tr><td colspan="11" class="empty">No matching requests</td></tr>');
+  setHTML("recent",paged("recent",recent,4).map(j=>'<tr><td title="'+esc(j.label)+'">'+esc(j.label)+(j.error?' <span class="danger" title="Request error">!</span>':"")+'</td>'+cells([big(j.prompt),pct(j.cached,j.prompt,0),f(j.gen),f(j.tps),f(j.prefill_tps)])+'</tr>').join("")||'<tr><td colspan="6" class="empty">No completed requests yet</td></tr>');
+}
+function cells(values){return values.map(v=>'<td class="num">'+esc(v)+'</td>').join("")}
+function memory(s){
+  const en=s.engine||{},slots=arr(en.slots),kt=en.kv_tiers||{},a=en.archives||{},ev=en.events||{},se=s.session||{},tc=s.token_cache||{},P=en.pool_tokens;
+  const reserved=slots.reduce((n,x)=>n+(number(x.cap)?x.cap:0),0),held=slots.reduce((n,x)=>n+(number(x.pos)?x.pos:0),0),hasPool=number(P)&&P>0;
+  setHTML("memory-kpis",metric("KV pool",big(P),"tokens","Engine pool capacity","memory")+metric("Held tokens",hasPool?big(held):"—","","Tokens held in slots","activity")+metric("Max context",big(en.max_context),"tokens","Per-request limit","codex")+metric("Prefix cache hits",pct(se.cached_tokens,se.prompt_tokens),"","Session prompt-token reuse","bolt"));
+  setHTML("poolbar",hasPool?slots.map((x,i)=>{if(!number(x.cap)||x.cap<=0||!number(x.off))return "";const col=COLORS[i%COLORS.length],left=Math.max(0,Math.min(100,100*x.off/P)),width=Math.max(0,Math.min(100-left,100*x.cap/P));return '<div class="pool-seg" title="Slot '+i+': '+esc(f(x.pos))+' / '+esc(f(x.cap))+' tokens'+(x.active?" · active":"")+'" style="left:'+left+'%;width:'+width+'%;background:'+col+'55"><i style="width:'+ratio(x.pos,x.cap)+'%;background:'+col+'"></i><span>'+i+'</span></div>'}).join(""):"");
+  $("poolbar").setAttribute("aria-label",hasPool?"KV pool: "+f(held)+" held, "+f(reserved)+" reserved, "+f(P)+" capacity":"KV pool not reported");
+  setHTML("poollegend",hasPool?lines([["Reserved",big(reserved)+" · "+pct(reserved,P)],["Held in slots",big(held)],["Slots",f(slots.length)],["Paused",f(en.paused)]]):empty("KV slot allocation is not reported by this engine."));
+  txt("poolnote",hasPool?"Hover a segment to inspect its slot. Coloured ranges are reserved, solid portions are occupied.":"");
+  setHTML("live-kv-tiers",en.kv_tiers?meter("VRAM tokens",kt.vram_used_tokens,kt.vram_tokens,big)+meter("RAM overflow tokens",kt.ram_used_tokens,kt.ram_tokens,big,"purple")+lines([["Mode",kt.mode],["Combined capacity",big(kt.max_tokens)]]):empty("Live tier capacity is not reported by this engine."));
+  txt("archive-note",en.archives?"Archived: "+f(a.ram)+" in RAM ("+gib(a.ram_bytes)+") · "+f(a.disk)+" on disk ("+gib(a.disk_bytes)+")":"Archive statistics unavailable.");
+  const cacheOK=tc.enabled&&!tc.error;
+  setHTML("token-cache-stats",cacheOK?lines([["Hits / misses",big(tc.hits)+" / "+big(tc.misses)],["Hit rate",pct(tc.hits,number(tc.hits)&&number(tc.misses)?tc.hits+tc.misses:null)],["Tokens reused",big(tc.tokens_reused)],["Segments / writes",big(tc.entries)+" / "+big(tc.writes)]]):empty(tc.error?"Cache statistics unavailable.":"Persistent token cache disabled or unavailable."));
+  $("token-cache-meter").hidden=!cacheOK;const p=cacheOK?ratio(tc.payload_bytes,tc.budget_bytes):0;$("token-cache-fill").style.width=p+"%";$("token-cache-meter").setAttribute("aria-valuenow",String(Math.round(p)));
+  txt("token-cache-note",cacheOK?mib(tc.payload_bytes)+" / "+mib(tc.budget_bytes)+" payload · counters since server start.":"Tokenisation reuse is not GPU KV reuse.");
+  setHTML("pool-events",en.events?lines([["Growth",f(ev.grow)],["Moves",f(ev.move)],["Evictions",f(ev.evict)],["Preemptions",f(ev.pause)],["Resumes",f(ev.resume)]]):empty("No pool event counters reported."));
+}
+function hardware(s){
+  const gpus=arr(s.gpus),power=sum(gpus,"power"),limit=sum(gpus,"limit"),used=sum(gpus,"mem"),capacity=sum(gpus,"mem_total"),temps=gpus.filter(g=>number(g.temp)),maxTemp=temps.length?Math.max(...temps.map(g=>g.temp)):null;
+  setHTML("hardware-kpis",metric("GPUs reporting",f(gpus.length),"","NVML telemetry","hardware")+metric("Combined power",f(power),"W",number(limit)?f(limit)+" W combined limit":"Limit not reported","bolt")+metric("VRAM occupied",number(used)?f(used/2**30,1):"—","GiB",gib(capacity)+" total","memory")+metric("Hottest GPU",f(maxTemp),"°C","Highest reported temperature","activity"));
+  setHTML("gpus",paged("gpus",gpus,4).map(g=>'<article class="gpu"><div class="gpu-top"><div><h2>GPU '+esc(g.i)+'</h2><p class="small">Compute utilisation</p></div><div class="gpu-ring" style="--pct:'+ratio(g.util,100)+'%"><strong>'+esc(number(g.util)?f(g.util)+"%":"—")+'</strong></div></div>'+meter("VRAM",g.mem,g.mem_total,gib)+meter("Power draw",g.power,g.limit,v=>number(v)?f(v)+" W":"—","orange")+lines([["Temperature",number(g.temp)?f(g.temp)+" °C":"—"],["Clock",number(g.clock)?f(g.clock)+" MHz":"—"]])+'</article>').join("")||'<article class="card"><h2>No GPU telemetry</h2><p class="note">NVML may be unavailable, or the engine may still be starting.</p></article>');
+  const en=s.engine||{},par=s.parallel||{},r=s.rate||{};
+  setHTML("hardware-config",strip([["Parallel mode",par.mode||"—"],["KV capacity",big(en.pool_tokens),"tokens"],["Tokens / step",f(r.tokens_per_step,2)],["Median step",f(r.step_ms,1),"ms"]]));
+}
+function statTable(rows){return '<div class="heading">Metric</div><div class="heading value">Session</div><div class="heading value">All time</div>'+rows.map(([label,a,b])=>'<div class="key">'+esc(label)+'</div><div class="value">'+esc(a)+'</div><div class="value">'+esc(b)+'</div>').join("")}
+function statistics(s){
+  const se=s.session||{},gl=s.global||{},sr=s.session_records||{},gr=s.records||{};
+  const row=(label,fn)=>[label,fn(se),fn(gl)],rec=(label,key,format=f)=>[label,format(sr[key]),format(gr[key])];
+  setHTML("stats-kpis",metric("Generated tokens",big(gl.gen_tokens),"","All-time output","activity")+metric("Total requests",big(gl.requests),"",f(gl.errors)+" errors · all time","agents")+metric("Peak throughput",f(gr.peak_tok_s),"tok/s","10-second all-time record","bolt")+metric("Max concurrency",f(gr.max_agents),"","All-time record","statistics"));
+  setHTML("stats",statTable([row("Uptime",x=>dur(x.uptime_s)),row("Requests (errors)",x=>f(x.requests)+" ("+f(x.errors)+")"),row("Generated tokens",x=>big(x.gen_tokens)),row("Prompt tokens",x=>big(x.prompt_tokens)),row("Prompt cache hit rate",x=>pct(x.cached_tokens,x.prompt_tokens)),row("Computed prefill tokens",x=>big(x.prefill_tokens)),row("Average prefill tok/s",x=>f(div(x.prefill_tokens,x.prefill_s))),row("Average busy decode tok/s",x=>f(div(x.gen_tokens,x.decode_s)))]));
+  setHTML("records",statTable([row("Images (tokens)",x=>f(x.images)+" ("+big(x.image_tokens)+")"),row("GPU energy",x=>number(x.energy_j)?f(x.energy_j/3.6e6,3)+" kWh":"—"),row("Tokens per joule",x=>f(div(x.gen_tokens,x.energy_j),2)),rec("Peak tok/s (10s)","peak_tok_s"),rec("Maximum concurrent agents","max_agents"),rec("Longest context","longest_context",big),row("Time to first token (avg)",x=>number(div(x.ttft_s,x.ttft_n))?f(1000*div(x.ttft_s,x.ttft_n))+" ms":"—")]));
+}
+function codex(s){
+  const c=s.codex,available=!!c&&number(c.requests)&&c.requests>0;
+  $("codex-empty").hidden=available;$("codex-kpis").hidden=!available;$("codex-details").hidden=!available;if(!available)return;
+  const validity=pct(c.first_attempt_valid_native_tool_calls,c.first_attempt_tool_call_slots);
+  setHTML("codex-kpis",metric("Codex requests",big(c.requests),"",f(c.active_requests)+" in flight","agents")+metric("First-attempt valid",validity,"","Native tool-call slots","codex")+metric("Native JavaScript calls",big(c.native_js_calls),"",big(c.bridge_calls)+" bridged","bolt")+metric("Logical cache hit",pct(c.cached_input_tokens,c.logical_input_tokens),"","Original input tokens","memory"));
+  txt("codex-mode",c.delivery_mode==="code_mode"?"Code Mode":c.delivery_mode==="direct"?"Direct tools":"Mode not reported");
+  const n=k=>big(c[k]);
+  setHTML("codex-calls",lines([["Validated calls",n("validated_calls")],["Invalid attempts",n("invalid_tool_attempts")],["Unknown tools",n("unknown_tool_attempts")],["Tool retries",n("tool_retries")],["Recovered tool turns",number(c.tool_recovery_rate)?f(c.tool_recovery_rate*100,1)+"%":"—"]]));
+  setHTML("codex-tokens",lines([["Logical input",n("logical_input_tokens")],["Cached input",n("cached_input_tokens")],["Computed prefill (all attempts)",n("computed_prefill_tokens")],["Tool generation tokens",n("tool_generation_tokens")],["Retry generation tokens",n("retry_generated_tokens")]]));
+  setHTML("codex-discovery",lines([["Top-level tool entries",n("top_level_tool_entries")],["Last schema size",number(c.tool_definition_bytes)?f(c.tool_definition_bytes/1024,1)+" KiB":"—"],["Client discovery calls",n("discovery_calls")],["Returned declarations",n("discovered_declarations")],["Peak active requests",n("peak_active_requests")]]));
+  setHTML("codex-reliability",lines([["Completed responses",n("completed_responses")],["Incomplete responses",n("incomplete_responses")],["Failed responses",n("failed_responses")],["Failed streams",n("stream_failures")],["Disconnected streams",n("stream_disconnects")]]));
+}
+const renderers={overview,activity,memory,hardware,statistics,codex};
+function render(){
+  if(!last)return;const s=last;
+  txt("server-name",s.name||"QEngine");txt("version",s.version?String(s.version)+(s.build?" · "+s.build:""):"Version unavailable");
+  txt("page-meta","Run "+f(s.runs)+" · "+dur((s.session||{}).uptime_s)+" uptime");
+  txt("footer-update",number(s.time)?"Snapshot "+new Date(s.time*1000).toLocaleTimeString():"Snapshot received");
+  renderers[view](s);
+}
+function schedule(){if(document.hidden||frame)return;frame=requestAnimationFrame(()=>{frame=0;render()})}
+function scheduleChart(){if(document.hidden||chartFrame||view!=="overview"||!last)return;chartFrame=requestAnimationFrame(()=>{chartFrame=0;if(view==="overview"&&last)drawChart(last)})}
+function status(state,label){$("status").dataset.state=state;txt("status-text",label)}
+function fresh(){if(connected&&receivedAt&&Date.now()-receivedAt>5000)status("stale","Data delayed")}
+function validSnapshot(s){return !!s&&typeof s==="object"&&!!s.rate&&!!s.session&&Array.isArray(s.jobs)}
+function connect(){
+  const es=new EventSource("api/stream");
+  es.onmessage=e=>{let data;try{data=JSON.parse(e.data)}catch{return}if(!validSnapshot(data))return;last=data;receivedAt=Date.now();connected=true;status("live","Live");schedule()};
+  es.onerror=()=>{connected=false;status("offline","Reconnecting")};
+  window.addEventListener("pagehide",e=>{if(!e.persisted)es.close()});
+}
+setInterval(fresh,1000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){fresh();chartKey="";schedule()}});
+if(typeof ResizeObserver!=="undefined")new ResizeObserver(()=>{if(view==="overview"){chartKey="";schedule()}}).observe($("chart"));
+else window.addEventListener("resize",()=>{chartKey="";schedule()});
+$("reset").setAttribute("aria-label","Reset session statistics");
+$("reset").addEventListener("click",()=>{$("reset-result").textContent="";$("reset-dialog").showModal()});
+$("reset-cancel").addEventListener("click",()=>$("reset-dialog").close());
+$("reset-confirm").addEventListener("click",async()=>{const b=$("reset-confirm");b.disabled=true;try{const response=await fetch("api/reset",{method:"POST"});if(!response.ok||!(await response.json()).ok)throw Error("Reset rejected");$("reset-dialog").close();txt("reset-result","Session reset");}catch{txt("reset-result","Reset failed");$("reset-dialog").close()}finally{b.disabled=false;$("reset").focus()}});
+applyTheme();selectView(getPref("qe_view","overview"));connect();
 </script>
 </body>
 </html>
