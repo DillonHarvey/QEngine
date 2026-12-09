@@ -184,3 +184,36 @@ def response_usage(value):
             "total_tokens": prompt + generated,
             "input_tokens_details": {"cached_tokens": 0, **(value.get("prompt_tokens_details") or {})},
             "output_tokens_details": {"reasoning_tokens": 0, **(value.get("completion_tokens_details") or {})}}
+
+
+def validate_call_envelopes(calls):
+    """Reject malformed model batches before Code Mode translation or dispatch."""
+    if not isinstance(calls, list):
+        raise TurnError("invalid_model_tool_call", "Malformed tool batch.", True)
+    for call in calls:
+        if (not isinstance(call, dict) or call.get("type", "function") != "function"
+                or not isinstance(call.get("id"), str) or not call["id"].strip()
+                or not isinstance(call.get("function"), dict)):
+            raise TurnError("invalid_model_tool_call", "Malformed tool envelope.", True)
+        function = call["function"]
+        if (not isinstance(function.get("name"), str) or not function["name"].strip()
+                or not isinstance(function.get("arguments"), str)):
+            raise TurnError("invalid_model_tool_call", "Malformed tool name or arguments.", True)
+
+
+def validate_request_options(body):
+    """Validate options used by the adapter before inference or host dispatch."""
+    if not isinstance(body, dict):
+        raise ValueError("request must be an object")
+    for key in ("stream", "store", "parallel_tool_calls"):
+        if key in body and type(body[key]) is not bool:
+            raise ValueError(key + " must be boolean")
+    for key in ("metadata", "reasoning"):
+        if body.get(key) is not None and not isinstance(body[key], dict):
+            raise ValueError(key + " must be an object")
+    if body.get("instructions") is not None and not isinstance(body["instructions"], str):
+        raise ValueError("instructions must be text")
+    reasoning = body.get("reasoning") or {}
+    for key in ("summary", "generate_summary"):
+        if reasoning.get(key) not in (None, "none", "auto", "concise", "detailed"):
+            raise ValueError("unsupported reasoning summary mode")

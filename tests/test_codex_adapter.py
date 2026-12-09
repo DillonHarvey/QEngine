@@ -160,6 +160,38 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(out["messages"][0]["phase"], "partial_answer")
         self.assertEqual(out["messages"][0]["tool_calls"][0]["id"], "call_next")
 
+    def test_historical_output_retains_structured_media_and_status(self):
+        from codex_responses import model_messages
+        result = {"type": "function_call_output", "name": "local_command",
+                  "status": "failed", "success": False, "exit_code": 7,
+                  "output": [{"type": "input_text", "text": "failed"},
+                             {"type": "input_image", "image_url": "data:image/png;base64,abc"},
+                             {"type": "input_audio", "data": "opaque_audio"}]}
+        out, _ = translate({"input": [result]})
+        message = out["messages"][-1]
+        self.assertEqual(message["role"], "user")
+        self.assertEqual(message["_qe_codex_result_state"],
+                         {"status": "failed", "success": False, "exit_code": 7})
+        rendered = model_messages(out["messages"])[-1]["content"]
+        self.assertIn('"exit_code": 7', rendered[0]["text"])
+        self.assertTrue(any(p["type"] == "image_url" for p in rendered))
+        self.assertNotIn("opaque_audio", json.dumps(rendered))
+
+    def test_conflicting_call_references_are_rejected(self):
+        calls = [
+            {"type": "function_call", "name": "shell", "id": "fc_a", "call_id": "call_a", "arguments": "{}"},
+            {"type": "function_call", "name": "shell", "id": "fc_b", "call_id": "call_b", "arguments": "{}"},
+        ]
+        with self.assertRaisesRegex(ValueError, "conflicting tool output"):
+            translate({"input": calls + [{"type": "function_call_output",
+                                          "call_id": "call_a", "tool_call_id": "fc_b", "output": "bad"}]})
+        out, _ = translate({"input": calls + [{"type": "function_call_output",
+                                               "call_id": "call_a", "tool_call_id": "fc_a", "output": "ok"}]})
+        self.assertEqual(out["messages"][-1]["tool_call_id"], "call_a")
+        with self.assertRaisesRegex(ValueError, "ambiguous tool call"):
+            translate({"input": calls + [{"type": "function_call", "name": "shell",
+                                          "call_id": "fc_a", "arguments": "{}"}]})
+
     def test_fragmented_parallel_calls(self):
         calls = {}
         merge_call_delta(calls, {"index": 0, "id": "call_a", "function": {"name": "shell", "arguments": "{\"cmd\":"}})

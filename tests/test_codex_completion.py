@@ -384,6 +384,35 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(usage["input_tokens_details"]["cached_tokens"], 0)
         self.assertEqual(usage["output_tokens_details"]["reasoning_tokens"], 0)
 
+    def test_malformed_model_tool_envelopes_never_escape_as_http_500(self):
+        tool = {"type": "custom", "name": "exec", "description":
+                "Run JavaScript with ALL_TOOLS."}
+        for bad in (None, {}, {"id": "bad", "function": None},
+                    {"id": "bad", "function": {"name": [], "arguments": "{}"}},
+                    {"id": "bad", "function": {"name": "exec", "arguments": {}}},
+                    {"id": "bad", "type": "custom", "function": {"name": "exec", "arguments": "{}"}}):
+            with self.subTest(bad=bad):
+                _, response = self.run_case([lambda: result(calls=[bad], finish="tool_calls")],
+                                             streaming=False, retry=0, extra={"tools": [tool]})
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["error"]["code"], "invalid_model_tool_call")
+
+    def test_invalid_request_options_rejected_before_generation(self):
+        async def chat(req):
+            raise AssertionError("Malformed request reached model")
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            for bad in ({"reasoning": "invalid"}, {"reasoning": {"summary": []}},
+                        {"store": "false"}, {"stream": 1}, {"metadata": []},
+                        {"instructions": {}}, {"parallel_tool_calls": None}):
+                with self.subTest(bad=bad):
+                    body = {"input": "edit a file", **bad}
+                    for route in ("/v1/responses", "/v1/responses/compact"):
+                        response = client.post(route, json=body)
+                        self.assertEqual(response.status_code, 400)
+                        self.assertEqual(response.json()["error"]["type"], "invalid_request_error")
+
     def test_parser_fallback_is_not_answer(self):
         async def body():
             yield 'data: {"qe_tool_parse_error":true,"choices":[{"delta":{"content":"broken tool"}}]}\n\n'
