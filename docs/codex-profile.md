@@ -2,7 +2,20 @@
 
 The Codex branch serves a normal OpenAI model list at `GET /v1/models` and a Codex model catalog at `GET /v1/codex/models`. Requests to `/v1/models?client_version=...` also return the Codex catalog. The catalog uses the loaded engine's fitted per-sequence context window, not its aggregate KV capacity. Replica mode uses the smallest context of the responding replicas.
 
-For a loaded Qwen4 checkpoint the base slug supports none, low, high and xhigh; Qwen3.8 templates use none, low, medium and xhigh. The catalog exposes a flexible base model plus fixed-effort aliases of that same checkpoint. These aliases do not load separate model weights. The flexible model defaults to xhigh when supported. Fixed aliases override stale reasoning values in a request. Unknown Responses model IDs return model_not_found.
+For loaded Qwen4 and Qwen3.8 checkpoints the Codex base slug supports none, low, medium, high, xhigh and max. The catalog exposes a flexible base model plus fixed-effort aliases of that same checkpoint. These aliases do not load separate model weights. The flexible model defaults to xhigh when supported. Fixed aliases override stale reasoning values in a request. Unknown Responses model IDs return model_not_found.
+
+Default Codex budgets (1k = 1024 tokens):
+
+| Effort | Thinking tokens | Total generation tokens |
+| --- | ---: | ---: |
+| None / off | 0 | 131072 |
+| Low | 4096 | 131072 |
+| Medium | 8192 | 131072 |
+| High | 16384 | 131072 |
+| Extra High | 32768 | 131072 |
+| Max | 65536 | 262144 |
+
+Total generation includes reasoning, final text and tool calls, per the Responses API; the actual remaining model context can reduce it. Qwen4 renders medium as native high and max as native xhigh without collapsing their Codex budgets. Qwen3.8 renders high and max as native xhigh. Thinking-off disables reasoning. The existing fresh simple-greeting guard remains capped at 512 thinking and 1024 total tokens by default. Explicit request max_output_tokens, reasoning.max_tokens and server thinking-budget overrides retain precedence; QE_CODEX_DEFAULT_OUTPUT_TOKENS overrides the normal total limit and QE_CODEX_MAX_OUTPUT_TOKENS overrides the Max total limit. These are ceilings, not required token consumption.
 
 With the engine already serving localhost:8080, run:
 

@@ -73,10 +73,10 @@ class CatalogTests(unittest.TestCase):
     def test_qwen4_catalog(self):
         c, aliases = model_catalog("qwen4", QWEN4_RULES, 1048576)
         self.assertEqual([m["slug"] for m in c["models"]],
-                         ["qwen4", "qwen4-off", "qwen4-low", "qwen4-high", "qwen4-xhigh"])
+                         ["qwen4", "qwen4-off", "qwen4-low", "qwen4-medium", "qwen4-high", "qwen4-xhigh", "qwen4-max"])
         self.assertEqual(c["models"][0]["default_reasoning_level"], "xhigh")
         self.assertEqual([x["effort"] for x in c["models"][0]["supported_reasoning_levels"]],
-                         ["none", "low", "high", "xhigh"])
+                         ["none", "low", "medium", "high", "xhigh", "max"])
         self.assertTrue(all(m["max_context_window"] == 1048576 for m in c["models"]))
         self.assertTrue(all(m["auto_compact_token_limit"] < 1048576 for m in c["models"]))
         self.assertEqual(aliases["qwen4-off"], "none")
@@ -106,7 +106,8 @@ class CatalogTests(unittest.TestCase):
     def test_qwen38_and_openai_list(self):
         c, aliases = model_catalog("qwen38", QWEN_RULES, 262144)
         self.assertIn("qwen38-medium", aliases)
-        self.assertNotIn("qwen38-high", aliases)
+        self.assertIn("qwen38-high", aliases)
+        self.assertIn("qwen38-max", aliases)
         result = openai_list(c, {"max_model_len": 262144, "kv_pool_tokens": 900000})
         self.assertEqual(result["object"], "list")
         self.assertEqual(len(result["data"]), len(c["models"]))
@@ -125,12 +126,57 @@ class CatalogTests(unittest.TestCase):
         base = dict(body, model="qwen4")
         self.assertIs(route_model(base, aliases), base)
 
+    def test_budget_presets_survive_native_template_mapping(self):
+        from codex_guard import reasoning_limit
+        for rules in (QWEN4_RULES, QWEN_RULES):
+            _, aliases = model_catalog("q", rules, 1048576)
+            for effort, native, budget in (
+                    ("low", "low", 4096),
+                    ("medium", "high" if rules is QWEN4_RULES else "medium", 8192),
+                    ("high", "high" if rules is QWEN4_RULES else "xhigh", 16384),
+                    ("xhigh", "xhigh", 32768),
+                    ("max", "xhigh", 65536)):
+                routed = route_model({"model": "q-" + effort, "reasoning_effort": "low"}, aliases)
+                raw = routed["reasoning_effort"]
+                kw = rules.client_effort(dict(routed["chat_template_kwargs"]))
+                self.assertEqual(rules.level(kw["reasoning_effort"]), native)
+                self.assertEqual(reasoning_limit(raw), budget)
+
+    def test_responses_preset_output_limits(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        c, aliases = model_catalog("q", QWEN4_RULES, 1048576)
+        seen = []
+
+        async def chat(req):
+            seen.append(await req.json())
+            return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+
+        app = FastAPI()
+        install_responses(app, chat, "q", models={m["slug"] for m in c["models"]},
+                          model_aliases=aliases, default_effort="xhigh")
+        with patch.dict(os.environ, {}, clear=True), TestClient(app) as client:
+            for effort in ("none", "low", "medium", "high", "xhigh", "max"):
+                slug = "q-" + ("off" if effort == "none" else effort)
+                limit = 262144 if effort == "max" else 131072
+                for model, wire_effort in (("q", effort), (slug, "low")):
+                    response = client.post("/v1/responses", json={
+                        "model": model, "input": "Implement a test", "reasoning": {"effort": wire_effort}})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(seen[-1]["reasoning_effort"], effort)
+                    self.assertEqual(seen[-1]["max_tokens"], limit)
+            response = client.post("/v1/responses", json={
+                "model": "q-max", "input": "Implement a test", "max_output_tokens": 9000})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(seen[-1]["max_tokens"], 9000)
+            self.assertEqual(seen[-1]["reasoning_effort"], "max")
+
     def test_replicas_use_smallest_window(self):
         a, _ = model_catalog("qwen4", QWEN4_RULES, 1048576)
         b, _ = model_catalog("qwen4", QWEN4_RULES, 655360)
         b["models"].pop()
         merged = merge_replica_catalogs([a, b])
-        self.assertEqual(len(merged["models"]), 4)
+        self.assertEqual(len(merged["models"]), 6)
         self.assertTrue(all(m["context_window"] == 655360 for m in merged["models"]))
         self.assertEqual(a["models"][0]["context_window"], 1048576)
 

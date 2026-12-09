@@ -315,7 +315,10 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
         log.warning("Reasoning summary generation failed", exc_info=True)
         return None
 
-def install_responses(app, chat, model_name, cache_dir=None, models=None, diagnostics=None):
+def install_responses(app, chat, model_name, cache_dir=None, models=None, diagnostics=None,
+                      *, model_aliases=None, default_effort=None, resolve_effort=None):
+    from codex_models import route_model
+    aliases = model_aliases or {}
     from codex_diagnostics import CodexDiagnostics, ResponseLifetime
     metrics = diagnostics or CodexDiagnostics()
     app.add_middleware(ResponseLifetime, metrics=metrics)
@@ -520,8 +523,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             context = prepare_history(body, previous_record(body), req.headers)
             registry = ToolRegistry()
             translated, custom = translate(context.body, context.history, content_store, registry, context.scope, compact_store)
+            # Resolve fixed presets before selecting the output ceiling; otherwise
+            # a Max alias carrying a stale xhigh request would receive only 128k.
+            translated = route_model(translated, aliases)
             greeting = context.mode == "fresh" and simple_greeting(translated["messages"])
-            remaining = response_limit(body.get("max_output_tokens"), greeting)
+            effort = (resolve_effort(translated) if resolve_effort is not None
+                      else translated.get("reasoning_effort") or default_effort)
+            remaining = response_limit(body.get("max_output_tokens"), greeting, effort=effort)
             translated["max_tokens"] = remaining
             reasoning_options = body.get("reasoning") or {}
             if isinstance(reasoning_options, dict) and "max_tokens" in reasoning_options:

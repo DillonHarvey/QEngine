@@ -4655,8 +4655,11 @@ def build_app(gen: Generator, args):
             return JSONResponse({"error": {"message": msg, "type": "invalid_request_error", "param": "top_logprobs"
                                            if "top_logprobs" in msg else "logprobs"}}, status_code=400)
         tools = body.get("tools")
-        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
-                                                                     off=gen.effort_rules.off))
+        kw = template_kwargs(body, args.think, args.reasoning_effort, off=gen.effort_rules.off)
+        # Keep the client effort before the native template aliases collapse
+        # medium -> high and max -> xhigh. Those tiers have different budgets.
+        codex_effort = kw.get("reasoning_effort") or gen.effort_rules.unset
+        kw = gen.effort_rules.client_effort(kw)
         code_exec = getattr(req, "qe_code_mode_exec", None) if TOOL_FORMAT == "qwen" else None
         if code_exec:
             from qwen_tool_envelope import prompt_tools
@@ -4702,13 +4705,13 @@ def build_app(gen: Generator, args):
                                            "code": "context_length_exceeded"}}, status_code=400)
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
             ids.guard = None
-        budget, budget_src = guard_budget(ids, budget, budget_src)
-        if (getattr(req, "qe_codex_response", False) and getattr(gen.profile, "q35", False)
+        if (getattr(req, "qe_codex_response", False) and gen.effort_rules.name.startswith("qwen")
                 and budget is None and budget_src == "none" and kw.get("enable_thinking") is not False):
             from codex_guard import reasoning_limit
-            budget = reasoning_limit(gen.effort_rules.level(kw.get("reasoning_effort")),
-                                     getattr(req, "qe_codex_greeting", False))
+            budget = reasoning_limit(codex_effort, getattr(req, "qe_codex_greeting", False))
             budget_src = "codex_default"
+        # Apply the loop guard after the preset so it can only tighten the cap.
+        budget, budget_src = guard_budget(ids, budget, budget_src)
         stop = body.get("stop")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "min_p": body.get("min_p"), "seed": body.get("seed"),
@@ -5072,8 +5075,17 @@ def build_app(gen: Generator, args):
         return out
 
     from codex_responses import install_responses
+
+    def codex_response_effort(body):
+        # Use the same request/config resolution as chat(), before native
+        # template normalization (including QE_EFFORT_BY_MODEL overrides).
+        kw = template_kwargs(body, args.think, args.reasoning_effort, off=gen.effort_rules.off)
+        return "none" if kw.get("enable_thinking") is False else (
+            kw.get("reasoning_effort") or gen.effort_rules.unset)
+
     install_responses(app, chat, model_name, getattr(args, 'disk_cache', None),
-                      models={m["slug"] for m in catalog["models"]}, diagnostics=getattr(gen, "codex_metrics", None))
+                      models={m["slug"] for m in catalog["models"]}, diagnostics=getattr(gen, "codex_metrics", None),
+                      model_aliases=model_aliases, resolve_effort=codex_response_effort)
     return app
 
 

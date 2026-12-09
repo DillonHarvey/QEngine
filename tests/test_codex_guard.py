@@ -15,8 +15,24 @@ class GuardTests(unittest.TestCase):
             for bad in (True, False, 0, -1, 1.5, "512"):
                 with self.assertRaises(ValueError):
                     response_limit(bad)
-        self.assertEqual(reasoning_limit("xhigh"), 16384)
-        self.assertEqual(reasoning_limit("xhigh", True), 512)
+        with patch.dict(os.environ, {}, clear=True):
+            for effort, thinking, output in (
+                    ("none", 0, 131072), ("low", 4096, 131072),
+                    ("medium", 8192, 131072), ("high", 16384, 131072),
+                    ("xhigh", 32768, 131072), ("max", 65536, 262144)):
+                with self.subTest(effort=effort):
+                    self.assertEqual(reasoning_limit(effort), thinking)
+                    self.assertEqual(response_limit(None, effort=effort), output)
+                    self.assertEqual(reasoning_limit(effort, True), min(512, thinking))
+                    self.assertEqual(response_limit(None, True, effort=effort), 1024)
+                    self.assertEqual(response_limit(1234, effort=effort), 1234)
+            self.assertEqual(reasoning_limit("off"), 0)
+            self.assertEqual(reasoning_limit("minimal"), 4096)
+            self.assertEqual(response_limit(None, effort=" MAX "), 262144)
+        with patch.dict(os.environ, {"QE_CODEX_MAX_OUTPUT_TOKENS": "196608",
+                                    "QE_CODEX_DEFAULT_OUTPUT_TOKENS": "65536"}, clear=True):
+            self.assertEqual(response_limit(None, effort="max"), 196608)
+            self.assertEqual(response_limit(None, effort="high"), 65536)
 
     def test_retry(self):
         self.assertEqual(retry_remaining(100, {"completion_tokens": 90}), 10)

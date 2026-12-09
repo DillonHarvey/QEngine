@@ -6,6 +6,8 @@ The normal OpenAI models list remains available to other clients.
 import copy
 import os
 
+from codex_guard import CODEX_THINKING_LIMITS, CODEX_OUTPUT_LIMIT, CODEX_MAX_OUTPUT_LIMIT
+
 EFFORT_DESCRIPTIONS = {
     "none": "Thinking disabled; fastest direct answers.",
     "low": "Light reasoning for straightforward tasks.",
@@ -38,17 +40,27 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
     if tool_mode not in CODEX_TOOL_MODES:
         raise ValueError("QENGINE_CODEX_TOOL_MODE must be direct, code_mode or code_mode_only")
     code_mode = tool_mode != "direct"
-    levels = (("none",) if qwen else ()) + native
+    # Qwen's native renderer has fewer levels than Codex. Its client aliases
+    # map Medium/High/Max to supported template levels, but the budget uses the
+    # original Codex effort. All presets still share the same weights.
+    levels = tuple(CODEX_THINKING_LIMITS) if qwen else native
     if not levels:
         levels = ("none",)
     default = "xhigh" if "xhigh" in levels else "high" if "high" in levels else levels[-1]
     # Keep reasonable room for output, instructions and the summarization prompt.
     compact = max(1, min(context * 8 // 10, context - min(8192, context // 5)))
+    def describe(e):
+        if not qwen:
+            return EFFORT_DESCRIPTIONS[e]
+        thinking = CODEX_THINKING_LIMITS[e]
+        output = CODEX_MAX_OUTPUT_LIMIT if e == "max" else CODEX_OUTPUT_LIMIT
+        return f"{thinking:,} thinking tokens; {output:,} total generation tokens (default limits)."
+
     def entry(slug, name, options, effort, priority, description):
         return {
             "slug": slug, "display_name": name, "description": description,
             "default_reasoning_level": effort,
-            "supported_reasoning_levels": [{"effort": e, "description": EFFORT_DESCRIPTIONS[e]} for e in options],
+            "supported_reasoning_levels": [{"effort": e, "description": describe(e)} for e in options],
             "shell_type": "shell_command", "visibility": "list", "supported_in_api": True,
             "priority": priority, "availability_nux": None, "upgrade": None,
             "base_instructions": BASE_INSTRUCTIONS,

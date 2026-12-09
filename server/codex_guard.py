@@ -30,18 +30,41 @@ def _positive_env(name, default):
         return default
 
 
-def response_limit(value, greeting=False):
+# Codex presets use binary k (1024 tokens). max_output_tokens includes both
+# reasoning and answer/tool-call tokens, matching the Responses API.
+CODEX_THINKING_LIMITS = {
+    "none": 0, "low": 4 * 1024, "medium": 8 * 1024,
+    "high": 16 * 1024, "xhigh": 32 * 1024, "max": 64 * 1024,
+}
+CODEX_OUTPUT_LIMIT = 128 * 1024
+CODEX_MAX_OUTPUT_LIMIT = 256 * 1024
+
+
+def preset_effort(effort):
+    """Resolve client spelling without collapsing distinct Codex budget tiers."""
+    if not isinstance(effort, str):
+        return "medium"
+    effort = effort.strip().lower()
+    effort = {"off": "none", "minimal": "low"}.get(effort, effort)
+    return effort if effort in CODEX_THINKING_LIMITS else "medium"
+
+
+def response_limit(value, greeting=False, *, effort=None):
     if value is not None:
         if type(value) is not int or value <= 0:
             raise ValueError("max_output_tokens must be a positive integer")
         return value
-    default = _positive_env("QE_CODEX_DEFAULT_OUTPUT_TOKENS", 32768)
+    if preset_effort(effort) == "max":
+        default = _positive_env("QE_CODEX_MAX_OUTPUT_TOKENS", CODEX_MAX_OUTPUT_LIMIT)
+    else:
+        default = _positive_env("QE_CODEX_DEFAULT_OUTPUT_TOKENS", CODEX_OUTPUT_LIMIT)
+    # Keep the existing short fresh-greeting guard. It is not an ordinary task.
     return min(default, _positive_env("QE_CODEX_GREETING_OUTPUT_TOKENS", 1024)) if greeting else default
 
 
 def reasoning_limit(effort, greeting=False):
-    return 512 if greeting else {"low": 2048, "high": 8192, "medium": 8192,
-                                 "xhigh": 16384, "max": 16384}.get(effort, 8192)
+    limit = CODEX_THINKING_LIMITS[preset_effort(effort)]
+    return min(limit, 512) if greeting else limit
 
 
 def retry_remaining(remaining, usage):
