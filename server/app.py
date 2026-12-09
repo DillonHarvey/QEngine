@@ -928,15 +928,13 @@ def parse_tool_calls(text, tools):
 # ----------------------------------------------------------------------------- generation
 
 
-WS = re.compile(r"\s+")
-
-
 # generated ids of recent assistant turns (Generator.remember_turn): 8M tokens = 32 MB
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
 
 
 def turn_key(text):
-    return hashlib.blake2b(WS.sub("", text).encode(), digest_size=16).digest()
+    # Whitespace is meaningful in code, indentation, and strings. Exact text only.
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
 
 
 class Ids(list):
@@ -1331,7 +1329,9 @@ class Generator:
         if getattr(args, 'disk_cache', None):
             try:
                 from codex_token_cache import TokenCache
-                self.disk_segments = TokenCache(args.disk_cache, self.tok)
+                marker_namespace = json.dumps({"version": 1, "codes": self.marks.code,
+                                               "edge": self.marks.edge}, sort_keys=True, ensure_ascii=False)
+                self.disk_segments = TokenCache(args.disk_cache, self.tok, marker_namespace=marker_namespace)
             except Exception as ex:
                 print(f'token disk cache disabled: {ex}', flush=True)
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
@@ -1676,7 +1676,8 @@ class Generator:
             time.sleep(max(0.0, min(3.0 - (time.monotonic() - t_hang), left())))
             hard_exit(75)
 
-    def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True):
+    def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True,
+               codex_prefix=False):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
         each kind of subagent keep returning to their own sequence slot. ids.hint = position of
         the first user turn (end of the system part). track: a generation request (not a token
@@ -1787,6 +1788,11 @@ class Generator:
                 with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                     f.write(mk.restore(text) if mk is not None else text)
             ids = self.encode(text)
+            if codex_prefix and getattr(self.profile, "q35", False) and not images:
+                from codex_history import shared_prefix_hint
+                # AGENTS.md may be a leading user turn rather than system text.
+                # This is a checkpoint placement hint, not additional context.
+                ids.hint = shared_prefix_hint(ids.hint, ids.leading_user_starts)
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
                 ids.hint = 0 if (self.args.tier_reset or self.args.no_prefix_share) else \
                     self.tmpl.system_hint(r_msgs, r_tools, kw, ids, self.encode)
@@ -1988,6 +1994,8 @@ class Generator:
         conversation only tokenizes its new messages (84K tokens: ~85 ms -> <1 ms). A segment with
         content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
         ids = Ids()
+        ids.leading_user_starts = []
+        user_seen = assistant_seen = False
         mk = getattr(self, "marks", None)
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
@@ -1997,20 +2005,18 @@ class Generator:
                     continue
                 t = self.seg_cache.get(seg)
                 prot = mk is not None and SENT in seg
-                if t is None and seg.startswith("<|im_start|>assistant"):
-                    t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
-                    if t is not None:
-                        t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
-                    if t is not None:
-                        self.seg_cache[seg] = t
-                        self.seg_tokens += len(t)
                 if t is None:
-                    disk = getattr(self, 'disk_segments', None) if not prot else None
-                    t = disk.get(seg) if disk is not None else None
+                    if not prot and seg.startswith("<|im_start|>assistant") and seg.endswith("<|im_end|>\n"):
+                        generated = self.gen_turns.get(turn_key(seg))
+                        if generated is not None:
+                            t = list(generated) + self.im_end_nl
                     if t is None:
-                        t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
-                        if disk is not None:
-                            disk.put(seg, t)
+                        disk = getattr(self, 'disk_segments', None)
+                        t = disk.get(seg, protected=prot) if disk is not None else None
+                        if t is None:
+                            t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                            if disk is not None:
+                                disk.put(seg, t, protected=prot)
                     self.seg_cache[seg] = t
                     self.seg_tokens += len(t)
                     while self.seg_tokens > 2_000_000 and self.seg_cache:
@@ -2018,9 +2024,16 @@ class Generator:
                         self.seg_tokens -= len(old)
                 else:
                     self.seg_cache.move_to_end(seg)
-                # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
-                if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
-                    ids.hint = len(ids)
+                # Actual template boundaries only: literal markers have been protected.
+                # A first-user position of zero is valid, not an unset hint.
+                if seg.startswith(sm + "assistant"):
+                    assistant_seen = True
+                if seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user")):
+                    if not user_seen:
+                        ids.hint = len(ids)
+                        user_seen = True
+                    if not assistant_seen:
+                        ids.leading_user_starts.append(len(ids))
                 ids.extend(t)
         return ids
 
@@ -2068,18 +2081,18 @@ class Generator:
         when the client sends it back often gives other ids (merged whitespace, trimmed reasoning,
         re-serialized tool arguments), so the next request would roll back to the end of the
         previous prompt and prefill the whole reply again. Keep the generated ids (with the
-        assistant header from the prompt) keyed by the turn's text without whitespace; encode()
-        uses them for a matching assistant segment.
-        Bounded by tokens (GEN_TURNS_TOKENS), not by turns: a turn whose ids differ from its re-tokenized text (a
-        real tag token the Parser passed through as text comes back as plain text, review L2; merged whitespace)
-        must keep its ids as long as its KV can still be reused (the live pool and the RAM archive hold far fewer
+        assistant header from the prompt) keyed by the exact decoded segment including
+        its closing marker. encode() uses these only for an exact, unprotected replay.
+        Bounded by tokens (GEN_TURNS_TOKENS), not by turns: a turn whose generated ids
+        differ from its re-tokenized text can keep those ids as long as its KV can still
+        be reused (the live pool and the RAM archive hold far fewer
         reply tokens than the bound), or the same history would tokenize differently once the turn was evicted
         (up to 1.3.4.3: 1024 turns, which agent sessions pass while the main thread's KV is still archived)."""
         if self.im_start not in prompt[-16:]:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
         t = array.array("i", list(head) + list(out))
-        k = turn_key(self.tok.decode(list(t), skip_special_tokens=False) + "<|im_end|>")
+        k = turn_key(self.tok.decode(list(t) + self.im_end_nl, skip_special_tokens=False))
         with self.seg_lock:
             old = self.gen_turns.pop(k, None)
             n = getattr(self, "gen_turn_tokens", 0) - (len(old) if old is not None else 0) + len(t)
@@ -4581,7 +4594,8 @@ def build_app(gen: Generator, args):
         t_pr0 = time.time()
         try:
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
+                                  codex_prefix=getattr(req, "qe_codex_initial_prefix", False))
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
                                 status_code=400)

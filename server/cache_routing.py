@@ -36,6 +36,9 @@ def prefix_chain(body):
     if not isinstance(items, list):
         return out
     for m in items:
+        if isinstance(m, dict) and m.get("type", "message") == "message":
+            # Per-session transport identities do not change the rendered message.
+            m = {k: v for k, v in m.items() if k not in ("id", "status")}
         s = _canon(m)
         h.update(b"\x1e" + s.encode())
         chars += len(s)

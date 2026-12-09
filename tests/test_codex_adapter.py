@@ -27,13 +27,29 @@ class CodexTests(unittest.TestCase):
             self.assertIsNone(c.get("file text"))
             c.close()
 
+    def test_protected_token_restart_and_namespace(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = TokenCache(d, FakeTokenizer("a"), marker_namespace="map-a")
+            c.put("same", [1, 2, 3])
+            c.put("same", [4, 5], protected=True)
+            c.close()
+            c = TokenCache(d, FakeTokenizer("a"), marker_namespace="map-a")
+            self.assertEqual(c.get("same"), [1, 2, 3])
+            self.assertEqual(c.get("same", protected=True), [4, 5])
+            c.close()
+            c = TokenCache(d, FakeTokenizer("a"), marker_namespace="map-b")
+            self.assertEqual(c.get("same"), [1, 2, 3])
+            self.assertIsNone(c.get("same", protected=True))
+            c.close()
+
     def test_response_restart(self):
         with tempfile.TemporaryDirectory() as d:
             s = ResponseStore(d, "model")
-            s.put("resp_1", [{"role": "user", "content": "hello"}], {"id": "resp_1"})
+            s.put("resp_1", [{"role": "user", "content": "hello"}], {"id": "resp_1"}, {"session_scope": "scope"})
             s.close()
             s = ResponseStore(d, "model")
             self.assertEqual(s.get("resp_1")[1]["id"], "resp_1")
+            self.assertEqual(s.get("resp_1")[3], {"session_scope": "scope"})
             s.close()
             s = ResponseStore(d, "other")
             self.assertIsNone(s.get("resp_1"))
@@ -134,6 +150,70 @@ class CodexTests(unittest.TestCase):
         translate({"input": text}, content_store=c)
         self.assertEqual(c.get(key), text)
         c.close()
+
+    def test_independent_context_and_explicit_replay(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        observed = []
+        async def chat(req):
+            body = await req.json()
+            observed.append(body["messages"])
+            return {"choices": [{"message": {"role": "assistant", "content": "answer"},
+                                 "finish_reason": "stop"}], "usage": {"prompt_tokens": 12}}
+        with tempfile.TemporaryDirectory() as d:
+            app = FastAPI()
+            install_responses(app, chat, "test", cache_dir=d)
+            setup = {"role": "user", "content": "AGENTS.md shared rules\n" * 1000}
+            old = [setup, {"role": "user", "content": "old private history " * 20000}]
+            a, b = {"session_id": "a"}, {"session_id": "b"}
+            with TestClient(app) as client:
+                first = client.post("/v1/responses", headers=a, json={"input": old})
+                self.assertEqual(first.status_code, 200)
+                record = first.json()
+                fresh = client.post("/v1/responses", headers=b, json={
+                    "input": [setup, {"role": "user", "content": "new task"}], "store": False})
+                self.assertEqual(fresh.status_code, 200)
+                self.assertEqual(observed[-1], [setup, {"role": "user", "content": "new task"}])
+                blocked = client.post("/v1/responses", headers=b, json={
+                    "previous_response_id": record["id"], "input": "new task"})
+                self.assertEqual(blocked.status_code, 400)
+                self.assertEqual(blocked.json()["error"]["param"], "previous_response_id")
+                # A genuine delta may repeat user text.
+                delta = client.post("/v1/responses", headers=a, json={
+                    "previous_response_id": record["id"], "input": old[-1]["content"]})
+                self.assertEqual(delta.status_code, 200)
+                self.assertEqual(len(observed[-1]), 4)
+                self.assertEqual(observed[-1][-1]["content"], old[-1]["content"])
+                # Full replay plus previous_response_id must not double the history.
+                replay = old + record["output"] + [{"role": "user", "content": "next"}]
+                again = client.post("/v1/responses", headers=a, json={
+                    "previous_response_id": record["id"], "input": replay})
+                self.assertEqual(again.status_code, 200)
+                self.assertEqual(len(observed[-1]), 4)
+                self.assertEqual(observed[-1][-1]["content"], "next")
+                output_replay = client.post("/v1/responses", headers=a, json={
+                    "previous_response_id": record["id"], "input": record["output"] + [
+                        {"role": "user", "content": "after output"}]})
+                self.assertEqual(output_replay.status_code, 200)
+                self.assertEqual(len(observed[-1]), 4)
+                changed = dict(record["output"][0], content="changed")
+                self.assertEqual(client.post("/v1/responses", headers=a, json={
+                    "previous_response_id": record["id"], "input": [changed]}).status_code, 400)
+            restored = FastAPI()
+            install_responses(restored, chat, "test", cache_dir=d)
+            with TestClient(restored) as client:
+                self.assertEqual(client.post("/v1/responses", headers=b, json={
+                    "previous_response_id": record["id"], "input": "new"}).status_code, 400)
+                self.assertEqual(client.post("/v1/responses", headers=a, json={
+                    "previous_response_id": record["id"], "input": replay}).status_code, 200)
+                self.assertEqual(len(observed[-1]), 4)
+
+    def test_shared_initial_user_prefix_hint(self):
+        from codex_history import shared_prefix_hint
+        self.assertEqual(shared_prefix_hint(4000, [4000, 12000]), 12000)
+        self.assertEqual(shared_prefix_hint(4000, [4000, 4100]), 4000)
+        self.assertEqual(shared_prefix_hint(0, [0, 12000]), 12000)
+        self.assertEqual(shared_prefix_hint(4000, [4000]), 4000)
 
     def test_streaming_response(self):
         from fastapi import FastAPI

@@ -27,6 +27,17 @@ class CacheRoutingTests(unittest.TestCase):
         self.assertEqual(full, set())
         self.assertGreater(match[1], 4000)
 
+    def test_shared_message_ignores_wire_item_identity(self):
+        a = {"input": [{"type": "message", "id": "msg_a", "role": "user",
+                        "content": "AGENTS.md " * 2000}, {"role": "user", "content": "task A"}]}
+        b = {"input": [dict(a["input"][0], id="msg_b", status="completed"),
+                       {"role": "user", "content": "task B"}]}
+        aa, bb = prefix_chain(a), prefix_chain(b)
+        self.assertEqual(aa[0], bb[0])
+        self.assertNotEqual(aa[-1], bb[-1])
+        match, _ = cached_match(bb, {h: {1: 0} for h, _ in aa}, [0, 1])
+        self.assertGreater(match[1], 4000)
+
     def test_no_match_after_instruction_change(self):
         a = prefix_chain({"instructions": "A", "input": "hey"})
         b = prefix_chain({"instructions": "B", "input": "hey"})

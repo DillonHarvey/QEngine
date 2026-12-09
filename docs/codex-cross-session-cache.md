@@ -18,3 +18,47 @@ python tests/test_codex_cross_session_http.py http://127.0.0.1:8080 qwen4-35b-a3
 ```
 
 The script sends short and long identical prompts, and a different task with the same long header, from independent session identities with no previous response ID. It verifies actual reported KV reuse in both streaming and non-streaming requests. To test persistence, run with `--phase warm`, gracefully restart the same build/model/cache directory, then run with `--phase restore`. This requires the real GPU server; CPU CI only verifies policy and routing, not CUDA execution.
+
+
+## Conversation isolation and AGENTS.md
+
+A fresh Responses request (no `previous_response_id`) is built solely from its own
+instructions, tools and input. Neither the token store nor the KV archive may add
+historical messages. A continuation may explicitly reference a stored response;
+a session mismatch is rejected, and a verified full replay or exact output-only
+replay is recognized instead of prepending a duplicate transcript. Ambiguous
+overlaps with a known output item ID fail with an actionable error. Legacy stored
+responses without session/fingerprint metadata still require an explicit ID.
+
+Qwen4 initial Codex prompts can contain AGENTS.md/setup as leading user messages.
+If the rendered template has multiple leading user turns and the shared portion
+is substantial, the native checkpoint hint is placed at the actual boundary before
+the final initial user turn. This does not change the input or claim a cache hit:
+the engine still validates exact prefix and recurrent/KV state. If the template
+combines setup and task into one message, normal exact-prefix and divergence
+checkpoints apply. If an environment or tool change precedes the instructions,
+exact KV reuse can stop earlier.
+
+The token store now persists marker-protected segments under a separate namespace
+that fingerprints the marker mapping and tokenizer, and refreshes frequently read
+disk entries. Generated assistant IDs are matched by exact text rather than
+whitespace-stripped text; protected content always uses its proper encoder.
+
+By default the Responses adapter emits content-free diagnostics:
+
+```
+[codex] context mode=fresh wire_bytes=... input_items=... inherited_messages=0 replayed_items_removed=0 prompt_messages=...
+[codex] tokens mode=fresh context=12000 kv_cached=11800 prefill_computed=200
+```
+
+Set `QE_CODEX_CONTEXT_TRACE=0` to disable. `context` is logical input size,
+including cached tokens; `prefill_computed` is new prefill work. The cache pool
+can hold many conversations without increasing an individual request's logical
+context. An unmodified Codex CLI still reads and sends its AGENTS.md instructions:
+server-side token/KV reuse avoids re-tokenizing/re-prefilling identical segments,
+not the client's local file read or network transfer. Custom clients may use the
+existing explicit content-reference endpoint instead.
+
+The live regression also warms a substantially larger stored conversation and
+then verifies that a new independent session retains the small original context
+and reuses its leading AGENTS.md prefix.

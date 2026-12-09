@@ -19,15 +19,17 @@ class ResponseStore:
         try:
             row = self.db.execute("SELECT payload FROM responses WHERE id=? AND model=?", (rid, self.namespace)).fetchone()
             if row is not None:
-                history, response = json.loads(row[0])
-                return history, response, len(row[0])
+                payload = json.loads(row[0])
+                history, response = payload[:2]
+                replay = payload[2] if len(payload) > 2 else {}
+                return history, response, len(row[0]), replay
         except (sqlite3.Error, ValueError, TypeError):
             pass
         return None
 
-    def put(self, rid, history, response):
+    def put(self, rid, history, response, replay=None):
         try:
-            payload = json.dumps([history, response], ensure_ascii=False).encode()
+            payload = json.dumps([history, response, replay or {}], ensure_ascii=False).encode()
             if len(payload) > self.budget:
                 return
             with self.db:

@@ -5,6 +5,8 @@ import uuid
 import copy
 import sqlite3
 import logging
+import os
+from codex_history import HistoryError, prepare_history
 
 log = logging.getLogger(__name__)
 from collections import OrderedDict
@@ -283,11 +285,38 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             durable = ResponseStore(cache_dir, model_name)
         except (OSError, ValueError, RuntimeError, __import__('sqlite3').Error) as ex:
             print(f'response disk history disabled: {ex}', flush=True)
+    def close_stores():
+        content_store.close()
+        if durable is not None:
+            durable.close()
+
+    app.add_event_handler("shutdown", close_stores)
+
     def lookup(rid):
         return records.get(rid) or (durable.get(rid) if durable is not None else None)
     records = OrderedDict()
     record_bytes = 0
-    def save(body, translated, response, assistant):
+    def previous_record(body):
+        previous = body.get("previous_response_id")
+        if previous is None:
+            return None
+        if not isinstance(previous, str) or not previous.strip():
+            raise HistoryError("previous_response_id must be a nonempty string")
+        record = lookup(previous)
+        if record is None:
+            raise HistoryError("previous response not found; replay input items")
+        return record
+
+    trace = os.environ.get("QE_CODEX_CONTEXT_TRACE", "1") != "0"
+
+    def trace_context(context, translated, wire_bytes):
+        if trace:
+            print(f"[codex] context mode={context.mode} wire_bytes={wire_bytes} "
+                  f"input_items={context.input_count} inherited_messages={len(context.history)} "
+                  f"replayed_items_removed={context.replayed} "
+                  f"prompt_messages={len(translated['messages'])}", flush=True)
+
+    def save(body, translated, response, assistant, context):
         nonlocal record_bytes
         if body.get("store", True) is False:
             return
@@ -295,16 +324,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
         if body.get("instructions") and history:
             history.pop(0)
         history.append(copy.deepcopy(assistant))
-        size = len(json.dumps([history, response]).encode("utf-8"))
+        replay = context.record_metadata(response["output"])
+        size = len(json.dumps([history, response, replay]).encode("utf-8"))
         if size > 128 * 1024 * 1024:
             return
         if durable is not None:
-            durable.put(response["id"], history, response)
-        records[response["id"]] = (history, response, size)
+            durable.put(response["id"], history, response, replay)
+        records[response["id"]] = (history, response, size, replay)
         record_bytes += size
         while len(records) > 256 or record_bytes > 128 * 1024 * 1024:
-            _, (_, _, old_size) = records.popitem(last=False)
-            record_bytes -= old_size
+            _, old = records.popitem(last=False)
+            record_bytes -= old[2]
 
     @app.get("/v1/responses/{response_id}")
     async def retrieve(response_id: str):
@@ -320,13 +350,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             unavailable = check_model(body)
             if unavailable is not None:
                 return unavailable
-            previous = body.get("previous_response_id")
-            record = lookup(previous) if previous else None
-            if previous and record is None:
-                return error("previous response not found", "previous_response_id")
-            translated, _ = translate(body, record[0] if record else (), content_store)
+            context = prepare_history(body, previous_record(body), req.headers)
+            translated, _ = translate(context.body, context.history, content_store)
+            trace_context(context, translated, len(await req.body()))
             if not translated["messages"]:
                 return error("empty compaction input", "input")
+        except HistoryError as ex:
+            return error(str(ex), "previous_response_id")
         except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:
             return error(str(ex), "input")
         # Keep transcript as data rather than treating historical tool outputs as instructions.
@@ -364,15 +394,19 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             unavailable = check_model(body)
             if unavailable is not None:
                 return unavailable
-            previous = body.get("previous_response_id")
-            record = lookup(previous) if previous else None
-            if previous and record is None:
-                return error("previous response not found; replay input items", "previous_response_id")
+            context = prepare_history(body, previous_record(body), req.headers)
             registry = ToolRegistry()
-            translated, custom = translate(body, record[0] if record else (), content_store, registry)
+            translated, custom = translate(context.body, context.history, content_store, registry)
+            trace_context(context, translated, len(await req.body()))
+        except HistoryError as ex:
+            return error(str(ex), "previous_response_id")
         except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:
             return error(str(ex), "input")
+        initial_prefix = not context.history and all(
+            m.get("role") in ("system", "developer", "user") for m in translated["messages"])
         class TranslatedRequest(Request):
+            qe_codex_initial_prefix = initial_prefix
+
             async def json(self):
                 return translated
         proxy = TranslatedRequest(req.scope, req.receive)
@@ -399,7 +433,12 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 raise ValueError("generated tool call is missing its ID")
             return registry.encode_call(call, item)
         def usage(u):
-            return {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
+            total = u.get("prompt_tokens", 0)
+            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+            if trace:
+                print(f"[codex] tokens mode={context.mode} context={total} "
+                      f"kv_cached={cached} prefill_computed={max(0, total-cached)}", flush=True)
+            return {"input_tokens": total, "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}), "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}
         def message(content):
             return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
         def terminal(output, u, finish):
@@ -419,7 +458,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 output.append(summary)
             response = terminal(output, result.get("usage", {}), result["choices"][0].get("finish_reason"))
             msg["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
-            save(body, translated, response, msg)
+            save(body, translated, response, msg, context)
             return response
         async def events():
             seq = 0
@@ -503,7 +542,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 if reasoning:
                     assistant["reasoning_content"] = reasoning
                 assistant["_qe_codex_call_aliases"] = {i["id"]: i["call_id"] for i in output if i.get("call_id")}
-                save(body, translated, response, assistant)
+                save(body, translated, response, assistant, context)
                 yield event("response." + response["status"], response=response)
             except Exception as ex:
                 log.exception("Responses stream failed")

@@ -18,10 +18,15 @@ args = p.parse_args()
 HEADER = "\n".join("Cache regression instruction %04d: answer concisely and preserve meaning." % i for i in range(300))
 
 
-def ask(text, instructions="", stream=False):
+AGENTS = "\n".join("AGENTS.md shared project instruction %04d: preserve behavior, check tests, and answer concisely." % i
+                   for i in range(650))
+
+
+def ask(text, instructions="", stream=False, setup=None, store=False):
     session = str(uuid.uuid4())
-    body = {"model": args.model, "input": [{"role": "user", "content": text}],
-            "instructions": instructions, "store": False, "stream": stream,
+    items = list(setup or []) + [{"role": "user", "content": text}]
+    body = {"model": args.model, "input": items,
+            "instructions": instructions, "store": store, "stream": stream,
             "metadata": {"session_id": session}, "reasoning": {"effort": "low", "summary": "none"},
             "temperature": 0, "max_output_tokens": 16}
     req = urllib.request.Request(args.url.rstrip("/") + "/v1/responses",
@@ -49,10 +54,15 @@ def ask(text, instructions="", stream=False):
     return total, cached
 
 
+setup = [{"role": "user", "content": AGENTS}]
+
 if args.phase == "warm":
+    ask("QEngine AGENTS regression: task A", HEADER, setup=setup)
     ask("QEngine cross-session regression: hey")
     ask("QEngine cross-session regression: task A", HEADER)
 elif args.phase == "restore":
+    n, c = ask("QEngine AGENTS regression: task B", HEADER, setup=setup, stream=True)
+    assert c >= n * 0.8, (n, c, "shared leading user setup did not restore")
     n, c = ask("QEngine cross-session regression: hey")
     assert c >= n - 1, (n, c, "short exact prompt did not restore")
     n, c = ask("QEngine cross-session regression: task A", HEADER, stream=True)
@@ -66,4 +76,11 @@ else:
     assert c >= n - 1, (n, c, "long independent session missed KV")
     n, c = ask("QEngine cross-session regression: task B", HEADER, stream=True)
     assert c >= n * 0.8, (n, c, "shared instructions missed KV")
+    baseline, _ = ask("QEngine AGENTS regression: task A", HEADER, setup=setup)
+    old, _ = ask("Old conversation: " + " unrelated historical data" * 12000, HEADER,
+                 setup=setup, store=True)
+    assert old > baseline * 2, (old, baseline, "test history is not sufficiently large")
+    fresh, cached = ask("QEngine AGENTS regression: task B", HEADER, setup=setup, stream=True)
+    assert abs(fresh - baseline) < 32, (fresh, baseline, "old conversation inflated fresh context")
+    assert cached >= fresh * 0.8, (fresh, cached, "AGENTS.md prefix was recomputed")
 print("PASS", flush=True)
