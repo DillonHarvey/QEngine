@@ -177,7 +177,7 @@ class Grammars:
 
 
 def allowed(mask, t):
-    return bool((int(mask[t >> 5]) >> (t & 31)) & 1)
+    return 0 <= t < 32 * len(mask) and bool((int(mask[t >> 5]) >> (t & 31)) & 1)
 
 
 class Constraint:
@@ -197,6 +197,8 @@ class Constraint:
         them (else the model's drafts alone); the grammar-valid prefix (at most kmax) goes to
         io[16] / io[17..], and masks[j] = allowed tokens after drafts 1..j (masks[0]: now)."""
         m = self.m
+        # The pinned ABI has one mask for the target plus one for each draft.
+        kmax = min(kmax, len(masks) - 1, len(io) - 17)
         self.fill(masks[0])
         n = 0
         if not m.is_stopped() and kmax > 0:

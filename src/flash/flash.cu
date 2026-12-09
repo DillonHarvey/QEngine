@@ -11278,7 +11278,7 @@ void Worker::spec_body(int k, bool lookup, int kd) {
     trunk(m, vtok_);
     vchain_ = false;
     if (ahead_) CUDA_CHECK(cudaStreamWaitEvent(st_, acke_[1], 0));
-    if (dfl_ref_) dfl_ref_rows(k + 1);  // [q35-dflash-build] debug: fixed-text acceptance
+    if (dfl_ref_ && !con_) dfl_ref_rows(k + 1);  // [q35-dflash-build] debug: fixed-text acceptance
     k_accept<<<1, 32, 0, st_>>>(vtok_, otok_, k, posd_, mposd_, acc_, hist2_, em_);  // otok_: argmax or sampled rows
     KCHK("k_accept");
     if (sampling_) pen_commit(sp_, em_, posd_, st_);  // the emitted tokens end at the new position
@@ -11615,14 +11615,16 @@ void Worker::spec_discard() {
     ht_fin_ = 0;
 }
 
-void Worker::spec_launch(int k, bool lookup) {
+void Worker::spec_launch(int k, bool lookup, bool planned) {
     if (dfl_ && !lookup) {  // [q35-dflash-build] verify the drafts in vtok_, draft with the picked mode
         tp_stamp();
         dpath_use(0);
         CUDA_CHECK(cudaSetDevice(dev_));
         const int mode = dfl_pick();
         // k caps the verified drafts (reply limit / context end; fewer than the drafts present is always valid)
-        const int kv = std::max(0, std::min(dfl_kv_, k)), kd = mode ? dfl_b_ - 1 : dfl_mtpk_;
+        // A constrained step verifies the caller's uploaded, grammar-checked drafts.
+        const int kv = planned ? k : std::max(0, std::min(dfl_kv_, k));
+        const int kd = mode ? dfl_b_ - 1 : dfl_mtpk_;
         dfl_tr_step(kv + 1);  // ([q35-dfl-rev M6] the verify rows go to the tap ring in either mode)
         if (mode == 1) {
             // [q35-dfl-rev M6] the ring is bound only for a DFlash2 step (an MTP step never reads it: no store copies)
@@ -11635,10 +11637,10 @@ void Worker::spec_launch(int k, bool lookup) {
         sel_on_ = spos_ + kv + kd + 2 > IDX_BUDGET + IDX_R - 1;
         static const bool graphs = env_int("FLASH_GRAPH", 1);
         dfl_mode_ = mode;
-        if (!graphs) {
+        if (!graphs || lp_on()) {
             spec_body(kv, false, kd);
         } else {
-            const long long key = (1LL << 40) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
+            const long long key = (1LL << 40) | ((long long)con_ << 41) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
                                   ((long long)kv << 8) | kd;
             cudaGraphExec_t& ge = cgraph_[key];
             if (!ge && !graph_skip() && !graph_refused(&ge)) {
@@ -11710,6 +11712,10 @@ void Worker::spec_launch(int k, bool lookup) {
 }
 
 void Worker::spec_launch_con(int kv, int kd) {
+    if (dfl_) {
+        spec_launch(kv, false, true);
+        return;
+    }
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     conf_last_ = false;
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)

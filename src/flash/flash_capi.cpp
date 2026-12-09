@@ -2814,6 +2814,7 @@ struct FE {
         std::ostringstream fp;
         char rp[PATH_MAX];
         fp << "qfk2|build " << qe_internal_build_id() << "|" << (realpath(model.c_str(), rp) ? rp : model.c_str());
+        if (const char* signature = env_str("QE_PROMPT_CACHE_SIGNATURE")) fp << "|prompt " << signature;
         std::vector<std::string> files;
         if (DIR* d = opendir(model.c_str())) {
             while (dirent* de = readdir(d)) {
@@ -6898,9 +6899,13 @@ static int spec_step_impl(void* p, int* out) {
         e->drain();
         int* io = e->sio(e->cs);
         const unsigned* mhb = e->mh(e->cs);
-        const int kv = std::max(0, std::min({io[16], e->k, 15}));
-        const int hn = q.hist.size(), kk = std::max(kv, e->k);
-        if (hn + kk + 2 > e->ctx || !e->room_or_pause(e->cs, hn + kk + 2, {e->cs})) return 0;
+        const int hn = q.hist.size();
+        const int limit = q.remain > 0 ? q.remain - 1 : e->k;
+        // MTP can extend all accepted target rows with its own draft chain.
+        const int space = e->ctx - hn - e->k - 2;
+        const int kv = std::max(0, std::min({io[16], e->k, (int)Worker::MASK_ROWS - 1, limit, space}));
+        const int need = hn + kv + e->k + 2;
+        if (need > e->ctx || !e->room_or_pause(e->cs, need, {e->cs})) return 0;
         e->job = [&](int r) {
             e->W[r]->sv_load();
             e->W[r]->upload_mask(mhb, kv + 1);
@@ -6913,7 +6918,12 @@ static int spec_step_impl(void* p, int* out) {
         e->job = [&](int r) {
             std::vector<int> v(MAXM + 1);
             const int c = e->W[r]->spec_finish(v.data());
-            if (r == 0) { em = v; cnt = c; io[0] = e->W[0]->next_drafts(e->cs, e->k, io + 1); }
+            if (r == 0) {
+                em = v;
+                cnt = c;
+                const int produced = e->W[0]->dfl_on() ? e->W[0]->dfl_kv() : e->k;
+                io[0] = e->W[0]->next_drafts(e->cs, std::min(produced, 15), io + 1);
+            }
         };
         e->run("spec_step_impl");
         e->prev_lk = false;
@@ -7422,10 +7432,10 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     std::vector<int> run, lims, idx;
     // [q4-grammar-batch] grammar-constrained slots step in the batched launch: their segment verifies the caller's planned
     // drafts (spec_io[16..]) with its mask rows (mask_buffer) applied per row in the batch head; the slot is never launched
-    // ahead (bahead), so the caller's buffers are read by this step only. Alone as before: mode B, no drafts in this
-    // batch (kb = 0), logprobs (per-slot logits copy), FLASH_CON_BATCH=0
+    // ahead (bahead), so the caller's buffers are read by this step only. With no drafts each slot still has its
+    // single target mask row. Mode B, per-slot logprobs and FLASH_CON_BATCH=0 retain the individual path.
     static const bool conb_on = env_int("FLASH_CON_BATCH", 1) != 0;
-    auto conb = [&](const Slot& q) { return q.con && conb_on && !e->ppb && kb > 0 && !q.lp && q.fz.empty(); };
+    auto conb = [&](const Slot& q) { return q.con && conb_on && !e->ppb && !q.lp && q.fz.empty(); };
     auto conlim = [&](int s) {
         const Slot& q = e->sl[s];
         int l = std::max(0, std::min({e->sio(s)[16], kb, (int)Worker::MASK_ROWS - 1}));
