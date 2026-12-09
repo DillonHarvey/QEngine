@@ -132,6 +132,57 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(ev[-1]["type"], "response.completed")
         self.assertEqual(ev[-1]["response"]["output"][0]["content"][0]["text"], "Recovered")
 
+    def test_code_mode_shell_bridge_stream_and_nonstream(self):
+        description = ("Run JavaScript code. Discover with ALL_TOOLS.\n\n"
+                       "### " + chr(96) + "exec_command" + chr(96) + "\nRun a shell command.\n\n"
+                       "exec tool declaration:\ndeclare const tools: { exec_command(args: "
+                       "{ cmd: string; workdir?: string; max_output_tokens?: number }): Promise<string>; };")
+        tool = {"type": "custom", "name": "exec", "description": description}
+        command = 'Get-CimInstance Win32_Processor | Select-Object Name; "café"'
+        for name, streaming in (("exec_command", True), ("exec", True), ("exec_command", False)):
+            with self.subTest(name=name, streaming=streaming):
+                call = dict(CALL, function={"name": name, "arguments": json.dumps({"cmd": command, "workdir": r"C:\Users\Dillon\Desktop"})})
+                replies = [lambda: chunks([{"tool_calls": [call]}], "tool_calls")] if streaming else [lambda: result(calls=[call], finish="tool_calls")]
+                reqs, res = self.run_case(replies, streaming=streaming, extra={"tools": [tool]})
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual([t["function"]["name"] for t in reqs[0]["tools"]], ["exec", "exec_command"])
+                output = res[-1]["response"]["output"] if streaming else res.json()["output"]
+                item = output[0]
+                self.assertEqual(item["type"], "custom_tool_call")
+                self.assertEqual(item["name"], "exec")
+                self.assertEqual(item["call_id"], "call_good")
+                source = item["input"]
+                self.assertTrue(source.startswith("text(await tools.exec_command("))
+                self.assertEqual(json.loads(source[len("text(await tools.exec_command("):-3]),
+                                 {"cmd": command, "workdir": r"C:\Users\Dillon\Desktop"})
+
+    def test_code_mode_example_does_not_grant_shell_access_and_retry_corrects(self):
+        tool = {"type": "custom", "name": "exec", "description":
+                "Run JavaScript code with ALL_TOOLS. Example await tools.exec_command(...)."}
+        bad = dict(CALL, function={"name": "exec_command", "arguments": '{"cmd":"Get-ComputerInfo"}'})
+        good = dict(CALL, function={"name": "exec", "arguments": '{"input":"text(ALL_TOOLS)"}'})
+        reqs, ev = self.run_case([lambda: chunks([{"content": "Checking..."}, {"tool_calls": [bad]}], "tool_calls"),
+                                 lambda: chunks([{"content": "Inspecting tools."}, {"tool_calls": [good]}], "tool_calls")],
+                                 extra={"tools": [tool]})
+        self.assertEqual(len(reqs), 2)
+        self.assertEqual([t["function"]["name"] for t in reqs[0]["tools"]], ["exec"])
+        self.assertEqual(reqs[1]["messages"][:-1], reqs[0]["messages"])
+        self.assertEqual(reqs[1]["messages"][-1]["role"], "developer")
+        self.assertIn("previous generation was rejected", reqs[1]["messages"][-1]["content"])
+        self.assertEqual(ev[-1]["type"], "response.completed")
+        self.assertEqual("".join(e["delta"] for e in ev if e["type"] == "response.output_text.delta"), "Inspecting tools.")
+        self.assertEqual(ev[-1]["response"]["output"][-1]["input"], "text(ALL_TOOLS)")
+
+    def test_code_mode_shell_bridge_rejects_ambiguous_input(self):
+        tool = {"type": "custom", "name": "exec", "description":
+                "Run JavaScript with ALL_TOOLS.\n### " + chr(96) + "exec_command" + chr(96) +
+                "\ndeclare const tools: { exec_command(args: {cmd: string}): Promise<string>; };"}
+        bad = dict(CALL, function={"name": "exec", "arguments": '{"input":"text(1)","cmd":"Get-ComputerInfo"}'})
+        _, ev = self.run_case([lambda: chunks([{"tool_calls": [bad]}], "tool_calls")],
+                              retry=0, extra={"tools": [tool]})
+        self.assertEqual(ev[-1]["type"], "response.failed")
+        self.assertFalse(any(e["type"] == "response.custom_tool_call_input.delta" for e in ev))
+
     def test_invalid_custom_payload_recovers(self):
         custom = {"type": "custom", "name": "apply_patch"}
         bad = dict(CALL, function={"name": "apply_patch", "arguments": "{}"})

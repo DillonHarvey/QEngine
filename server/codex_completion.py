@@ -9,11 +9,12 @@ class TurnError(ValueError):
         self.code, self.retry = code, retry
 
 
-def retries():
+def retries(code_mode=False):
+    default = 2 if code_mode else 1
     try:
-        return max(0, min(3, int(os.environ.get("QE_CODEX_EMPTY_RETRIES", "1"))))
+        return max(0, min(3, int(os.environ.get("QE_CODEX_EMPTY_RETRIES", str(default)))))
     except ValueError:
-        return 1
+        return default
 
 
 def validate_turn(text, calls, finish, translated, malformed=False):

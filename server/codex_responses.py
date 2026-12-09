@@ -14,6 +14,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
 from codex_completion import TurnError, retries, validate_turn, accumulate_usage
+from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
 def error(message, param=None):
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}}, status_code=400)
@@ -211,6 +212,7 @@ def translate(body, history=(), content_store=None, registry=None):
         raise ValueError("required tool set is empty")
     if choice is not None:
         out["tool_choice"] = choice
+    configure_code_mode(out, registry, custom)
     return out, custom
 
 def merge_call_delta(calls, delta):
@@ -434,16 +436,23 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
             return error(str(ex), "input")
         initial_prefix = not context.history and all(
             m.get("role") in ("system", "developer", "user") for m in translated["messages"])
+        correction = None
+        code_mode = registry.code_mode_exec is not None
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
 
             async def json(self):
-                return copy.deepcopy(translated)
+                payload = copy.deepcopy(translated)
+                if correction:
+                    # Qwen's template renders in-place developer messages as system
+                    # messages. Keep the original prefix and persisted history intact.
+                    payload["messages"].append({"role": "developer", "content": correction})
+                return payload
         async def generate():
             return await chat(TranslatedRequest(req.scope, req.receive))
         result = await generate()
-        retry_limit = retries()
+        retry_limit = retries(code_mode=code_mode)
         if isinstance(result, JSONResponse):
             return result
         rid = "resp_" + uuid.uuid4().hex
@@ -487,11 +496,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                 return [], []
             try:
                 # Validate the whole batch before exposing any call to Codex.
+                calls = normalize_code_mode_calls(calls, registry)
                 return calls, [call_item(c) for c in calls]
             except (ValueError, KeyError, TypeError) as ex:
                 raise TurnError("invalid_model_tool_call", "QEngine generated an invalid custom or client tool payload.", True) from ex
         def retry_note(attempt, ex):
-            log.warning("Codex empty/invalid response: %s; resampling request %d/%d", ex.code, attempt + 1, retry_limit)
+            nonlocal correction
+            if code_mode and ex.code == "invalid_model_tool_call":
+                correction = retry_guidance(registry, translated)
+            log.warning("Codex empty/invalid response: %s; %s request %d/%d", ex.code,
+                        "correcting tool protocol and retrying" if correction else "resampling",
+                        attempt + 1, retry_limit)
         if not isinstance(result, StreamingResponse):
             first_usage, spent = None, {}
             for attempt in range(retry_limit + 1):
@@ -580,7 +595,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                                 if delta.get("content") and not data.get("qe_tool_parse_error"):
                                     part = delta["content"]
                                     text += part
-                                    if mid is None and text.strip():
+                                    # Brief Code Mode preambles are buffered until the
+                                    # tool batch is validated. Longer answers still stream.
+                                    if mid is None and text.strip() and (not code_mode or len(text) >= 1024):
                                         mid = message("")
                                         yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
                                         yield event("response.content_part.added", item_id=mid["id"], output_index=0, content_index=0, part=mid["content"][0])
@@ -615,6 +632,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None):
                             output.append(dict(mid, status="incomplete"))
                         yield event("response.failed", response=failed(ex, u, output))
                         return
+                    if mid is None and text.strip():
+                        mid = message("")
+                        yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))
+                        yield event("response.content_part.added", item_id=mid["id"], output_index=0, part=mid["content"][0])
+                        yield event("response.output_text.delta", item_id=mid["id"], output_index=0, delta=text)
                     if mid is not None:
                         mid["content"][0]["text"] = text
                         if finish in ("length", "content_filter"):

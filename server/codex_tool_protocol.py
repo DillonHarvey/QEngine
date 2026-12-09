@@ -52,6 +52,8 @@ class ToolRegistry:
         self.identities = {}
         self.declarations = {}
         self.unsupported = []
+        self.code_mode_exec = None
+        self.code_mode_shell = None
 
     def register(self, kind, namespace, name):
         alias = wire_name(namespace, name)
