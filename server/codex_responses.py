@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse
 from codex_completion import (TurnError, retries, validate_turn, accumulate_usage, checked_result,
                               checked_usage, checked_phase, resolve_message_phase, NONFINAL_PHASES,
-                              legacy_progress_prefixes, progress_candidate)
+                              legacy_progress_prefixes, progress_candidate, response_usage)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance
 
@@ -570,6 +570,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if not translated["messages"]:
                 return error("empty compaction input", "input")
         except HistoryError as ex:
+            if "not found" in str(ex) or "another session" in str(ex):
+                return JSONResponse({"error": {"message": "Previous response not found; replay input items",
+                    "type": "invalid_request_error", "param": "previous_response_id",
+                    "code": "previous_response_not_found"}}, status_code=400)
             return error(str(ex), "previous_response_id")
         except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as ex:
             return error(str(ex), "input")
@@ -584,15 +588,29 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 return prompt
         metrics.add(active_compactions=1)
         try:
-            result = await chat(CompactRequest(req.scope, req.receive))
+            try:
+                result = await chat(CompactRequest(req.scope, req.receive))
+                if isinstance(result, JSONResponse):
+                    return result
+                if isinstance(result, StreamingResponse):
+                    await result.body_iterator.aclose()
+                    raise TurnError("invalid_model_response", "Unexpected streaming compaction response.")
+                choice, u = checked_result(result)
+                msg = choice["message"]
+                summary = msg.get("content")
+                if (not isinstance(summary, str) or not summary.strip()
+                        or choice.get("finish_reason") != "stop" or msg.get("tool_calls")
+                        or checked_phase(msg.get("phase")) in NONFINAL_PHASES):
+                    raise TurnError("compaction_incomplete", "Compaction did not finish; retain original context.")
+            except TurnError as ex:
+                return JSONResponse({"error": {"message": str(ex), "type": "server_error",
+                                               "code": ex.code}}, status_code=502)
+            except Exception:
+                log.warning("Codex compaction generation failed", exc_info=True)
+                return JSONResponse({"error": {"message": "Compaction failed; retain original context.",
+                                               "type": "server_error", "code": "compaction_failed"}}, status_code=502)
         finally:
             metrics.add(active_compactions=-1)
-        if isinstance(result, JSONResponse):
-            return result
-        choice = result["choices"][0]
-        summary = choice["message"].get("content")
-        if not isinstance(summary, str) or not summary.strip() or choice.get("finish_reason") != "stop":
-            return JSONResponse({"error": {"message": "compaction did not finish; retain original context", "type": "server_error"}}, status_code=502)
         # QEngine-specific opaque reference, not OpenAI ciphertext. Missing/evicted content fails explicitly.
         try:
             if worker or context.scope or registry.incremental_specs or registry.exec_notices:
@@ -605,12 +623,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 ref = "qe_r" + worker + ":" + ref
         except (ValueError, sqlite3.Error, OSError) as ex:
             return JSONResponse({"error": {"message": "compaction storage failed", "type": "server_error"}}, status_code=503)
-        u = result.get("usage", {})
         return {"id": "resp_" + uuid.uuid4().hex, "object": "response.compaction", "created_at": int(time.time()),
                 "output": [{"id": "cmp_" + uuid.uuid4().hex, "type": "compaction", "encrypted_content": ref}],
-                "usage": {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0),
-                          "total_tokens": u.get("total_tokens", 0), "input_tokens_details": u.get("prompt_tokens_details", {"cached_tokens": 0}),
-                          "output_tokens_details": u.get("completion_tokens_details", {"reasoning_tokens": 0})}}
+                "usage": response_usage(u)}
 
     @app.post("/v1/responses")
     async def responses(req: Request):
@@ -788,11 +803,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             if trace:
                 print(f"[codex] tokens mode={context.mode} context={total} "
                       f"kv_cached={cached} prefill_computed={max(0, total-cached)}", flush=True)
-            generated = u.get("completion_tokens", 0)
-            return {"input_tokens": total, "output_tokens": generated,
-                    "total_tokens": total + generated,
-                    "input_tokens_details": {"cached_tokens": 0, **(u.get("prompt_tokens_details") or {})},
-                    "output_tokens_details": {"reasoning_tokens": 0, **(u.get("completion_tokens_details") or {})}}
+            return response_usage(u)
         def message(content, phase=None):
             item = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": content, "annotations": []}]}
             if phase:
@@ -1010,8 +1021,9 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                     text += part
                                     # Brief Code Mode preambles are buffered until the
                                     # tool batch is validated. Longer answers still stream.
-                                    buffer_text = (code_mode or explicit_phase in NONFINAL_PHASES
-                                                   or (explicit_phase is None and progress_candidate(text, progress_prefixes)))
+                                    buffer_text = (mid is None and
+                                                   (code_mode or explicit_phase in NONFINAL_PHASES
+                                                    or (explicit_phase is None and progress_candidate(text, progress_prefixes))))
                                     if mid is None and text.strip() and (not buffer_text or len(text) >= 1024):
                                         # Explicit nonfinal phases are safe to announce. A final
                                         # phase is only published after complete validation.

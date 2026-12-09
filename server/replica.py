@@ -478,10 +478,24 @@ class Router:
 
 
 async def relay_responses(up):
-    """Forward complete Responses SSE frames; discard a torn worker frame on EOF."""
+    """Forward complete SSE frames and close published text on a torn worker stream.
+
+    Track only delivered output. Never reconstruct or complete partial calls.
+    The worker remains authoritative for successful terminal events.
+    """
     seq = -1
     rid = None
+    base = None
     frame = []
+    messages = {}
+    completed = {}
+
+    def encoded(kind, **fields):
+        nonlocal seq
+        seq += 1
+        data = dict(type=kind, sequence_number=seq, **fields)
+        return ("event: " + kind + "\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n").encode()
+
     try:
         async for line in up.aiter_lines():
             if line:
@@ -494,28 +508,89 @@ async def relay_responses(up):
             if data:
                 event = json.loads(data)
                 number = event["sequence_number"]
-                if type(number) is not int or number <= seq:
+                kind = event["type"]
+                if type(number) is not int or number != seq + 1:
                     raise ValueError("Invalid response event sequence.")
+                if kind == "response.created":
+                    if rid is not None:
+                        raise ValueError("Duplicate response creation.")
+                    candidate = event["response"]
+                    if not isinstance(candidate.get("id"), str) or not candidate["id"]:
+                        raise ValueError("Missing response ID.")
+                    rid = candidate["id"]
+                    base = dict(candidate)
+                elif rid is None:
+                    raise ValueError("Response event preceded creation.")
+                terminal = kind in ("response.completed", "response.failed", "response.incomplete")
+                if terminal and event["response"]["id"] != rid:
+                    raise ValueError("Response ID changed.")
+                # The worker adapter streams one output_text part per assistant
+                # message. Remember its delivered fragments for failure closure.
+                i = event.get("output_index")
+                if kind == "response.output_item.added":
+                    item = event["item"]
+                    if type(i) is int and i >= 0 and item.get("type") == "message":
+                        messages[i] = {"item": dict(item), "chunks": [], "part": None,
+                                       "text_done": False, "part_done": False}
+                elif kind == "response.output_item.done":
+                    if type(i) is int and i >= 0:
+                        completed[i] = event["item"]
+                        messages.pop(i, None)
+                elif type(i) is int and i in messages:
+                    state = messages[i]
+                    if (event.get("item_id") == state["item"].get("id")
+                            and event.get("content_index") == 0):
+                        if kind == "response.content_part.added":
+                            part = event["part"]
+                            if part.get("type") == "output_text":
+                                state["part"] = dict(part)
+                        elif kind == "response.output_text.delta" and state["part"] is not None:
+                            delta = event["delta"]
+                            if not isinstance(delta, str):
+                                raise ValueError("Invalid text delta.")
+                            state["chunks"].append(delta)
+                        elif kind == "response.output_text.done" and state["part"] is not None:
+                            state["chunks"] = [event["text"]]
+                            state["text_done"] = True
+                        elif kind == "response.content_part.done" and state["part"] is not None:
+                            state["part"] = dict(event["part"])
+                            state["part_done"] = True
                 seq = number
-                if event.get("type") == "response.created":
-                    rid = event["response"]["id"]
-                terminal = event.get("type") in ("response.completed", "response.failed", "response.incomplete")
             yield ("\n".join(frame) + "\n\n").encode()
             if terminal:
                 return
             frame.clear()
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         pass  # The downstream connection is still writable.
-    if not rid:
+
+    if rid is None:
         rid = "resp_" + uuid.uuid4().hex
-        created = {"type": "response.created", "sequence_number": seq + 1,
-                   "response": {"id": rid, "object": "response", "status": "in_progress", "output": []}}
-        yield ("event: response.created\ndata: " + json.dumps(created) + "\n\n").encode()
-        seq += 1
-    failed = {"type": "response.failed", "sequence_number": seq + 1,
-              "response": {"id": rid, "object": "response", "status": "failed", "output": [],
-                           "error": {"code": "server_error", "message": "The replica generation stream was interrupted."}}}
-    yield ("event: response.failed\ndata: " + json.dumps(failed) + "\n\n").encode()
+        base = {"id": rid, "object": "response", "status": "in_progress", "output": []}
+        yield encoded("response.created", response=base)
+
+    # A torn upstream frame is deliberately not forwarded. Close the assistant
+    # items the client actually saw, including text emitted before the failure.
+    # Unfinished function/custom calls are never turned into item.done events.
+    for i, state in sorted(messages.items()):
+        item = dict(state["item"], status="incomplete")
+        if item.get("phase") == "final_answer":
+            item.pop("phase", None)
+        part = state["part"]
+        if part is not None:
+            text = part.get("text", "") if state["part_done"] else "".join(state["chunks"])
+            part = dict(part, text=text)
+            fields = dict(item_id=item["id"], output_index=i, content_index=0)
+            if not state["text_done"]:
+                yield encoded("response.output_text.done", **fields, text=text)
+            if not state["part_done"]:
+                yield encoded("response.content_part.done", **fields, part=part)
+            item["content"] = [part]
+        yield encoded("response.output_item.done", output_index=i, item=item)
+        completed[i] = item
+
+    failure = dict(base, status="failed", output=[completed[i] for i in sorted(completed)],
+                   error={"code": "server_error", "message": "The replica generation stream was interrupted."})
+    yield encoded("response.failed", response=failure)
 
 
 def build_router_app(rt: Router):
@@ -707,11 +782,14 @@ def build_router_app(rt: Router):
                 return JSONResponse({"error": {"message": "invalid previous_response_id", "type": "invalid_request_error"}}, status_code=400)
             owner = await response_owner(previous, req, parsed.get("metadata"))
             if owner is None:
-                return JSONResponse({"error": {"message": "previous response unavailable; replay input", "type": "invalid_request_error"}}, status_code=404)
+                return JSONResponse({"error": {"message": "previous response unavailable; replay input",
+                                               "type": "invalid_request_error", "param": "previous_response_id",
+                                               "code": "previous_response_not_found"}}, status_code=404)
             owners.add(owner)
         if len(owners) > 1:
             return JSONResponse({"error": {"message": "memory-only references belong to different replicas; replay input",
-                                           "type": "invalid_request_error"}}, status_code=400)
+                                           "type": "invalid_request_error",
+                                           "code": "previous_response_not_found"}}, status_code=400)
         if owners:
             owner = owners.pop()
             if owner >= rt.n or not rt.up[owner]:
@@ -725,7 +803,8 @@ def build_router_app(rt: Router):
             return JSONResponse({"error": {"message": "invalid response ID", "type": "invalid_request_error"}}, status_code=400)
         owner = await response_owner(response_id, req)
         if owner is None:
-            return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error"}}, status_code=404)
+            return JSONResponse({"error": {"message": "response not found", "type": "invalid_request_error",
+                                           "code": "response_not_found"}}, status_code=404)
         return await proxy(req, owner, await req.body(), "/v1/responses/" + response_id)
 
     @app.get("/v1/codex/summaries/{response_id}")

@@ -65,8 +65,9 @@ class ReplicaProtocolTests(unittest.TestCase):
                         self.assertEqual(r.status_code, 200, r.text)
                     self.assertEqual(len(seen[0]), 0)
                     self.assertEqual(len(seen[1]), 3)
-                    self.assertEqual(c.post("/v1/responses/compact", headers={"thread-id": "other"},
-                                            json=payload).status_code, 404)
+                    denied = c.post("/v1/responses/compact", headers={"thread-id": "other"}, json=payload)
+                    self.assertEqual(denied.status_code, 404)
+                    self.assertEqual(denied.json()["error"]["code"], "previous_response_not_found")
                     self.assertEqual(rt.load, [0, 0])
                 asyncio.run(self.close(rt))
 
@@ -107,6 +108,41 @@ class ReplicaProtocolTests(unittest.TestCase):
 
 
 class RelayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_torn_worker_preserves_visible_text_and_does_not_finish_partial_tools(self):
+        item = {"id": "msg_partial", "type": "message", "role": "assistant",
+                "status": "in_progress", "content": []}
+        part = {"type": "output_text", "text": "", "annotations": []}
+        fields = {"item_id": item["id"], "output_index": 0, "content_index": 0}
+        rows = [
+            {"type": "response.created", "response": {"id": "resp_test", "output": [], "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 0, "item": item},
+            {"type": "response.content_part.added", **fields, "part": part},
+            {"type": "response.output_text.delta", **fields, "delta": "already delivered"},
+            {"type": "response.output_item.added", "output_index": 1,
+             "item": {"id": "fc_partial", "type": "function_call", "status": "in_progress",
+                      "arguments": "", "call_id": "call_partial", "name": "shell"}},
+            {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_partial",
+             "delta": '{"cmd":'},
+        ]
+        async def raw():
+            for i, row in enumerate(rows):
+                data = dict(row, sequence_number=i)
+                yield ("event: " + row["type"] + "\ndata: " + json.dumps(data) + "\n\n").encode()
+            raise httpx.ReadError("disconnected")
+        up = httpx.Response(200, content=raw())
+        try:
+            wire = b"".join([x async for x in relay_responses(up)]).decode()
+        finally:
+            await up.aclose()
+        events = [json.loads(l[6:]) for l in wire.splitlines() if l.startswith("data: ")]
+        self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
+        self.assertEqual([e["type"] for e in events[-4:]], [
+            "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.failed"])
+        output = events[-1]["response"]["output"]
+        self.assertEqual(len(output), 1)
+        self.assertEqual(output[0]["status"], "incomplete")
+        self.assertEqual(output[0]["content"][0]["text"], "already delivered")
+
     async def test_terminal_event_on_torn_frame_and_clean_premature_eof(self):
         rid = "resp_existing"
         created = {"type": "response.created", "response": {"id": rid}, "sequence_number": 0}

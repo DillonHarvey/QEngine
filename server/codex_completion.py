@@ -140,15 +140,21 @@ def legacy_progress_prefixes(translated):
         if m.get("phase") in ("partial_answer", "final_answer"):
             continue
         text = m.get("content")
-        if isinstance(text, list) and all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in text):
-            text = "".join(p["text"] for p in text)
+        if isinstance(text, list):
+            parts = text[:8]
+            if not all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in parts):
+                continue
+            text = "".join(p["text"][:256] for p in parts)
         if isinstance(text, str):
-            text = " ".join(text.casefold().split())
+            text = " ".join(text[:256].casefold().split())
             found.update(prefix for prefix in _LEGACY_PROGRESS if text.startswith(prefix))
     return tuple(sorted(found))
 
 
 def progress_candidate(text, prefixes):
+    # This runs on streamed text. Never normalize a growing full answer.
+    if not prefixes or len(text) > 256:
+        return False
     value = " ".join(text.casefold().split())
     return bool(value) and any(prefix.startswith(value) for prefix in prefixes)
 
@@ -163,7 +169,18 @@ def resolve_message_phase(text, calls, finish, explicit=None, progress_prefixes=
             raise TurnError("conflicting_model_phase", "QEngine declared a final answer while requesting additional tools.", True)
         return explicit or "commentary"
     if explicit in NONFINAL_PHASES or (explicit is None and isinstance(text, str)
+            and progress_prefixes and len(text) <= 256
             and " ".join(text.casefold().split()) in progress_prefixes):
         raise TurnError("nonterminal_model_response",
                         "QEngine stopped after nonterminal progress text without an executable continuation.", True)
     return explicit or "final_answer"
+
+
+def response_usage(value):
+    """Translate verified chat usage into the Responses API shape."""
+    prompt = value.get("prompt_tokens", 0)
+    generated = value.get("completion_tokens", 0)
+    return {"input_tokens": prompt, "output_tokens": generated,
+            "total_tokens": prompt + generated,
+            "input_tokens_details": {"cached_tokens": 0, **(value.get("prompt_tokens_details") or {})},
+            "output_tokens_details": {"reasoning_tokens": 0, **(value.get("completion_tokens_details") or {})}}

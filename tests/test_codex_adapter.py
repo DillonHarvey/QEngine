@@ -294,6 +294,27 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(events[-1]["response"]["output"][1]["call_id"], "call_1")
             self.assertEqual(client.get("/v1/responses/" + events[-1]["response"]["id"]).status_code, 200)
 
+    def test_invalid_compaction_never_replaces_original_context(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        bad = [
+            {},
+            {"choices": [{"message": {"content": "only progress", "phase": "commentary"}, "finish_reason": "stop"}]},
+            {"choices": [{"message": {"content": "partial summary"}, "finish_reason": "length"}]},
+            {"choices": [{"message": {"content": "summary", "tool_calls": [{"id": "call_x"}]}, "finish_reason": "stop"}]},
+        ]
+        for reply in bad:
+            with self.subTest(reply=reply):
+                async def chat(req):
+                    return reply
+                app = FastAPI()
+                install_responses(app, chat, "test")
+                with TestClient(app) as client:
+                    response = client.post("/v1/responses/compact", json={"input": "original context"})
+                    self.assertEqual(response.status_code, 502)
+                    self.assertNotIn("output", response.json())
+                    self.assertEqual(client.get("/v1/codex/diagnostics").json()["active_compactions"], 0)
+
     def test_compaction_roundtrip(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
