@@ -86,6 +86,34 @@ def verify_edit(workspace, original, tag, answer, payload=None):
         raise AssertionError("Missing exact readback confirmation")
 
 
+def file_state(path, expected, original=None):
+    if not path.is_file():
+        return "missing"
+    actual = path.read_bytes()
+    if actual == expected:
+        return "exact"
+    if original is not None and actual == original:
+        return "unchanged"
+    if actual.replace(b"\r\n", b"\n") == expected.replace(b"\r\n", b"\n"):
+        return "line_endings_only"
+    return "different"
+
+
+def host_result_signals(value):
+    """Fixed keyword observations, not a claim of a particular host error."""
+    s = json.dumps(value, ensure_ascii=False).lower()
+    terms = {
+        "permission_or_access_denied": ("access is denied", "permission denied", "access denied", "os error 5"),
+        "sandbox": ("sandbox", "restricted token"),
+        "patch_rejected": ("failed to apply", "patch failed", "invalid patch", "failed to find expected lines"),
+        "environment": ("environment id", "environment not found", "no environment", "environment unavailable"),
+        "tool_unavailable": ("unknown tool", "not a function", "tool not found", "not available", "not enabled"),
+        "execution_error": ("execution failed", "failed to execute", "error:", "exception", "failed to start"),
+        "reported_success": ("successfully applied", "success. updated", "patch applied"),
+    }
+    return {key for key, variants in terms.items() if any(phrase in s for phrase in variants)}
+
+
 def live_stop_reason(before, current, transport, max_requests, max_tokens):
     """Global counters require an exclusive test server. Never guess which session sent them."""
     if before["instance_id"] != current["instance_id"]:
@@ -253,6 +281,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         if native_patch:
             # Inspect only the isolated synthetic transcript. Never persist source or file contents.
             scripts = []
+            outputs = []
             for path in (home / "sessions").rglob("rollout-*.jsonl"):
                 with path.open(encoding="utf-8") as stream:
                     for line in stream:
@@ -262,24 +291,33 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
                             continue
                         item = event.get("payload", {})
                         if event.get("type") == "response_item" and item.get("type") == "custom_tool_call":
-                            scripts.append(item.get("input", ""))
+                            scripts.append((item.get("call_id"), item.get("input", "")))
+                        elif event.get("type") == "response_item" and item.get("type") == "custom_tool_call_output":
+                            outputs.append((item.get("call_id"), item.get("output")))
             prefix = "text(await tools.apply_patch("
             patches = []
-            for source in scripts:
+            patch_ids = set()
+            for call_id, source in scripts:
                 if isinstance(source, str) and source.startswith(prefix) and source.endswith("));"):
                     try:
                         patches.append(json.loads(source[len(prefix):-3]))
+                        if isinstance(call_id, str) and call_id:
+                            patch_ids.add(call_id)
                     except ValueError:
                         pass
             record["client_custom_calls_observed"] = len(scripts)
             record["client_received_native_patch"] = bool(patches)
             record["scripted_wire_payload_exact"] = (patches == [stress_patch(large=True)] if scripted else None)
-            record["file_bytes_exact"] = ((workspace / "qwen.config.toml").is_file()
-                                          and (workspace / "qwen.config.toml").read_bytes() == original.replace(OLD, NEW, 1)
-                                          and (workspace / "payload.txt").is_file()
-                                          and (workspace / "payload.txt").read_bytes() == payload
-                                          and (workspace / "untouched.txt").is_file()
-                                          and (workspace / "untouched.txt").read_bytes() == b"unrelated file\n")
+            patch_outputs = [value for cid, value in outputs if cid in patch_ids]
+            record["native_patch_results_observed"] = len(patch_outputs)
+            record["native_patch_result_signals"] = sorted(set().union(*(host_result_signals(v) for v in patch_outputs)))
+            record["other_host_result_signals"] = sorted(set().union(*(host_result_signals(v) for cid, v in outputs if cid not in patch_ids)))
+            record["file_states"] = {
+                "target": file_state(workspace / "qwen.config.toml", original.replace(OLD, NEW, 1), original),
+                "payload": file_state(workspace / "payload.txt", payload),
+                "unrelated": file_state(workspace / "untouched.txt", b"unrelated file\n"),
+            }
+            record["file_bytes_exact"] = all(state == "exact" for state in record["file_states"].values())
     after = fetch(base, "/codex/diagnostics", timeout=10)
     delta = {k: after.get(k, 0) - before.get(k, 0) for k in COUNTERS}
     record["diagnostics_delta"] = delta

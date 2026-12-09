@@ -5,10 +5,21 @@ import tempfile
 import time
 import unittest
 from codex_phase1_acceptance import (fixture, verify_edit, stress_patch, stress_payload, OLD, NEW,
-                                     live_stop_reason, run_cli_bounded)
+                                     live_stop_reason, run_cli_bounded, file_state, host_result_signals)
 
 
 class FileEditAcceptanceTests(unittest.TestCase):
+    def test_host_signals_and_file_states(self):
+        self.assertEqual(host_result_signals("Access is denied (os error 5)"), {"permission_or_access_denied"})
+        self.assertEqual(host_result_signals("unrelated private string"), set())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.txt"
+            self.assertEqual(file_state(path, b"new\n", b"old\n"), "missing")
+            for actual, state in [(b"old\n", "unchanged"), (b"new\r\n", "line_endings_only"),
+                                  (b"new\n", "exact"), (b"other", "different")]:
+                path.write_bytes(actual)
+                self.assertEqual(file_state(path, b"new\n", b"old\n"), state)
+
     def test_live_stop_classifies_reported_failures(self):
         before = {"instance_id": "one", "requests": 100, "generated_tokens": 1000}
         self.assertIsNone(live_stop_reason(before, before, "http", 12, 16384))
