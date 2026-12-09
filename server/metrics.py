@@ -84,11 +84,12 @@ class Metrics:
             if not j:
                 return
             dt = max(now - j["t_p"], 1e-6)
-            comp = max(len(job.ids) - job.reused, 0)
+            rows = getattr(job, "prefill_rows", len(job.ids))
+            comp = max(rows - job.reused, 0)
             j.update(state="decode", t_d=now, cached=job.reused, slot=job.slot, src=job.src or
                      ("live" if job.reused else ""), prefill_tok=comp, prefill_tps=comp / dt, prefill_s=dt)
             s = self.session
-            s["prompt_tokens"] += len(job.ids)
+            s["prompt_tokens"] += rows
             s["cached_tokens"] += job.reused
             s["prefill_tokens"] += comp
             s["prefill_s"] += dt

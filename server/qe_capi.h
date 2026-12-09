@@ -83,6 +83,13 @@ int qe_prefill_more(void* e, int budget);
 int qe_start_finish(void* e);
 int qe_prefill_more_slot(void* e, int slot, int budget);
 int qe_start_finish_slot(void* e, int slot);
+// Optional Flash/Qwen warmup: mark before prefill_more, finish without decoding.
+int qe_prefill_only_supported(void* e);
+int qe_set_prefill_only(void* e, int slot);
+int qe_finish_prefill_only(void* e, int slot);
+// Pressure-revocable idle slot lease; milliseconds, capped at 60 seconds.
+int qe_retain_slot(void* e, int slot, int ttl_ms);
+int qe_retained_slots(void* e);
 int qe_num_prefills(void* e);
 int qe_prefill_pos(void* e, int slot);  // prompt rows prefilled so far, -1 if none in flight
 int qe_prefill_piped(void* e, int slot);  // optional: 1 while a pipeline (D3) runs the slot's prompt with no TP work: steps may run ahead beside it

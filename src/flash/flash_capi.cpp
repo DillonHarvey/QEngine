@@ -516,6 +516,7 @@ struct Slot {
     std::vector<std::shared_ptr<Seg>> f_segs;
     unsigned long long used = 0;
     double idle_ms = 0;       // when its last reply ended (qe_release; 0: never released)
+    double retain_until = 0;  // soft Codex idle lease; never prevents admission under pressure
     // draft statistics since the slot was created (qe_draft_stats): steps, MTP drafted / accepted, lookup drafted / accepted
     long long ds[5] = {0, 0, 0, 0, 0};
     void count_step(bool lookup, int drafted, int emitted) {
@@ -905,6 +906,8 @@ struct FE {
         std::vector<int> dev, r3;
         int img0 = 0, img_n = 0;
         double t_begin = 0, ms_sync = 0, ms_restore = 0, ms_pool = 0;
+        bool warm_only = false;   // prefill [0,n-1), never initialise or emit a generated token
+        int target() const { return warm_only ? std::max(0, n - 1) : n; }
         bool multi_end = false;   // its last rows ran in a batch with other prompts (qe_prefill_multi): MTP chain row per slot
         int n_multi = 0;          // batches it shared with other prompts (log)
         // FLASH_PAR=pp: the prompt's micro-batches in the stage queues (PpEngine::srv_submit) and its checkpoint states,
@@ -1426,9 +1429,12 @@ struct FE {
     int idle_victim(int s, const std::vector<int>& protect, bool any_region = false) const {
         int v = -1;
         auto rank = [&](int i) { return sl[i].conv ? rank_of(*sl[i].conv) : kve::Rank{0}; };
+        const double now = now_ms();
+        auto retained = [&](int i) { return sl[i].retain_until > now; };
         for (int i = 0; i < (int)sl.size(); i++) {
             if (i == s || (!any_region && !sl[i].cap) || sl[i].active || std::find(protect.begin(), protect.end(), i) != protect.end()) continue;
-            if (v < 0 || kve::goes_first(rank(i), rank(v))) v = i;
+            if (v < 0 || (retained(v) && !retained(i)) ||
+                (retained(v) == retained(i) && kve::goes_first(rank(i), rank(v)))) v = i;
         }
         return v;
     }
@@ -1606,7 +1612,7 @@ struct FE {
         std::vector<char> now1(sl.size(), 0);
         std::vector<kve::IdleSlot> idle;
         for (int i = 0; i < (int)sl.size(); i++)
-            if (idle_slot(sl[i])) {
+            if (idle_slot(sl[i]) && (pressure || sl[i].retain_until <= t)) {
                 kve::IdleSlot x{i, sl[i].cap, (t - sl[i].idle_ms) / 1000.0, rank_of(*sl[i].conv), !fixed && sl[i].base >= act_hi};
                 now1[i] = x.idle_s < T && kve::at_once(x, pressure, Tabove, above_min, np);
                 idle.push_back(x);
@@ -3746,7 +3752,7 @@ static void pp_finish(FE* e, FE::Pf& pf) {
 // band take); *thr: the threshold it was judged by. pp_step and qe_prefill_multi_caps decide with it
 static bool pp_may_take(FE* e, const FE::Pf& pf, long long* thr_out) {
     const PpHy& h = *e->pph;
-    if (h.st != 0 || h.thr < 0) return false;
+    if (pf.warm_only || h.st != 0 || h.thr < 0) return false;
     const int n = pf.n, i = pf.i;
     const long long thr = pp_thr(e, pf.slot);
     if (n - 1 - i < thr || n - 1 - i < PFM) return false;
@@ -6003,6 +6009,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     Slot& q = e->sl[y];
     if (q.conv != target) q.synced = false;
     q.conv = target;
+    q.retain_until = 0;  // a new prompt replaces the idle lease
     target->slot = y;
     q.dirty = false;
     q.bhist = -1;
@@ -6181,6 +6188,24 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     return e->batch_api ? y : 0;
 }
 
+// Optional native warmup capability: the committed penultimate prefix is
+// exactly the state required by best() on the subsequent real request.
+// Pipeline mode B and unbatched legacy prefill keep protocol-only warmup.
+int qe_prefill_only_supported(void* p) {
+    FE* e = (FE*)p;
+    return e->batch_api && !e->ppb && env_int("FLASH_PFB", 1) != 0;
+}
+int qe_set_prefill_only(void* p, int slot) {
+    FE* e = (FE*)p;
+    FE::Pf* pf = e->pf_of(slot);
+    if (!qe_prefill_only_supported(p) || !pf || pf->img_n || !pf->r3.empty() ||
+        pf->i != pf->reused || pf->i > pf->n - 1) return 0;
+    pf->warm_only = true;
+    // Keep the full prompt in pf.ids: the known token at n-1 is the MTP
+    // input for the preceding row. Never substitute a sampled token there.
+    return 1;
+}
+
 static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     const int kind = ck_kind(e, pf, pos);
     // a conversation keeps one prompt-end state, its latest: the older one goes before the new one is written (with a
@@ -6250,6 +6275,7 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
         if (r >= 0) return r;
     }
     const int n = pf.n;
+    const int target = pf.target();
     const int* ids = pf.ids.data();
     const int* dids = pf.dev.empty() ? ids : pf.dev.data();  // what the devices embed (image rows: table rows)
     const int* r3 = pf.r3.empty() ? nullptr : pf.r3.data();
@@ -6266,11 +6292,11 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
     // [q4-d3-nan-rev L4] bounded by the prompt's own end too (prefill_batch's CHECK counts the same position)
     const int B = pfb ? (big ? pf_batch_all(e->W, (long long)e->sl[pslot].base * e->period + n) : e->W[0]->pf_batch_base()) : 0;
     int done_tok = 0;
-    while (pf.i < n && done_tok < budget) {
+    while (pf.i < target && done_tok < budget) {
         const int i = pf.i;
         int m;
-        if (pfb) m = e->W[0]->pf_batch_rows(n - i, B);  // nominal batch B - PFM; a tail of <= PFM rows joins the last one
-        else m = std::min(PFM, n - i);
+        if (pfb) m = e->W[0]->pf_batch_rows(target - i, B);  // nominal batch B - PFM; a tail of <= PFM rows joins the last one
+        else m = std::min(PFM, target - i);
         while (!pf.cks.empty() && pf.cks.front() <= i) pf.cks.erase(pf.cks.begin());
         if (!pf.cks.empty() && pf.cks.front() < i + m) m = pf.cks.front() - i;  // a batch ends at the next checkpoint
         for (int j = 0; j < m; j++) hist.push_back(ids[i + j]);
@@ -6282,9 +6308,9 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
         const bf16* rws = pfb && e->ra && flash_ng::RowsAhead::enabled() ? (const bf16*)e->ra->take((int)hist.size() - m, m, hist) : nullptr;
         if (rws) {
             const bool pin = e->ra->host_pinned(rws);
-            if (!lastb) {  // the next batch as this loop would cut it (same budget; another one is checked by take)
+            if (i + m < target) {  // the next batch as this loop would cut it
                 const int i2 = i + m;
-                int m2 = e->W[0]->pf_batch_rows(n - i2, B);
+                int m2 = e->W[0]->pf_batch_rows(target - i2, B);
                 for (int c : pf.cks) if (c > i2) { if (c < i2 + m2) m2 = c - i2; break; }
                 const int h2 = (int)hist.size(), s0 = std::max(0, h2 - 2);  // (window: hist's last 2 + the next batch's prompt tokens)
                 std::vector<int> win(hist.begin() + s0, hist.end());
@@ -6371,7 +6397,7 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
             pf.cks.erase(pf.cks.begin());
         }
     }
-    return pf.i >= n ? 1 : 0;
+    return pf.i >= target ? 1 : 0;
 }
 int qe_prefill_more(void* p, int budget) { return qe_prefill_more_slot(p, -1, budget); }  // the newest prompt
 
@@ -6426,6 +6452,10 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
     static const bool on = env_int("FLASH_PF_MULTI", 1) != 0;
     static const bool pfb = !(env_int("FLASH_PFB", 1) == 0);
     if (!on || !pfb || !e->batch_api || nslots < 2) return 0;
+    // Warmup stops one row earlier than ordinary multi-prefill; run it in the
+    // chunked single-prompt path so no batch can sample its final row.
+    for (int i = 0; i < nslots; ++i)
+        if (FE::Pf* pf = e->pf_of(slots[i]); pf && pf->warm_only) return 0;
     if (e->pph)  // a prompt the pipeline has or would take: one by one (qe_prefill_more_slot picks)
         for (int i = 0; i < nslots; i++)  // (pf2c2 review L3: "would take" by pp_step's own checks, the band take aside)
             if (FE::Pf* pf = e->pf_of(slots[i])) {
@@ -6588,19 +6618,20 @@ static void spec_start(FE* e, int nxt, const std::vector<int>& first_drafts, con
 }
 
 // Prompt start, phase 3: the first token (and the drafts of the first step)
-int qe_start_finish_slot(void* p, int slot) {
+static int finish_prefill(void* p, int slot, bool warm_only) {
     FE* e = (FE*)p;
     FE::Pf* pp = e->pf_of(slot);
-    if (!pp) return -1;
+    if (!pp || pp->warm_only != warm_only) return -1;
     auto& pf = *pp;
-    if (pf.i < pf.n) qe_prefill_more_slot(p, slot, 1 << 30);
+    if (pf.i < pf.target()) qe_prefill_more_slot(p, slot, 1 << 30);
+    if (warm_only && pf.i != pf.target()) return -1;
     if (e->cs != pf.slot) e->bind(pf.slot);
     const int n = pf.n;
     bool nf;
     if (e->ppb) {
         nf = pf.pp_nf;  // (the stages' last launches belong to other slots by now)
     } else {
-        e->each([&](Worker* w) { w->nf_check("prefill", n); }, "nf_check");
+        e->each([&](Worker* w) { w->nf_check("prefill", warm_only ? pf.i : n); }, "nf_check");
         nf = e->take_nf() != 0;
     }
     {  // [q4-archive-nan] test only, off: FLASH_ARCHIVE_FAULT_TEST=n fails the n-th prompt resumed from the archive as if
@@ -6627,6 +6658,26 @@ int qe_start_finish_slot(void* p, int slot) {
         for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
             if (&*it == pp) { e->pfs.erase(it); break; }
         return -2;
+    }
+    if (warm_only) {
+        Slot& q = e->S();
+        // No spec_start, no generated pending token, and no decode step.
+        // The committed row state (including MTP KV and DFlash taps) stays
+        // eligible for the normal exact-token/steering cache lookup.
+        q.pending = -1;
+        q.ck = -1;
+        q.remain = -1;
+        q.lk_stale = true;
+        q.bhist = -1;
+        q.dr_h = -1;
+        q.synced = false;
+        e->last_pf_slot = pf.slot;
+        e->last_reused = pf.reused;
+        e->last_copied = pf.copied;
+        e->last_from_archive = pf.from_archive;
+        for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
+            if (&*it == pp) { e->pfs.erase(it); break; }
+        return 1;
     }
     if (pf.multi_end && e->k > 0) {  // the MTP chain continues from its prompt end (kept per slot by the shared batch)
         e->job = [&](int r) { e->W[r]->rmin_load(pf.slot); };
@@ -6674,6 +6725,8 @@ int qe_start_finish_slot(void* p, int slot) {
     if (!e->ppb) e->reclaim_idle();
     return nxt;
 }
+int qe_start_finish_slot(void* p, int slot) { return finish_prefill(p, slot, false); }
+int qe_finish_prefill_only(void* p, int slot) { return finish_prefill(p, slot, true); }
 int qe_start_finish(void* p) { return qe_start_finish_slot(p, -1); }
 int qe_num_prefills(void* p) { return (int)((FE*)p)->pfs.size(); }
 int qe_prefill_pos(void* p, int slot) { FE* e = (FE*)p; const FE::Pf* x = e->pf_of(slot); return x ? x->i : -1; }
@@ -7776,6 +7829,38 @@ static void release_impl(void* p, int slot, bool discard) {
 
 void qe_release(void* p, int slot) { release_impl(p, slot, false); }
 void qe_discard_reply(void* p, int slot) { release_impl(p, slot, true); }
+
+// Soft idle leases are best-effort cache retention, not exclusive GPU seats.
+// Never lease more than half the pool's regions or half its slots, and
+// prefer evicting an unleased idle slot. Real requests may always break a
+// lease; it must never cause NO_ROOM or delay a paused/parked sequence.
+int qe_retain_slot(void* p, int slot, int ttl_ms) {
+    FE* e = (FE*)p;
+    if (!e->batch_api || slot < 0 || slot >= (int)e->sl.size() || ttl_ms <= 0) return 0;
+    Slot& q = e->sl[slot];
+    if (!q.conv || q.active || q.paused || q.fault || !q.cap || q.hist.empty()) return 0;
+    const double now = FE::now_ms();
+    int count = 0;
+    long long periods = q.cap;
+    for (int i = 0; i < (int)e->sl.size(); ++i) {
+        const Slot& other = e->sl[i];
+        if (i == slot || other.active || !other.conv || other.retain_until <= now) continue;
+        ++count;
+        periods += other.cap;
+    }
+    if (count >= std::max(1, (int)e->sl.size() / 2) ||
+        periods > std::max(1, e->np / 2)) return 0;
+    q.retain_until = now + std::min(ttl_ms, 60000);
+    return 1;
+}
+int qe_retained_slots(void* p) {
+    FE* e = (FE*)p;
+    const double now = FE::now_ms();
+    int count = 0;
+    for (const Slot& q : e->sl)
+        count += q.conv && !q.active && !q.paused && q.retain_until > now;
+    return count;
+}
 
 // ---- [qfn-ttft-park] park / unpark (the 27B's [q27-park-c] design): a reply beyond the decode seats gets its first token
 // from a prompt seat and is parked: its host fields and each card's per-slot rows (speculative state with the drafts,

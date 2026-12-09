@@ -20,11 +20,26 @@ lanes are FIFO, and distinct lanes may run concurrently (16 active and
 32 named lanes, bounded queued frames and response history).
 Browser Origin headers are rejected; the native CLI does not send them.
 
-generate:false is a non-generating protocol warmup: validate and retain the
-input for continuation, return an empty completed response with zero sampled
-tokens. It is not yet GPU prefill-only warmup. Normal inference reuses the
-existing exact-token KV cache; the transport does not pin GPU slots or change
-native cache identity. Tool validation and persistent cache configuration are unchanged.
+generate:false invokes GPU prefill-only on supported Flash/Qwen text engines.
+The same native chunked scheduler computes the prompt through its penultimate
+row, preserving the actual next input token for MTP KV fill. No speculative
+initialisation or decode occurs, no output token is accepted, and no fake
+assistant turn is added. Existing intermediate prefill kernels can compute
+unused greedy candidates; the warmup does not use them. The next request
+must still pass exact token and steering-key validation. Unsupported native
+libraries, mode-B pipeline, non-batched prefill, multimodal requests or
+cache_prompt=false use protocol-only warmup. Set QE_CODEX_GPU_WARMUP=0 to
+disable native warmup.
+
+Completed WebSocket requests receive a best-effort idle slot lease
+(QE_CODEX_SLOT_TTL_MS=10000, 0 disables, maximum 60000). A lease does not
+make a cache entry exclusive or reserve an active decode seat. Unleased idle
+slots are preferred for eviction; memory pressure and actual admission
+can revoke any lease. Native retention is bounded to half the slots and
+half the current pool periods. Hybrid pools can include host-resident rows;
+no extra GPU memory is allocated. Normal cache identity and persistence
+rules apply; rebuilding an incompatible native fingerprint may require a
+cold prefill. Tool validation and persistent cache configuration are unchanged.
 Automatic tool-turn summaries report the validated actions immediately,
 without a blocking auxiliary inference. Stored turns may receive a separate
 bounded idle-time model-generated summary at /v1/codex/summaries/{response_id},

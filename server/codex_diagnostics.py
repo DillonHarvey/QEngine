@@ -43,6 +43,9 @@ COUNTERS = (
     "websocket_connections", "websocket_active_connections", "websocket_requests",
     "websocket_continuations", "websocket_warmups", "websocket_wire_bytes", "websocket_errors",
     "summary_jobs_queued", "summary_jobs_completed", "summary_jobs_dropped", "summary_tool_fast_path",
+    "websocket_gpu_warmups", "websocket_warmup_rows", "websocket_warmup_cached",
+    "websocket_warmup_computed", "websocket_gpu_warmup_errors", "websocket_protocol_only_warmups",
+    "kv_retention_grants", "kv_retention_refused",
 )
 
 

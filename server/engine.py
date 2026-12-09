@@ -63,6 +63,11 @@ SIGS = {
     "qe_prefill_pass_bound": (c_int, [c_void_p]),
     "qe_prefill_chunk": (c_int, [c_void_p]),  # gpt-oss: rows of one engine prefill pass (pfidle L1)
     "qe_start_finish_slot": (c_int, [c_void_p, c_int]),
+    "qe_prefill_only_supported": (c_int, [c_void_p]),
+    "qe_set_prefill_only": (c_int, [c_void_p, c_int]),
+    "qe_finish_prefill_only": (c_int, [c_void_p, c_int]),
+    "qe_retain_slot": (c_int, [c_void_p, c_int, c_int]),
+    "qe_retained_slots": (c_int, [c_void_p]),
     "qe_num_prefills": (c_int, [c_void_p]),
     "qe_prefill_pos": (c_int, [c_void_p, c_int]),
     "qe_prefill_piped": (c_int, [c_void_p, c_int]),
@@ -462,6 +467,27 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             return None
         return [s for s, d in zip(slots, done) if d]
 
+    def can_prefill_only(self):
+        names = ("qe_prefill_only_supported", "qe_set_prefill_only", "qe_finish_prefill_only")
+        return self.caps["chunked"] and all(name in self.fns for name in names) and bool(
+            self.lib.qe_prefill_only_supported(self.h))
+
+    def mark_prefill_only(self, slot):
+        if not self.can_prefill_only() or not self.lib.qe_set_prefill_only(self.h, int(slot)):
+            raise RuntimeError("native prefill-only operation unavailable for this prompt")
+
+    def finish_prefill_only(self, slot):
+        status = self.lib.qe_finish_prefill_only(self.h, int(slot))
+        self._mm_keep = None
+        if status != 1:
+            fault = self.slot_fault(slot) if status == -2 and "qe_slot_fault" in self.fns else None
+            raise SequenceFault(fault or "native prefill-only operation failed")
+        return self.lib.qe_last_reused(self.h), int(slot)
+
+    def retain_slot(self, slot, ttl_ms):
+        return ("qe_retain_slot" in self.fns and ttl_ms > 0
+                and bool(self.lib.qe_retain_slot(self.h, int(slot), int(ttl_ms))))
+
     def start_finish(self, slot=None):
         """First token; (tok, reused, slot) like start()."""
         if not self.caps["chunked"]:
@@ -752,7 +778,8 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 "archives": {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
                              "pinned_bytes": a[4], "pinned_used": a[5]},
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},
-                "paused": c[5]}
+                "paused": c[5],
+                "retained_slots": L.qe_retained_slots(h) if "qe_retained_slots" in self.fns else 0}
 
     # ------------------------------------------------------------------ stop sequences
     def watch_stops(self, slot, on=True):

@@ -137,3 +137,7 @@ Added a native single-server Responses WebSocket endpoint and default-on capabil
 ### WebSocket replicas and summary scheduling
 
 Implemented native replica WebSocket relays, capability intersection, sticky socket ownership, in-flight load accounting, disconnect cleanup and replay errors. Automatic tool-turn summaries now take an immediate validated action-summary path; stored turns can receive bounded idle-time enrichment. Final and explicitly detailed summaries remain protocol-complete. Ephemeral turns are not retained for enrichment. Added CPU and real-socket tests; live GPU benchmarking remains required.
+
+### Native warmup and short-lived idle slot retention
+
+Added optional Flash/Qwen C API operations to prefill through the penultimate input row, preserve MTP KV and DFlash taps, run the normal prefill fault guard, and release without speculative initialisation or decode. Wired the operation through the ordinary scheduler and WebSocket warmup response, with honest native versus protocol-only counters. Added pressure-revocable 10-second idle leases with bounded capacity. Unsupported old libraries, mode-B pipeline and image prompts fall back to protocol-only warmup. No cache namespace or persisted schema is manually changed. Native SM86 compilation, real GPU parity, cache-reuse and timing validation remain outstanding until tested.

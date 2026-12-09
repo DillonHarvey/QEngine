@@ -2756,6 +2756,10 @@ class Generator:
                         try:
                             cur.finish_start()
                             tr("finish_start", tf, len(cur.ids), 0, cur)
+                            if cur.finished:  # a native prefill-only request has no decode phase
+                                prefills.remove(cur)
+                                bg_done = False
+                                continue
                             # [q27-park-c] beyond the decode seats while others wait for a prompt seat: park after the
                             # first token (the waiting moves behind it, as the reply would wait for the seat anyway)
                             # ([qfn-ttft-park] only beyond the seats: while every open request fits one, nobody waits
@@ -3034,6 +3038,14 @@ class Job:
         e.set_steering(*p.get("steering_sel", STEER_DEFAULT))  # this request's steering (keys the cached prefixes)
         self.slot = e.start_begin(self.ids, g.args.mtp_k, self.affinity, g.system_end(self.ids),
                                   getattr(self.ids, "mm", None))
+        if p.get("prefill_only"):
+            e.mark_prefill_only(self.slot)
+            # Legacy prefill kernels may compute intermediate greedy candidates;
+            # none is accepted, published, or used in the warm prefix.
+            e.set_sampling(0.0, 1.0, 1, 0.0, 0)
+            self.pf0 = max(e.prefill_pos(self.slot), 0)
+            self.prefill_rows = max(0, len(self.ids) - 1)
+            return
         flag = getattr(self.cancelled, "flag", None)
         if flag is not None and hasattr(e, "set_abort_flag"):  # [srv-disconnect] DSV4: the cancel stops a prefill inside its call
             e.set_abort_flag(self.slot, flag)
@@ -3208,6 +3220,26 @@ class Job:
     def finish_start(self):
         """The prompt is prefilled: first token, then this job decodes with the others."""
         g, e = self.gen, self.gen.engine
+        if self.p.get("prefill_only"):
+            if self.cancelled() or g.stopping:
+                raise Cancelled("cancelled during native warmup")
+            self.reused, self.slot = e.finish_prefill_only(self.slot)
+            self.reused = min(self.reused, self.prefill_rows)
+            self.copied = e.last_copied()
+            self.src = "archive" if e.last_from_archive() else ("other slot" if self.copied else "")
+            self.t1 = time.time()
+            self.stats = {"prompt_tokens": self.prefill_rows, "cached_tokens": self.reused,
+                          "completion_tokens": 0, "finish": "prefill_only", "slot": self.slot,
+                          "cache_src": self.src, "prefill_s": self.t1 - self.t0, "decode_s": 0.0,
+                          "queue_s": max(0.0, self.t0 - self.t_enq)}
+            g.metrics.prefill_done(self)
+            g.metrics.finished(self)
+            e.release(self.slot)
+            self.retain_idle()
+            self.finished = True
+            g.cur_slot = -1
+            self.done.set()
+            return
         first, self.reused, self.slot = e.start_finish(self.slot)
         self.ds0 = g.dstats.read(self.slot)  # draft counters of the slot (engine_stats: the per-request stats line)
         # max_tokens in the engine: an MTP step accepting drafts past it would leave tokens in the
@@ -3714,6 +3746,19 @@ class Job:
                 self.tcb is None and
                 not getattr(self.ids, "mm", None) and not (getattr(self, "tc", None) is not None and self.tc.active()))  # (forced close in flight)
 
+    def retain_idle(self):
+        ttl = self.p.get("retain_kv_ms", 0)
+        retain = getattr(self.gen.engine, "retain_slot", None)
+        if not ttl or retain is None:
+            return
+        try:
+            granted = retain(self.slot, ttl)
+            metrics = getattr(self.gen, "codex_metrics", None)
+            if metrics is not None:
+                metrics.add(kv_retention_grants=int(granted), kv_retention_refused=int(not granted))
+        except Exception as ex:
+            print(f"Codex KV retention skipped: {type(ex).__name__}", flush=True)
+
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
         if not self.finished and (self.cancelled() or self.gen.stopping):
@@ -3821,6 +3866,8 @@ class Job:
                 self.gen.cur_slot = -1
             else:
                 engine.release(self.slot)
+                if not discard and not self.cancelled() and self.finish == "stop":
+                    self.retain_idle()
             if getattr(self, "client_gone", False):
                 self.gen.cancel_note(self, f"it generated ({getattr(self, 'n', 0)} tokens out)")
             if keep_out is not None:
@@ -4612,6 +4659,9 @@ def build_app(gen: Generator, args):
 
     from codex_websocket import websocket_enabled
     catalog["supports_websockets"] = websocket_enabled()
+    native_prefill = bool(catalog["supports_websockets"] and env_int("QE_CODEX_GPU_WARMUP", 1)
+                          and getattr(gen.engine, "can_prefill_only", lambda: False)())
+    catalog["supports_prefill_only"] = native_prefill
 
     if (sys.platform == "win32" and gen.effort_rules.name.startswith("qwen")
             and getattr(args, "port", None) and not getattr(args, "uds", None)):
@@ -4643,6 +4693,8 @@ def build_app(gen: Generator, args):
         t_in = time.time()  # [ink-srv-gap] QE_REQ_PROF=1: one line of server-side stamps per streamed request
         body = await req.json()
         t_json = time.time()
+        warm_only = getattr(req, "qe_codex_prefill_only", False)
+        auxiliary = getattr(req, "qe_codex_auxiliary", False)
         bad = request_shape_error(body)
         if bad:
             return JSONResponse({"error": {"message": bad[1], "type": "invalid_request_error", "param": bad[0]}},
@@ -4692,7 +4744,8 @@ def build_app(gen: Generator, args):
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
         try:
-            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
+            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"),
+                                  track=not (warm_only or auxiliary),
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None,
                                   codex_prefix=getattr(req, "qe_codex_initial_prefix", False))
         except InputError as ex:
@@ -4727,6 +4780,22 @@ def build_app(gen: Generator, args):
                   "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty"),
                   "thinking": reply_thinking(gen, ids, kw),
                   "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(tools)}
+        if getattr(req, "qe_codex_retain_kv", False) and params["cache_prompt"]:
+            params["retain_kv_ms"] = max(0, min(60000, env_int("QE_CODEX_SLOT_TTL_MS", 10000)))
+        if warm_only:
+            if not native_prefill or not params["cache_prompt"] or getattr(ids, "mm", None) or len(ids) < 2:
+                return {"qe_prefill_only": False}
+            params["prefill_only"] = True
+            params["codex_response"] = True
+            params["grammar"] = None
+            bridge = stream_bridge(gen, ids, params, aff, req)
+            try:
+                async for item in bridge:
+                    if isinstance(item, dict):
+                        return dict(item, qe_prefill_only=True)
+                raise SequenceFault("native warmup ended without statistics")
+            finally:
+                await bridge.aclose()
         if code_exec and grammar is None and not no_calls and getattr(gen, "code_mode_grammar", False):
             from qwen_code_constraint import CodeModeMatcher
             matcher = CodeModeMatcher(gen.tok, gen.eos, tools, code_exec, tchoice,
@@ -5091,7 +5160,8 @@ def build_app(gen: Generator, args):
 
     install_responses(app, chat, model_name, getattr(args, 'disk_cache', None),
                       models={m["slug"] for m in catalog["models"]}, diagnostics=getattr(gen, "codex_metrics", None),
-                      model_aliases=model_aliases, resolve_effort=codex_response_effort)
+                      model_aliases=model_aliases, resolve_effort=codex_response_effort,
+                      native_prefill=native_prefill)
     return app
 
 

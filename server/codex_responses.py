@@ -318,7 +318,7 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
         return None
 
 def install_responses(app, chat, model_name, cache_dir=None, models=None, diagnostics=None,
-                      *, model_aliases=None, default_effort=None, resolve_effort=None):
+                      *, model_aliases=None, default_effort=None, resolve_effort=None, native_prefill=False):
     from codex_models import route_model
     aliases = model_aliases or {}
     from codex_diagnostics import CodexDiagnostics, ResponseLifetime
@@ -580,6 +580,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
+            qe_codex_prefill_only = native_events and body.get("generate") is False
+            qe_codex_retain_kv = native_events
             qe_codex_greeting = greeting
             qe_code_mode_exec = registry.code_mode_exec
             qe_code_mode_shell = registry.code_mode_shell
@@ -611,12 +613,28 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 "metadata": body.get("metadata") or {}, "reasoning": body.get("reasoning"), "usage": None,
                 "max_output_tokens": body.get("max_output_tokens"), "temperature": body.get("temperature"), "top_p": body.get("top_p") }
         if native_events and body.get("generate") is False:
-            # Protocol prewarm: validate and retain the request without sampling a
-            # token or appending a fake assistant turn. Actual GPU prefill-only
-            # admission needs a separate native engine operation.
+            # Same translated prompt and normal chunked scheduler; supported
+            # native engines commit the penultimate row without decoding.
+            rows = cached = 0
+            if native_prefill:
+                result = await generate()
+                if isinstance(result, JSONResponse):
+                    metrics.add(websocket_gpu_warmup_errors=1)
+                    return result
+                if not isinstance(result, dict):
+                    metrics.add(websocket_gpu_warmup_errors=1)
+                    return JSONResponse({"error": {"message": "invalid native warmup result",
+                                                   "type": "server_error"}}, status_code=502)
+                if result.get("qe_prefill_only"):
+                    rows = result["prompt_tokens"]
+                    cached = min(rows, result["cached_tokens"])
+                    metrics.add(websocket_gpu_warmups=1, websocket_warmup_rows=rows,
+                                websocket_warmup_cached=cached, websocket_warmup_computed=rows-cached)
+            if not rows:
+                metrics.add(websocket_protocol_only_warmups=1)
             response = dict(base, status="completed",
-                            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                                   "input_tokens_details": {"cached_tokens": 0},
+                            usage={"input_tokens": rows, "output_tokens": 0, "total_tokens": rows,
+                                   "input_tokens_details": {"cached_tokens": cached},
                                    "output_tokens_details": {"reasoning_tokens": 0}})
             save(body, translated, response, None, context, req)
             async def warmed():
