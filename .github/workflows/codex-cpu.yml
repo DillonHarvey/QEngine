@@ -27,6 +27,7 @@ jobs:
       - run: python tests/test_codex_prompt_prefix.py -v
       - run: python tests/test_codex_benchmark_workload.py -v
       - run: python tests/codex_benchmark_workload.py --help
+      - run: python tests/codex_benchmark_cli.py --help
       - run: python tests/test_codex_models.py -v
       - run: python tests/test_codex_tool_protocol.py -v
       - run: python tests/test_codex_completion.py -v
@@ -109,6 +110,7 @@ jobs:
       - run: python tests/codex_cli_smoke.py --nested --capture codex-nested-shapes.json
       - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
       - run: python tests/codex_cli_smoke.py --websocket
+      - run: python tests/test_codex_benchmark_cli.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

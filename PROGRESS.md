@@ -164,3 +164,7 @@ Stored background enrichment waits for a quiet foreground interval and is cancel
 ### Real-inference workload and concurrency benchmark
 
 Added tests/codex_benchmark_workload.py and docs/codex-performance.md. Default suite runs 50 consecutive fixture calls per transport plus the 1/4/8/16-agent matrix. Uses persistent HTTP full replay, WebSocket full replay and WebSocket delta, validates exact step/receipt and call IDs, retains no real command execution, and reports warm continuation latency separately from initial priming. Reports include physical and logical token accounting, latency percentiles, wire bytes, summary costs, sampled peaks and native cache eviction deltas. CPU regression exercises the client over real network sockets with scripted inference. The live model workload, heavy-load eviction and actual CLI agent throughput still need measurement on the user's server.
+
+### Real Codex sustained workload
+
+Added a separate real-CLI benchmark with one isolated profile and private MCP challenge per agent. Each challenge step verifies the preceding receipt, and the disposable Codex rollout verifies distinct replay identities for every accepted result. This complements the deterministic direct Responses workload; it measures native host and client execution and is explicitly not a parent/child subagent benchmark. Added pinned CLI interoperability coverage on both OSs; full 50-step live-model and concurrent hardware runs are outstanding.
