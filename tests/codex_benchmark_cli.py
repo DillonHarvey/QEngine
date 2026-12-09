@@ -84,8 +84,8 @@ def run_cli_agent(base,catalog,codex,transport,agent,turns,tag,args,root,barrier
              "Use exactly one fixture call per JavaScript cell, print its complete result with text(), and wait for the next model turn. Never loop or batch fixture calls.\n",
             encoding="utf-8")
         selected=dict(catalog,supports_websockets=transport=="ws")
-        model,_=install_profile(selected,home,base)
-        model=args.model or model
+        primary,_=install_profile(selected,home,base)
+        model=args.model or primary["slug"]
         prompt=(f"Read exactly {turns} records in order using the QEngine benchmark MCP read_step tool. "
                 f"Start at step 1 with receipt {receipts[0]}. Discover the fixture if needed. "
                 "Call it exactly once per model response/JavaScript cell; print the complete tool result using text(). "
