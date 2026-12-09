@@ -149,7 +149,8 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(res2.status_code, 200)
             self.assertIn("event: response.completed", res2.text)
             self.assertEqual(seen[-1]["messages"][-1]["tool_call_id"], "call_m")
-            self.assertEqual(seen[-1]["messages"][-1]["_qe_codex_result_position"], 1)
+            self.assertEqual(seen[-1]["messages"][-1]["content"], "Result for parallel call 1:\nok")
+            self.assertNotIn("_qe_codex_result_position", seen[-1]["messages"][-1])
 
     def test_client_discovery_emits_native_call(self):
         async def chat(req):

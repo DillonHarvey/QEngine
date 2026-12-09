@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from codex_code_mode import normalize_code_mode_calls
-from codex_responses import install_responses, translate
+from codex_responses import install_responses, model_messages, translate
 from codex_tool_protocol import ToolRegistry, json_arguments, wire_name
 
 
@@ -215,6 +215,13 @@ class NativeProtocolTests(unittest.TestCase):
         results = [m for m in out["messages"] if m["role"] == "tool"]
         self.assertEqual([m["_qe_codex_result_position"] for m in results], [2, 1])
         self.assertEqual([m["content"] for m in results], ["B", "A"])
+        rendered = model_messages(results)
+        self.assertEqual([m["content"] for m in rendered], ["Result for parallel call 2:\nB", "Result for parallel call 1:\nA"])
+        self.assertEqual(model_messages(rendered), rendered)
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        mixed = dict(results[0], content=[image])
+        self.assertEqual(model_messages([mixed])[0]["content"], [{"type": "text", "text": "Result for parallel call 2:\n"}, image])
+        self.assertEqual(mixed["content"], [image])
         self.assertNotIn("SENTINEL", json.dumps(out["messages"]))
         self.assertEqual(out["reasoning_effort"], "low")
         with self.assertRaisesRegex(ValueError, "raw string input"):

@@ -170,9 +170,6 @@
             {{- '<|im_start|>user' }}
         {%- endif %}
         {{- '\n<tool_response>\n' }}
-        {%- if message._qe_codex_result_position is defined %}
-            {{- 'Result for parallel call ' ~ message._qe_codex_result_position ~ ':\n' }}
-        {%- endif %}
         {{- content }}
         {{- '\n</tool_response>' }}
         {%- if not loop.last and loop.nextitem.role != "tool" %}
