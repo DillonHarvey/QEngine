@@ -123,6 +123,35 @@ class NativeProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             direct_registry.validate_call(call("apply_patch", {"input": "\ud800"}))
 
+    def test_native_patch_wire_item_and_replay(self):
+        section = ("### `apply_patch`\nNative file editor.\n\nexec tool declaration:\n"
+                   "```ts\ndeclare const tools: { apply_patch(input: string): Promise<unknown>; };\n```")
+        spec = dict(EXEC, description=EXEC["description"] + "\n\n" + section)
+        raw = '*** Begin Patch\n*** Add File: file.txt\n+雪 😀 C:\\test "json"\n+  \n*** End Patch\n'
+        original = call("run_js", {"input": raw}, "call_patch")
+        seen = []
+        async def chat(req):
+            seen.append(await req.json())
+            return answer(text="done") if len(seen) > 1 else answer([original])
+        app = FastAPI()
+        install_responses(app, chat, "test")
+        with TestClient(app) as client:
+            first = client.post("/v1/responses", json={"tools": [spec], "input": "edit"})
+            self.assertEqual(first.status_code, 200, first.text)
+            item = next(i for i in first.json()["output"] if i["type"] == "custom_tool_call")
+            self.assertEqual(item["call_id"], "call_patch")
+            self.assertEqual(item["input"], patch_source(raw))
+            second = client.post("/v1/responses", json={"tools": [spec], "input": [
+                item, {"type": "custom_tool_call_output", "call_id": "call_patch", "output": "host result"}]})
+            self.assertEqual(second.status_code, 200, second.text)
+            replay = next(c for m in seen[-1]["messages"] for c in (m.get("tool_calls") or []))
+            self.assertEqual(json.loads(replay["function"]["arguments"])["input"], item["input"])
+            metrics = client.get("/v1/codex/diagnostics").json()
+            self.assertEqual(metrics["native_patch_calls"], 1)
+            self.assertEqual(metrics["first_attempt_patch_calls"], 1)
+            self.assertEqual(metrics["bridge_calls"], 0)
+            self.assertEqual(metrics["native_js_calls"], 0)
+
     def test_fallback_rejects_arguments_pragmas_and_ambiguity(self):
         _, reg = self.translate_tools([NS])
         for args in ({"cmd": "ok", "sandbox_permissions": "unknown"}, {"cmd": "ok", "workdir": 3},

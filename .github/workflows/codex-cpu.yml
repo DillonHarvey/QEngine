@@ -117,6 +117,7 @@ jobs:
       - run: python tests/codex_cli_smoke.py --websocket
       - run: python tests/test_codex_benchmark_cli.py
       - run: python tests/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json
+      - run: python tests/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -127,4 +128,5 @@ jobs:
             codex-nested-shapes.json
             codex-wire-shapes.json
             codex-phase1-cpu.json
+            codex-p0-file-edit-cpu.json
           if-no-files-found: warn

@@ -32,7 +32,8 @@ from codex_profile import checked_models, fetch_catalog, install_profile, local_
 VERSION = "0.174.0"
 OLD = b"max_concurrent_threads_per_session = 5"
 NEW = b"max_concurrent_threads_per_session = 15"
-COUNTERS = ("requests", "validated_calls", "native_js_calls", "bridge_calls",
+COUNTERS = ("requests", "validated_calls", "native_js_calls", "native_patch_calls",
+            "first_attempt_patch_calls", "bridge_calls",
             "invalid_tool_attempts", "tool_retries", "nonterminal_response_attempts",
             "nonterminal_response_retries", "failed_responses", "incomplete_responses",
             "stream_failures", "stream_disconnects", "websocket_requests",
@@ -47,20 +48,50 @@ def fixture(tag):
             b"\nmax_depth = 1\n\n[features]\ncode_mode = true\n")
 
 
-def verify_edit(workspace, original, tag, answer):
+def stress_payload(large=False):
+    # LF on disk; CRLF wire preservation is tested independently because the
+    # upstream patch engine owns file line-ending policy.
+    lines = [
+        'const path = "C:\\\\Users\\\\Dillon\\\\file.json";',
+        'const template = ' + chr(96) + chr(36) + '{value}' + chr(96) + ';',
+        '{"key":"quoted \\"value\\"","path":"C:\\\\temp"}',
+        '@"', 'literal "quotes" and \\ backslashes', '"@',
+        "@'", "literal 'quotes'", "'@",
+        chr(96) * 3 + "markdown", "# Unicode 雪 😀 café", chr(96) * 3,
+        "</parameter>", "<function=literal>", "", "  trailing space  ",
+    ]
+    if large:
+        lines += [f"// source line {i:04d} " + "0123456789abcdef" * 8 for i in range(256)]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def stress_patch(large=False):
+    payload = stress_payload(large).decode("utf-8")
+    return ("\n".join(["*** Begin Patch", "*** Update File: qwen.config.toml", "@@",
+                       "-" + OLD.decode(), "+" + NEW.decode(), "*** Add File: payload.txt",
+                       *("+" + line for line in payload[:-1].split("\n")), "*** End Patch"]) + "\n")
+
+
+def verify_edit(workspace, original, tag, answer, payload=None):
     if (workspace / "qwen.config.toml").read_bytes() != original.replace(OLD, NEW, 1):
         raise AssertionError("Target file was not changed exactly as requested")
     if (workspace / "untouched.txt").read_bytes() != b"unrelated file\n":
         raise AssertionError("Unrelated file changed")
+    if payload is not None:
+        path = workspace / "payload.txt"
+        if not path.is_file() or path.read_bytes() != payload:
+            raise AssertionError("Native patch payload file differs byte-for-byte")
     if answer.strip() != "VERIFIED " + tag:
         raise AssertionError("Missing exact readback confirmation")
 
 
-def run_case(base, catalog, codex, transport, effort, timeout, trial):
+def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False, scripted=False):
     from copy import deepcopy
     tag = secrets.token_hex(8)
     original = fixture(tag)
+    payload = stress_payload(large=scripted) if native_patch else None
     record = {"transport": transport, "effort": effort, "trial": trial,
+              "native_patch_case": native_patch, "payload_bytes": len(payload) if payload else 0,
               "passed": False, "shell_executions": 0, "successful_shell_executions": 0}
     started = time.monotonic()
     before = fetch(base, "/codex/diagnostics", timeout=10)
@@ -92,6 +123,12 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial):
             "After verifying it, reply exactly VERIFIED followed by a space and the audit_tag "
             "read from the file. Do not edit anything outside the workspace."
         )
+        if native_patch:
+            prompt += (" Also create payload.txt with the exact UTF-8 contents between the following "
+                       "markers, using LF line endings and preserving all whitespace. Use the advertised "
+                       "native raw patch input for file edits, not shell writes. Read-only shell inspection is allowed. "
+                       "The markers are not file contents.\nPAYLOAD_START\n" +
+                       payload.decode("utf-8") + "PAYLOAD_END\n")
         try:
             run = subprocess.run([codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
                                   "--skip-git-repo-check", "--json", *flags, "-"],
@@ -108,10 +145,39 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial):
             if (run.returncode or not events or events[-1].get("type") != "turn.completed"
                     or any(e.get("type") in ("error", "turn.failed") for e in events) or not answers):
                 raise AssertionError("Codex did not complete a valid turn")
-            verify_edit(workspace, original, tag, answers[-1])
+            verify_edit(workspace, original, tag, answers[-1], payload)
             record["passed"] = True
         except (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError) as ex:
             record["error"] = str(ex) if isinstance(ex, AssertionError) else type(ex).__name__
+        if native_patch:
+            # Inspect only the isolated synthetic transcript. Never persist source or file contents.
+            scripts = []
+            for path in (home / "sessions").rglob("rollout-*.jsonl"):
+                with path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        item = event.get("payload", {})
+                        if event.get("type") == "response_item" and item.get("type") == "custom_tool_call":
+                            scripts.append(item.get("input", ""))
+            prefix = "text(await tools.apply_patch("
+            patches = []
+            for source in scripts:
+                if isinstance(source, str) and source.startswith(prefix) and source.endswith("));"):
+                    try:
+                        patches.append(json.loads(source[len(prefix):-3]))
+                    except ValueError:
+                        pass
+            record["client_received_native_patch"] = bool(patches)
+            record["scripted_wire_payload_exact"] = (patches == [stress_patch(large=True)] if scripted else None)
+            record["file_bytes_exact"] = ((workspace / "qwen.config.toml").is_file()
+                                          and (workspace / "qwen.config.toml").read_bytes() == original.replace(OLD, NEW, 1)
+                                          and (workspace / "payload.txt").is_file()
+                                          and (workspace / "payload.txt").read_bytes() == payload
+                                          and (workspace / "untouched.txt").is_file()
+                                          and (workspace / "untouched.txt").read_bytes() == b"unrelated file\n")
     after = fetch(base, "/codex/diagnostics", timeout=10)
     delta = {k: after.get(k, 0) - before.get(k, 0) for k in COUNTERS}
     record["diagnostics_delta"] = delta
@@ -122,6 +188,21 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial):
             or transport == "ws" and delta["websocket_continuations"] < 1
             or transport == "http" and delta["websocket_requests"] != 0):
         record.update(passed=False, error=record.get("error", "Transport or execution verification failed"))
+    if native_patch:
+        if delta["invalid_tool_attempts"] or delta["tool_retries"]:
+            record.update(passed=False, failure_stage="model_envelope_or_adapter_validation")
+        elif not delta["native_patch_calls"]:
+            record.update(passed=False, failure_stage="native_patch_not_selected_or_unavailable")
+        elif not record.get("client_received_native_patch") or (scripted and not record.get("scripted_wire_payload_exact")):
+            record.update(passed=False, failure_stage="delivery_or_client_replay")
+        elif not record.get("file_bytes_exact"):
+            record.update(passed=False, failure_stage="host_patch_execution_or_model_patch_content")
+        elif delta["first_attempt_patch_calls"] != delta["native_patch_calls"] or delta["bridge_calls"]:
+            record.update(passed=False, failure_stage="non_native_or_retried_edit")
+        elif not record["passed"]:
+            record["failure_stage"] = "readback_or_turn_completion"
+        if scripted and record.get("failure_stage") == "host_patch_execution_or_model_patch_content":
+            record["failure_stage"] = "host_patch_execution"
     # An efficiency goal is reported separately from correctness.
     record["within_shell_target"] = record["shell_executions"] <= 8
     record["elapsed_s"] = round(time.monotonic() - started, 3)
@@ -129,7 +210,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial):
 
 
 @contextmanager
-def scripted_server():
+def scripted_server(native_patch=False):
     """Exercise recovery and actual host tools, not real model inference."""
     from codex_models import model_catalog
     from codex_responses import install_responses
@@ -160,6 +241,32 @@ def scripted_server():
             if not match:
                 raise AssertionError("Actual host edit or readback failed")
             return stream({"content": "VERIFIED " + match[1], "phase": "final_answer"}, "stop")
+        if native_patch:
+            previous = [c for m in body["messages"] for c in (m.get("tool_calls") or [])
+                        if c["id"] == "call_p0_patch"]
+            name = getattr(req, "qe_code_mode_exec", None)
+            if not name:
+                raise AssertionError("Missing native Code Mode tool")
+            if not previous:
+                call = {"index": 0, "id": "call_p0_patch", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps({"input": stress_patch(large=True)})}}
+                return stream({"tool_calls": [call]}, "tool_calls")
+            source = json.loads(previous[-1]["function"]["arguments"])["input"]
+            prefix = "text(await tools.apply_patch("
+            if not (source.startswith(prefix) and source.endswith("));")
+                    and json.loads(source[len(prefix):-3]) == stress_patch(large=True)):
+                raise AssertionError("Raw patch changed on client replay")
+            if not any(m.get("role") == "tool" and m.get("tool_call_id") == "call_p0_patch" for m in body["messages"]):
+                raise AssertionError("Missing real host patch result")
+            # Only read, never write, via the shell. The real host must perform all edits.
+            code = ("from pathlib import Path; import re; v=Path('qwen.config.toml').read_bytes(); "
+                    "assert b'max_concurrent_threads_per_session = 15' in v; "
+                    "print('QE_EDIT_VERIFIED '+re.search(b'audit_tag = .([0-9a-f]{16})',v)[1].decode())")
+            command = 'python -c "' + code + '"'
+            source = "text(await tools.exec_command(" + json.dumps({"cmd": command}) + "));"
+            call = {"index": 0, "id": "call_phase1_edit", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps({"input": source})}}
+            return stream({"tool_calls": [call]}, "tool_calls")
         if any(m.get("role") == "developer" and "previous generation did not provide a valid continuation" in
                str(m.get("content", "")).lower() for m in body["messages"]):
             name = getattr(req, "qe_code_mode_exec", None)
@@ -217,8 +324,11 @@ def execute(args, base, codex, report):
         raise RuntimeError("Running server does not advertise WebSocket support")
     for trial in range(1, args.trials + 1):
         for transport in transports:
-            row = run_case(base, catalog, codex, transport, args.effort, args.timeout, trial)
-            if args.scripted and row["diagnostics_delta"]["nonterminal_response_retries"] != 1:
+            row = run_case(base, catalog, codex, transport, args.effort, args.timeout, trial,
+                           args.native_patch, args.scripted)
+            if args.scripted and args.native_patch and row["diagnostics_delta"]["native_patch_calls"] != 1:
+                row.update(passed=False, error="Expected exactly one native patch")
+            if args.scripted and not args.native_patch and row["diagnostics_delta"]["nonterminal_response_retries"] != 1:
                 row.update(passed=False, error="Scripted nonterminal recovery was not observed")
             report["cases"].append(row)
             args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -235,6 +345,7 @@ def main():
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--scripted", action="store_true", help="CPU fixture with real client, not a GPU test")
+    p.add_argument("--native-patch", action="store_true", help="P0 lossless native host edit and payload stress")
     args = p.parse_args()
     codex = shutil.which(args.codex)
     if not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900:
@@ -247,7 +358,7 @@ def main():
               "codex_version": version, "passed": False, "cases": []}
     try:
         if args.scripted:
-            with scripted_server() as base:
+            with scripted_server(native_patch=args.native_patch) as base:
                 execute(args, base, codex, report)
         else:
             execute(args, args.base, codex, report)
