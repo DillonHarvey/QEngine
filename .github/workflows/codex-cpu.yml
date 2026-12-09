@@ -121,6 +121,9 @@ jobs:
       - name: Native patch acceptance (independent of legacy shell-edit fixture)
         if: ${{ !cancelled() }}
         run: python tests/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
+      - name: Native patch in explicit non-temp Windows workspace
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --transport http --effort none --timeout 60 --fixture-parent "${{ runner.workspace }}" --host-details --report codex-p0-windows-workspace.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -132,4 +135,5 @@ jobs:
             codex-wire-shapes.json
             codex-phase1-cpu.json
             codex-p0-file-edit-cpu.json
+            codex-p0-windows-workspace.json
           if-no-files-found: warn

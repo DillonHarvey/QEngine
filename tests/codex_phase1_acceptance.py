@@ -5,6 +5,7 @@ interoperability. Each run uses a disposable CODEX_HOME and workspace.
 The report contains only synthetic-case metrics, not private transcripts.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 import json
 import os
@@ -103,10 +104,10 @@ def record_harness_error(record, ex, stage):
 
 
 @contextmanager
-def case_workspace(record, keep=False):
-    """Never let a workspace/cleanup OSError discard the completed case."""
-    temp = tempfile.mkdtemp(prefix="qe-codex-acceptance-") if keep else None
-    owner = None if keep else tempfile.TemporaryDirectory(prefix="qe-codex-acceptance-")
+def case_workspace(record, keep=False, parent=None):
+    """Create only a new disposable directory, optionally outside the system temp tree."""
+    temp = tempfile.mkdtemp(prefix="qe-codex-acceptance-", dir=parent) if keep else None
+    owner = None if keep else tempfile.TemporaryDirectory(prefix="qe-codex-acceptance-", dir=parent)
     root = temp if keep else owner.name
     try:
         yield root
@@ -158,6 +159,8 @@ def host_result_signals(value):
         "environment": ("environment id", "environment not found", "no environment", "environment unavailable"),
         "tool_unavailable": ("unknown tool", "not a function", "tool not found", "not available", "not enabled"),
         "execution_error": ("execution failed", "failed to execute", "error:", "exception", "failed to start"),
+        "file_not_found": ("filenotfounderror", "no such file or directory", "cannot find the file"),
+        "file_write_failed": ("failed to write file",),
         "reported_success": ("successfully applied", "success. updated", "patch applied"),
     }
     return {key for key, variants in terms.items() if any(phrase in s for phrase in variants)}
@@ -175,21 +178,59 @@ def capture_scripted_host(body, evidence):
                 evidence["patch_replay_exact"] = bool(exact)
         if message.get("role") == "tool":
             cid = message.get("tool_call_id")
-            if cid in ("call_p0_patch", "call_phase1_edit"):
+            if cid in ("call_p0_preflight", "call_p0_patch", "call_phase1_edit"):
                 evidence[cid] = message.get("content")
 
 
 def apply_scripted_evidence(record, evidence, host_details=False):
     if "patch_replay_exact" in evidence:
         record["server_observed_patch_replay_exact"] = evidence["patch_replay_exact"]
-    for cid, label in (("call_p0_patch", "patch"), ("call_phase1_edit", "readback")):
+    for cid, label in (("call_p0_preflight", "preflight"), ("call_p0_patch", "patch"), ("call_phase1_edit", "readback")):
         if cid in evidence:
             value = evidence[cid]
             record["server_observed_" + label + "_signals"] = sorted(host_result_signals(value))
+            if cid == "call_p0_preflight":
+                output = json.dumps(value, ensure_ascii=False)
+                for marker, key in (("QE_CWD_MATCH", "cwd_matches"),
+                                    ("QE_RELATIVE_VISIBLE", "relative_target_visible"),
+                                    ("QE_ABSOLUTE_VISIBLE", "absolute_target_visible"),
+                                    ("QE_ORIGINAL_READABLE", "original_readable")):
+                    match = re.search(marker + r"=(True|False)", output)
+                    record["host_preflight_" + key] = None if not match else match[1] == "True"
             if host_details:
                 # Explicit local-only opt-in; synthetic tool output can contain local paths.
                 record["server_observed_" + label + "_output"] = (
                     value[:4096] if isinstance(value, str) else json.dumps(value, ensure_ascii=False)[:4096])
+
+
+def fixture_cli_args(codex, workspace, flags):
+    # Explicitly bind the thread's cwd and writable root to the SAME fresh
+    # synthetic directory. No additional real user directory is authorized.
+    return [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
+            "--cd", str(workspace), "--add-dir", str(workspace),
+            "--skip-git-repo-check", "--json", *flags, "-"]
+
+
+def scripted_exec_source(code, workspace=None):
+    args = {"cmd": 'python -c "' + code + '"'}
+    if workspace is not None:
+        args["workdir"] = str(workspace)
+    return "text(await tools.exec_command(" + json.dumps(args) + "));"
+
+
+def preflight_code(workspace):
+    # Encode only the path, not the file contents. The shell receives ASCII
+    # Python source; spaces, quotes and backslashes in the path stay data.
+    root = base64.b64encode(str(workspace).encode("utf-8")).decode("ascii")
+    return (
+        "from pathlib import Path; import base64; "
+        "root=Path(base64.b64decode('" + root + "').decode('utf-8')); "
+        "p=root/'qwen.config.toml'; "
+        "print('QE_CWD_MATCH='+str(Path.cwd()==root)); "
+        "print('QE_RELATIVE_VISIBLE='+str(Path('qwen.config.toml').is_file())); "
+        "print('QE_ABSOLUTE_VISIBLE='+str(p.is_file())); "
+        "print('QE_ORIGINAL_READABLE='+str(b'max_concurrent_threads_per_session = 5' in p.read_bytes()))"
+    )
 
 
 def live_stop_reason(before, current, transport, max_requests, max_tokens):
@@ -275,7 +316,7 @@ def run_cli_bounded(command, prompt, workspace, home, root, timeout, monitor=Non
 
 def run_case(base, catalog, codex, transport, effort, timeout, trial, native_patch=False,
              scripted=False, max_requests=0, max_tokens=0, evidence=None,
-             host_details=False, keep_fixture=False, windows_sandbox="unelevated"):
+             host_details=False, keep_fixture=False, windows_sandbox="unelevated", fixture_parent=None):
     from copy import deepcopy
     tag = secrets.token_hex(8)
     original = fixture(tag)
@@ -292,10 +333,13 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
     if evidence is not None:
         evidence.clear()
     record["harness_stage"] = "workspace_setup"
-    with case_workspace(record, keep_fixture) as temp:
-        root = Path(temp)
+    record["fixture_location"] = "explicit_parent" if fixture_parent is not None else "system_temp"
+    with case_workspace(record, keep_fixture, fixture_parent) as temp:
+        root = Path(temp).resolve()
         home, workspace = root / "home", root / "workspace"
         workspace.mkdir()
+        if evidence is not None:
+            evidence["workspace"] = str(workspace)
         (workspace / "qwen.config.toml").write_bytes(original)
         (workspace / "untouched.txt").write_bytes(b"unrelated file\n")
         local_catalog = deepcopy(catalog)
@@ -339,8 +383,7 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
         record["harness_stage"] = "cli_execution"
         try:
             exit_code, events, stop = run_cli_bounded(
-                [codex, "exec", "--profile", "qwen", "--sandbox", "workspace-write",
-                 "--skip-git-repo-check", "--json", *flags, "-"],
+                fixture_cli_args(codex, workspace, flags),
                 prompt, workspace, home, root, timeout,
                 monitor=monitor if native_patch and not scripted else None)
             items = [e["item"] for e in events if e.get("type") == "item.completed"]
@@ -413,6 +456,11 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
     record.pop("harness_stage", None)
     if evidence is not None:
         apply_scripted_evidence(record, evidence, host_details)
+        if scripted and native_patch and not all(record.get("host_preflight_" + key) is True
+                                                for key in ("cwd_matches", "relative_target_visible",
+                                                            "absolute_target_visible", "original_readable")):
+            record["passed"] = False
+            record["host_preflight_failed"] = True
     try:
         after = fetch(base, "/codex/diagnostics", timeout=10)
     except (OSError, ValueError) as ex:
@@ -446,6 +494,8 @@ def run_case(base, catalog, codex, transport, effort, timeout, trial, native_pat
             record.update(passed=False, failure_stage="delivery_or_client_replay")
         elif not record.get("file_bytes_exact"):
             record.update(passed=False, failure_stage="host_patch_execution_or_model_patch_content")
+        elif record.get("host_preflight_failed"):
+            record.update(passed=False, failure_stage="host_workspace_preflight")
         elif delta["first_attempt_patch_calls"] != delta["native_patch_calls"] or delta["bridge_calls"]:
             record.update(passed=False, failure_stage="non_native_or_retried_edit")
         elif not record["passed"]:
@@ -499,7 +549,18 @@ def scripted_server(native_patch=False, evidence=None):
                 # fabricated provider stream error that the CLI should retry.
                 return stream({"content": "HOST_EDIT_OR_READBACK_FAILED", "phase": "final_answer"}, "stop")
             return stream({"content": "VERIFIED " + match[1], "phase": "final_answer"}, "stop")
+        workspace = evidence.get("workspace") if evidence is not None else None
         if native_patch:
+            preflight = any(m.get("role") == "tool" and m.get("tool_call_id") == "call_p0_preflight"
+                            for m in body["messages"])
+            if workspace is not None and not preflight:
+                name = getattr(req, "qe_code_mode_exec", None)
+                if not name:
+                    raise AssertionError("Missing native Code Mode tool")
+                call = {"index": 0, "id": "call_p0_preflight", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps({
+                            "input": scripted_exec_source(preflight_code(workspace), workspace)})}}
+                return stream({"tool_calls": [call]}, "tool_calls")
             previous = [c for m in body["messages"] for c in (m.get("tool_calls") or [])
                         if c["id"] == "call_p0_patch"]
             name = getattr(req, "qe_code_mode_exec", None)
@@ -522,8 +583,7 @@ def scripted_server(native_patch=False, evidence=None):
             code = ("from pathlib import Path; import re; v=Path('qwen.config.toml').read_bytes(); "
                     "assert b'max_concurrent_threads_per_session = 15' in v; "
                     "print('QE_EDIT_VERIFIED '+re.search(b'audit_tag = .([0-9a-f]{16})',v)[1].decode())")
-            command = 'python -c "' + code + '"'
-            source = "text(await tools.exec_command(" + json.dumps({"cmd": command}) + "));"
+            source = scripted_exec_source(code, workspace)
             call = {"index": 0, "id": "call_phase1_edit", "type": "function",
                     "function": {"name": name, "arguments": json.dumps({"input": source})}}
             return stream({"tool_calls": [call]}, "tool_calls")
@@ -539,8 +599,7 @@ def scripted_server(native_patch=False, evidence=None):
                     "b'max_concurrent_threads_per_session = 15',1)); v=p.read_bytes(); "
                     "assert b'max_concurrent_threads_per_session = 15' in v; "
                     "print('QE_EDIT_VERIFIED '+re.search(b'audit_tag = .([0-9a-f]{16})',v)[1].decode())")
-            command = 'python -c "' + code + '"'
-            source = "text(await tools.exec_command(" + json.dumps({"cmd": command}) + "));"
+            source = scripted_exec_source(code, workspace)
             call = {"index": 0, "id": "call_phase1_edit", "type": "function",
                     "function": {"name": name, "arguments": json.dumps({"input": source})}}
             return stream({"content": "Editing the verified target.", "phase": "commentary",
@@ -589,7 +648,8 @@ def execute(args, base, codex, report, evidence=None):
                                args.native_patch, args.scripted,
                                args.max_requests if args.native_patch and not args.scripted else 0,
                                args.max_generated_tokens if args.native_patch and not args.scripted else 0,
-                               evidence, args.host_details, args.keep_fixture, args.windows_sandbox)
+                               evidence, args.host_details, args.keep_fixture, args.windows_sandbox,
+                               args.fixture_parent)
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as ex:
                 row = {"transport": transport, "effort": args.effort, "trial": trial,
                        "passed": False, "failure_stage": "acceptance_harness_error", "diagnostics_delta": {}}
@@ -625,12 +685,18 @@ def main():
     p.add_argument("--keep-fixture", action="store_true", help="Scripted only: retain disposable workspace and Codex logs locally")
     p.add_argument("--windows-sandbox", choices=("default", "unelevated", "elevated", "mxc"),
                    default="unelevated", help="Windows disposable test profile only; does not change user settings")
+    p.add_argument("--fixture-parent", type=Path,
+                   help="Existing directory in which to create a fresh disposable fixture; default: system temp")
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--scripted", action="store_true", help="CPU fixture with real client, not a GPU test")
     p.add_argument("--native-patch", action="store_true", help="P0 lossless native host edit and payload stress")
     args = p.parse_args()
     if (args.host_details or args.keep_fixture) and not args.scripted:
         p.error("--host-details and --keep-fixture require --scripted")
+    if args.fixture_parent is not None:
+        args.fixture_parent = args.fixture_parent.expanduser().resolve()
+        if not args.fixture_parent.is_dir():
+            p.error("--fixture-parent must be an existing directory")
     codex = shutil.which(args.codex)
     if (not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900
             or args.max_requests < 0 or args.max_generated_tokens < 0):

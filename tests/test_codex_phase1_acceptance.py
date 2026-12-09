@@ -1,16 +1,45 @@
 """A plausible final answer alone cannot pass the real file-edit gate."""
 from pathlib import Path
 import sys
+import json
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 from codex_phase1_acceptance import (fixture, verify_edit, stress_patch, stress_payload, OLD, NEW,
                                      live_stop_reason, run_cli_bounded, file_state, host_result_signals,
-                                     case_workspace, capture_scripted_host, apply_scripted_evidence)
+                                     case_workspace, capture_scripted_host, apply_scripted_evidence,
+                                     fixture_cli_args, scripted_exec_source, preflight_code)
 
 
 class FileEditAcceptanceTests(unittest.TestCase):
+    def test_explicit_workspace_scope_and_read_probe(self):
+        with tempfile.TemporaryDirectory() as parent:
+            with case_workspace({}, parent=parent) as tmp:
+                root = Path(tmp).resolve()
+                self.assertEqual(root.parent, Path(parent).resolve())
+                workspace = root / "workspace with spaces"
+                workspace.mkdir()
+                (workspace / "qwen.config.toml").write_bytes(fixture("0123456789abcdef"))
+                args = fixture_cli_args("codex", workspace, [])
+                self.assertEqual(args[args.index("--cd") + 1], str(workspace))
+                self.assertEqual(args[args.index("--add-dir") + 1], str(workspace))
+                self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+                code = preflight_code(workspace)
+                self.assertNotIn(str(workspace), code)
+                source = scripted_exec_source(code, workspace)
+                tool_args = json.loads(source.removeprefix("text(await tools.exec_command(").removesuffix("));"))
+                self.assertEqual(tool_args["workdir"], str(workspace))
+                import subprocess
+                result = subprocess.run([sys.executable, "-c", code], cwd=workspace,
+                                        capture_output=True, text=True, check=True)
+                record = {}
+                apply_scripted_evidence(record, {"call_p0_preflight": result.stdout})
+                for key in ("cwd_matches", "relative_target_visible", "absolute_target_visible", "original_readable"):
+                    self.assertIs(record["host_preflight_" + key], True)
+                self.assertNotIn("server_observed_preflight_output", record)
+            self.assertFalse(root.exists())
+
     def test_permission_error_does_not_discard_case(self):
         record = {"passed": True, "harness_stage": "transcript_read", "host_evidence": True}
         with case_workspace(record):
