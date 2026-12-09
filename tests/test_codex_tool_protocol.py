@@ -136,11 +136,11 @@ class ProtocolTests(unittest.TestCase):
         app = FastAPI()
         install_responses(app, chat, "test")
         with TestClient(app) as client:
-            res = client.post("/v1/responses", json={"input": "read", "stream": True, "tools": [ns("files")], "parallel_tool_calls": False})
+            res = client.post("/v1/responses", json={"input": "read", "stream": True, "tools": [ns("files")], "parallel_tool_calls": True})
             events = [json.loads(l[6:]) for l in res.text.splitlines() if l.startswith("data: ")]
             self.assertEqual(events[-1]["type"], "response.completed")
             items = events[-1]["response"]["output"]
-            self.assertEqual(len(items), 1)
+            self.assertEqual([i["call_id"] for i in items], ["call_m", "call_extra"])
             self.assertEqual((items[0]["namespace"], items[0]["name"], items[0]["call_id"]), ("files", "read", "call_m"))
             self.assertEqual(json.loads(items[0]["arguments"])["path"], "café")
             res2 = client.post("/v1/responses", json={"previous_response_id": events[-1]["response"]["id"], "input": [{"type": "function_call_output", "tool_call_id": items[0]["id"], "output": "ok"}], "stream": True, "tools": [ns("files")]})

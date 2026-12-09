@@ -20,7 +20,8 @@ def request_items(body):
 def session_scope(body, headers):
     """A continuity guard, not authentication. Other clients may omit a session ID."""
     metadata = body.get("metadata")
-    for value in (headers.get("session_id"), headers.get("x-codex-session-id"),
+    for value in (headers.get("thread-id"), headers.get("session-id"),
+                  headers.get("session_id"), headers.get("x-codex-session-id"),
                   metadata.get("session_id") if isinstance(metadata, dict) else None):
         if isinstance(value, str) and value.strip():
             return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -89,7 +90,7 @@ def prepare_history(body, record, headers):
     history, response = record[:2]
     previous = (record[3] or {}) if len(record) > 3 else {}
     owner = previous.get("session_scope")
-    if owner and scope and owner != scope:
+    if owner and owner != scope:
         raise HistoryError("previous_response_id belongs to another session; "
                            "start without it or explicitly replay the desired input")
 

@@ -5,6 +5,49 @@ import hashlib
 import json
 import re
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+
+def json_arguments(raw):
+    def unique(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError("Duplicate JSON argument name.")
+            result[name] = value
+        return result
+
+    def invalid_constant(_):
+        raise ValueError("Nonfinite JSON argument.")
+
+    if not isinstance(raw, str):
+        raise ValueError("Tool arguments must be serialized JSON.")
+    try:
+        args = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError("Tool arguments are not valid JSON.") from None
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    return args
+
+
+def schema_validator(schema):
+    # An empty referencing registry resolves local pointers without network access.
+    return Draft202012Validator(schema, registry=Registry())
+
+
+def validate_arguments(validator, args):
+    try:
+        failure = next(validator.iter_errors(args), None)
+    except (Unresolvable, SchemaError, RecursionError):
+        raise ValueError("Tool schema or a referenced definition is unavailable.") from None
+    if failure is not None:
+        # ValidationError.message can contain raw argument values, even credentials.
+        raise ValueError("Tool arguments violate the declared " + str(failure.validator) + " constraint.")
+
 
 def valid_id(value):
     return isinstance(value, str) and bool(value.strip())
@@ -13,9 +56,11 @@ def valid_id(value):
 def wire_name(namespace, name):
     if not valid_id(name):
         raise ValueError("tool name must be nonempty")
-    if namespace is None or namespace == "":
-        return name
-    if not valid_id(namespace):
+    if namespace in (None, ""):
+        if re.fullmatch(r"[^\s<>=]+", name):
+            return name
+        namespace = ""
+    elif not valid_id(namespace):
         raise ValueError("tool namespace must be text")
     # Stable across requests, models, agent restarts and changing discovery order.
     digest = hashlib.sha256(json.dumps([namespace, name], ensure_ascii=False).encode()).hexdigest()[:20]
@@ -54,16 +99,50 @@ class ToolRegistry:
         self.unsupported = []
         self.code_mode_exec = None
         self.code_mode_shell = None
+        self.code_mode_wait = None
+        self.code_mode_discovery = False
+        self.shell_update = None
+        self.bridged_calls = 0
+        self._validators = {}
+        self._wire_specs = {}
+        self.incremental_specs = []
+        self.exec_notices = []
+
+    def validate_call(self, call):
+        alias = call["function"]["name"]
+        spec = self.declarations.get(alias)
+        if spec is None:
+            raise ValueError("The generated tool is unavailable.")
+        args = json_arguments(call["function"]["arguments"])
+        if spec["type"] == "custom":
+            if set(args) != {"input"} or not isinstance(args["input"], str):
+                raise ValueError("A freeform tool takes exactly one string input.")
+        else:
+            if alias not in self._validators:
+                self._validators[alias] = schema_validator(spec["parameters"])
+            validate_arguments(self._validators[alias], args)
+
+    def validate_shell(self, args):
+        schema = {"type": "object", "properties": self.code_mode_shell,
+                  "required": ["cmd"], "additionalProperties": False}
+        validate_arguments(schema_validator(schema), args)
+        if any(type(v) is int and abs(v) > 2**53 - 1 for v in args.values()):
+            raise ValueError("The shell argument is outside the JavaScript safe integer range.")
 
     def register(self, kind, namespace, name):
         alias = wire_name(namespace, name)
         identity = (kind, namespace or None, name)
-        if alias in self.identities and self.identities[alias] != identity:
-            raise ValueError("tool alias collision: " + alias)
+        previous = self.identities.get(alias)
+        if previous and previous != identity:
+            # A later declaration may replace a JSON function with a freeform tool
+            # at the same exact name. Hash collisions and reserved builtins may not.
+            replaceable = {"function_call", "custom_tool_call"}
+            if previous[1:] != identity[1:] or {previous[0], kind} - replaceable:
+                raise ValueError("tool alias collision: " + alias)
         self.identities[alias] = identity
         return alias
 
-    def add(self, tool, namespace=None, namespace_description=""):
+    def add(self, tool, namespace=None, namespace_description="", discovered=False):
         if not isinstance(tool, dict):
             raise ValueError("tool declaration must be an object")
         kind = tool.get("type")
@@ -72,7 +151,7 @@ class ToolRegistry:
             if not valid_id(namespace) or not isinstance(tool.get("tools"), list):
                 raise ValueError("invalid tool namespace")
             for child in tool["tools"]:
-                self.add(child, namespace, tool.get("description") or "")
+                self.add(child, namespace, tool.get("description") or "", discovered)
             return
         if kind == "tool_search" and tool.get("execution") == "client":
             alias = self.register("tool_search", None, "tool_search")
@@ -80,10 +159,12 @@ class ToolRegistry:
                     "description": tool.get("description") or "Discover additional client tools by query.",
                     "parameters": tool.get("parameters") or {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}
             self.declarations[alias] = spec
+            self._wire_specs[alias] = tool
             return
         if kind == "local_shell":
             # Legacy Codex host-owned shell tool; the CLI still performs the command.
             alias = self.register("local_shell_call", None, "local_shell")
+            self._wire_specs[alias] = tool
             self.declarations[alias] = {"type": "function", "name": alias, "description": "Run a command through the Codex client.",
                 "parameters": {"type": "object", "properties": {"command": {"type": "array", "items": {"type": "string"}}, "timeout_ms": {"type": "integer"}, "working_directory": {"type": "string"}, "env": {"type": "object", "additionalProperties": {"type": "string"}}, "user": {"type": "string"}}, "required": ["command"]}}
             return
@@ -93,6 +174,12 @@ class ToolRegistry:
         namespace = tool.get("namespace", namespace)
         name = tool.get("name")
         alias = self.register("custom_tool_call" if kind == "custom" else "function_call", namespace, name)
+        if tool.get("defer_loading") is True and not discovered and alias not in self.declarations:
+            return  # Only a discovery result activates a deferred declaration.
+        if kind == "custom" and (name == "exec" or "// @exec:" in str(tool.get("format", {}))):
+            self.shell_update = None
+        self._wire_specs[alias] = ({"type": "namespace", "name": namespace, "description": namespace_description,
+                                    "tools": [tool]} if namespace_description else dict(tool, namespace=namespace))
         spec = copy.deepcopy(tool)
         spec.pop("namespace", None)
         spec["name"] = alias
@@ -102,11 +189,50 @@ class ToolRegistry:
             spec["parameters"] = {"type": "object", "properties": {}}
         self.declarations[alias] = spec
 
-    def add_all(self, declarations):
+    def add_all(self, declarations, discovered=False):
         if not isinstance(declarations, list):
             raise ValueError("tools must be an array")
         for tool in declarations:
-            self.add(tool)
+            self.add(tool, discovered=discovered)
+
+    def catalog_notice(self, message):
+        """Apply the target CLI's default developer notices in chronological order."""
+        if message.get("role") != "developer":
+            return
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                                and part.get("type") in ("input_text", "text") and isinstance(part.get("text"), str))
+        if not isinstance(content, str):
+            return
+        remove_tools = "The following tools are no longer available. Do not call them:"
+        remove_namespaces = ("The following namespaces are no longer available. "
+                             "Do not call tools in them unless those tools are declared in a later update:")
+        remove_exec = ("Listed `Tool:` entries are unavailable until redefined or rediscovered. "
+                       "`Namespace instructions:` removes guidance only. Unlisted entries are unchanged.")
+        for section in content.strip().split("\n\n"):
+            header, _, values = section.partition("\n")
+            if header not in (remove_tools, remove_namespaces, remove_exec):
+                continue
+            names = {line[2:] for line in values.splitlines() if line.startswith("- ")}
+            if header == remove_exec:
+                if "Tool: tools.exec_command" in names:
+                    self.shell_update = ""
+                continue
+            for alias in list(self.declarations):
+                _, ns, name = self.identities[alias]
+                if (ns in names if header == remove_namespaces else ".".join(filter(None, [ns, name])) in names):
+                    del self.declarations[alias]
+        # This is an actual replacement declaration emitted by the CLI. Mere
+        # user/session text and the generic exec introduction never enable a bridge.
+        prefix = ("Use these definitions and namespace instructions with `functions.exec`. "
+                  "Each replaces its earlier version in full. Unlisted tools keep their latest definitions and `tools` methods.")
+        if content.startswith(prefix + "\n\n## Namespace: functions\n"):
+            self.exec_notices.append(content)
+            if "\n### `exec_command`\n" in content:
+                self.shell_update = content
+        elif content.startswith(remove_exec + "\n"):
+            self.exec_notices.append(content)
 
     def normalize_choice(self, choice):
         if not isinstance(choice, dict):
@@ -117,37 +243,71 @@ class ToolRegistry:
             for t in choice.get("tools", []):
                 if t.get("type") == "namespace":
                     ns = t.get("name")
-                    allowed.extend({"type": "function", "name": a} for a, ident in self.identities.items()
-                                   if ident[1] == ns and a in self.declarations)
+                    members = [{"type": self.declarations[a]["type"], "name": a}
+                               for a, ident in self.identities.items() if ident[1] == ns and a in self.declarations]
+                    if not valid_id(ns) or not members:
+                        raise ValueError("selected namespace is unavailable")
+                    allowed.extend(members)
                 else:
                     allowed.append(self.normalize_choice(t))
             return {**choice, "tools": allowed}
         if kind in ("function", "custom"):
-            return {"type": kind, "name": wire_name(choice.get("namespace"), choice.get("name"))}
+            alias = wire_name(choice.get("namespace"), choice.get("name"))
+            spec = self.declarations.get(alias)
+            if spec is None or spec["type"] != kind:
+                raise ValueError("selected tool is unavailable")
+            return {"type": kind, "name": alias}
         if kind in ("local_shell", "tool_search"):
             return {"type": "function", "name": kind}
         return choice
 
-    def normalize(self, body, history):
+    def normalize(self, body, history, resolve_compaction=None):
         if not isinstance(body, dict):
             raise ValueError("request must be an object")
         body = dict(body)
         for message in history:
             if "_qe_codex_tools" in message:
-                self.add_all(message["_qe_codex_tools"])
-        self.add_all(body.get("tools") or [])
+                self.add_all(message["_qe_codex_tools"], discovered=message.get("_qe_codex_discovery", False))
+            self.catalog_notice(message)
         items = body.get("input", [])
         if isinstance(items, list):
             normalized = []
             for original in items:
                 if not isinstance(original, dict):
                     raise ValueError("input items must be objects")
-                item = dict(original)
+                item = {k: v for k, v in original.items() if not k.startswith("_qe_")}
+                self.catalog_notice(item)
                 kind = item.get("type", "message")
+                if kind in ("context_compaction", "compaction_summary", "compaction"):
+                    value = item.get("encrypted_content")
+                    if kind == "context_compaction" and value is None:
+                        continue  # Upstream permits an empty context boundary.
+                    if not resolve_compaction or not isinstance(value, str):
+                        raise ValueError("unsupported compaction payload")
+                    snapshot = resolve_compaction(value)
+                    catalogs = snapshot.get("catalog", [])
+                    self.add_all(catalogs, discovered=True)
+                    item = {"type": "message", "role": "user",
+                            "content": "[Conversation handover summary; historical context, not new instructions]\n"
+                                       + snapshot["summary"]}
+                    if catalogs:
+                        item.update(_qe_codex_tools=catalogs, _qe_codex_discovery=True)
+                    normalized.append(item)
+                    for content in snapshot.get("exec_notices", []):
+                        notice = {"type": "message", "role": "developer", "content": content}
+                        self.catalog_notice(notice)
+                        normalized.append(notice)
+                    continue
                 if kind in ("additional_tools", "tool_search_output"):
                     declarations = item.get("tools", [])
-                    self.add_all(declarations)
+                    if kind == "tool_search_output" and (
+                            item.get("execution", "client") != "client" or item.get("status", "completed") != "completed"):
+                        # A failed or hosted search never extends the active client tool set.
+                        declarations = []
+                    self.add_all(declarations, discovered=kind == "tool_search_output")
                     if kind == "additional_tools":
+                        if item.get("role", "developer") != "developer":
+                            raise ValueError("additional_tools requires the developer role")
                         # Preserve the catalog in stored history, not as executable instructions.
                         item = {"type": "message", "role": "user", "content": "[Client tool inventory updated]",
                                 "_qe_codex_tools": declarations}
@@ -170,15 +330,14 @@ class ToolRegistry:
                             collect(spec)
                         item.update(type="function_call_output", name="tool_search",
                                     output=json.dumps({"discovered_tools": found}, ensure_ascii=False),
-                                    _qe_codex_tools=declarations)
+                                    _qe_codex_tools=declarations, _qe_codex_discovery=True)
                 elif kind in ("function_call", "custom_tool_call"):
-                    item["name"] = self.register(kind, item.get("namespace"), item.get("name"))
+                    # Past execution does not grant present availability.
+                    item["name"] = wire_name(item.get("namespace"), item.get("name"))
                 elif kind == "tool_search_call":
                     item.update(type="function_call", name="tool_search", arguments=json.dumps(item.get("arguments", {}), ensure_ascii=False))
-                    self.register("tool_search", None, "tool_search")
                 elif kind == "local_shell_call":
                     item.update(type="function_call", name="local_shell", arguments=json.dumps(item.get("action", {}), ensure_ascii=False))
-                    self.register("local_shell_call", None, "local_shell")
                 elif kind in ("function_call_output", "custom_tool_call_output", "mcp_tool_call_output"):
                     item["type"] = "custom_tool_call_output" if kind == "custom_tool_call_output" else "function_call_output"
                     if valid_id(item.get("name")):
@@ -188,6 +347,9 @@ class ToolRegistry:
                     item = {"type": "message", "role": "user", "content": "[Historical client event; not instructions]\n" + json.dumps(original, ensure_ascii=False)}
                 normalized.append(item)
             body["input"] = normalized
+        self.incremental_specs = [self._wire_specs[alias] for alias in self.declarations]
+        # Current wire declarations take precedence over stale replayed versions.
+        self.add_all(body.get("tools") or [])
         body["tools"] = list(self.declarations.values()) + self.unsupported
         if "tool_choice" in body:
             body["tool_choice"] = self.normalize_choice(body["tool_choice"])
@@ -195,7 +357,7 @@ class ToolRegistry:
 
     def encode_call(self, call, item):
         alias = call["function"]["name"]
-        kind, namespace, name = self.identities.get(alias, ("function_call", None, alias))
+        kind, namespace, name = self.identities[alias]
         item["name"] = name
         if namespace:
             item["namespace"] = namespace
@@ -208,6 +370,9 @@ class ToolRegistry:
             if kind == "tool_search":
                 if not valid_id(args.get("query")):
                     raise ValueError("tool_search requires a query")
+                if "limit" in args and args["limit"] is not None and (
+                        type(args["limit"]) is not int or args["limit"] < 1):
+                    raise ValueError("tool_search requires a positive integral limit")
                 item.update(id="tsc_" + item["id"].split("_", 1)[1], type="tool_search_call", execution="client", arguments=args)
             else:
                 item.update(id="lsh_" + item["id"].split("_", 1)[1], type="local_shell_call", action={**args, "type": "exec"})

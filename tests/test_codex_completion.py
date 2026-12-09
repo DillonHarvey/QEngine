@@ -135,8 +135,8 @@ class CompletionTests(unittest.TestCase):
     def test_code_mode_shell_bridge_stream_and_nonstream(self):
         description = ("Run JavaScript code. Discover with ALL_TOOLS.\n\n"
                        "### " + chr(96) + "exec_command" + chr(96) + "\nRun a shell command.\n\n"
-                       "exec tool declaration:\ndeclare const tools: { exec_command(args: "
-                       "{ cmd: string; workdir?: string; max_output_tokens?: number }): Promise<string>; };")
+                       "exec tool declaration:\n```ts\ndeclare const tools: { exec_command(args: "
+                       "{ cmd: string; workdir?: string; max_output_tokens?: number }): Promise<string>; };\n```")
         tool = {"type": "custom", "name": "exec", "description": description}
         command = 'Get-CimInstance Win32_Processor | Select-Object Name; "café"'
         for name, streaming in (("exec_command", True), ("exec", True), ("exec_command", False)):
@@ -145,7 +145,8 @@ class CompletionTests(unittest.TestCase):
                 replies = [lambda: chunks([{"tool_calls": [call]}], "tool_calls")] if streaming else [lambda: result(calls=[call], finish="tool_calls")]
                 reqs, res = self.run_case(replies, streaming=streaming, extra={"tools": [tool]})
                 self.assertEqual(len(reqs), 1)
-                self.assertEqual([t["function"]["name"] for t in reqs[0]["tools"]], ["exec", "exec_command"])
+                self.assertEqual([t["function"]["name"] for t in reqs[0]["tools"]], ["exec"])
+                self.assertEqual(reqs[0]["tools"][0]["function"]["parameters"]["required"], ["input"])
                 output = res[-1]["response"]["output"] if streaming else res.json()["output"]
                 item = output[0]
                 self.assertEqual(item["type"], "custom_tool_call")

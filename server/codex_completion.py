@@ -1,5 +1,4 @@
 """Response completion checks shared by streaming and non-streaming Codex requests."""
-import json
 import os
 
 
@@ -24,7 +23,10 @@ def validate_turn(text, calls, finish, translated, malformed=False):
     if finish in ("length", "content_filter"):
         return  # the adapter reports an incomplete response; no partial tools are dispatched
     if malformed:
-        raise TurnError("invalid_model_tool_call", "QEngine generated a tool call that could not be parsed.", True)
+        reason = malformed if isinstance(malformed, str) else "The tool envelope could not be parsed."
+        raise TurnError("invalid_model_tool_call", reason, True)
+    if translated.get("parallel_tool_calls") is False and len(calls) > 1:
+        raise TurnError("invalid_model_tool_call", "Only one call is allowed per turn.", True)
     names = {t["function"]["name"] for t in translated.get("tools", [])}
     choice = translated.get("tool_choice")
     ids = set()
@@ -34,14 +36,15 @@ def validate_turn(text, calls, finish, translated, malformed=False):
             if not isinstance(cid, str) or not cid.strip() or cid in ids:
                 raise ValueError("missing or duplicate call ID")
             ids.add(cid)
-            if f["name"] not in names or choice == "none":
-                raise ValueError("tool not available")
+            if f["name"] not in names:
+                raise ValueError("The generated tool is unavailable.")
+            if choice == "none":
+                raise ValueError("No tool calls are allowed for this turn.")
             if isinstance(choice, dict) and f["name"] != choice["function"]["name"]:
-                raise ValueError("unexpected tool")
-            if not isinstance(f["arguments"], str) or not isinstance(json.loads(f["arguments"]), dict):
-                raise ValueError("arguments must be a JSON object")
+                raise ValueError("The call must use the selected tool.")
         except (KeyError, ValueError, TypeError, AttributeError) as ex:
-            raise TurnError("invalid_model_tool_call", "QEngine generated an invalid or unavailable tool call.", True) from ex
+            reason = str(ex) if type(ex) is ValueError else "Malformed tool envelope."
+            raise TurnError("invalid_model_tool_call", reason, True) from ex
     if not calls and (finish == "tool_calls" or choice == "required" or isinstance(choice, dict)):
         raise TurnError("invalid_model_tool_call", "QEngine finished without the requested tool call.", True)
     if not calls and not (isinstance(text, str) and text.strip()):
