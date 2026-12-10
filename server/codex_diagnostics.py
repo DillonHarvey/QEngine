@@ -1,6 +1,7 @@
 """Per-server transport counters. Store no tool arguments, schema text or identities."""
 from collections import Counter
 from codex_budget import BudgetLedger, RECENT_LIMIT
+from codex_turn_budget import merge_turn_budgets
 import hashlib
 import json
 from threading import Lock
@@ -152,6 +153,7 @@ def merge_snapshots(rows, expected):
     result["recent_budget_requests"] = sorted(
         (record for row in rows for record in row.get("recent_budget_requests", [])),
         key=lambda record: record["ended_ns"])[-RECENT_LIMIT:]
+    result.update(merge_turn_budgets(rows))
     for key in ("dflash_loaded", "tool_grammar_available", "tool_grammar_enabled"):
         values = {row[key] for row in rows}
         result[key] = values.pop() if len(values) == 1 else None

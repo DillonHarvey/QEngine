@@ -51,6 +51,7 @@ jobs:
       - run: python tests/custom/test_codex_native_protocol.py -v
       - run: python tests/custom/test_codex_release_fixture.py -v
       - run: python tests/custom/test_codex_diagnostics.py -v
+      - run: python tests/custom/test_codex_p0_evidence.py -v
       - run: python tests/custom/test_codex_replica_protocol.py -v
       - run: python tests/test_toolcall_parse.py
       - run: python tests/test_tool_arg_coerce.py

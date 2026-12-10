@@ -226,3 +226,28 @@ does not establish live task completion.
 ```powershell
 python tests/custom/run.py repetition completion error-recovery diagnostics
 ```
+
+### Cumulative turn usage and failed benchmark evidence
+
+The diagnostics endpoint exposes recent_turn_budgets for explicit Codex
+thread/turn (or session/turn) identities. It combines observed generation
+across responses and retries; active/cancelled partial usage is labelled a
+lower bound. Unattributed requests stay separate. Up to 512 completed-turn
+entries per worker are retained for one hour after last recorded use, and
+128 recent entries are exposed. Replica snapshots combine only matching
+hashed identities from reporting workers. Retention and missing usage
+mean this is not a durable accounting system or cross-worker hard quota.
+Normal response ceilings and adaptive reasoning are unchanged.
+
+Failed CLI benchmarks retain stage, accepted/rejected/missing step counts,
+reason categories, bounded first/last step traces, partial client event
+counts and available usage, and observed replay step groups before temporary
+workspace cleanup. No receipt values, raw transcripts, command output or
+call IDs are included in the new evidence. The fixture still rejects wrong
+steps/receipts and the strict sequential replay/final receipt gates remain.
+
+```powershell
+python tests/custom/run.py p0-evidence diagnostics repetition completion error-recovery
+```
+
+Use the detailed benchmark report, not just runner output_tail, for diagnosis.

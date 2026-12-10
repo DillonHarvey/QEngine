@@ -13,6 +13,7 @@ import time
 
 from codex_guard import reasoning_limit, preset_effort, CODEX_THINKING_LIMITS
 from codex_reasoning import FAST_ACTIONS, TARGETS
+from codex_turn_budget import TurnUsageLedger
 
 RECENT_LIMIT = 128
 NATIVE_STOPS = frozenset(("max_output_tokens", "context_limit", "engine_length",
@@ -148,6 +149,7 @@ class BudgetLedger:
         self.lock = Lock()
         self.active = {}
         self.recent = deque(maxlen=RECENT_LIMIT)
+        self.turns = TurnUsageLedger()
 
     @staticmethod
     def _log(event, row):
@@ -272,9 +274,11 @@ class BudgetLedger:
                 row["remaining_thinking_tokens"] = None
                 row["remaining_generation_capacity"] = None
             self.recent.append(row)
+            self.turns.record(row)
             self._log("end", row)
 
     def snapshot(self):
         with self.lock:
             return {"active_budget_requests": deepcopy(list(self.active.values())),
-                    "recent_budget_requests": deepcopy(list(self.recent))}
+                    "recent_budget_requests": deepcopy(list(self.recent)),
+                    **self.turns.snapshot(self.active.values())}

@@ -24,18 +24,16 @@ from codex_benchmark_workload import (COUNTERS, POOL_EVENTS, SESSION_COUNTERS, S
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent.parent/"server"))
 from codex_profile import install_profile, local_base
+from codex_benchmark_evidence import (summarize_audit, summarize_events, partial_events,
+                                      read_partial_audit, EVIDENCE_LIMIT)
 
 CLI_COUNTERS=COUNTERS+("native_js_calls","first_attempt_native_calls","bridge_calls",
                        "first_attempt_tool_call_slots","first_attempt_valid_native_tool_calls",
                        "discovery_calls","recovered_tool_turns")
 
 
-def audit_rollout(home, thread, turns):
-    """Prove that each accepted step reached a distinct model tool-result item.
-
-    Group wait/partial output by its call identity. A single script looping
-    through all fixture records cannot pass merely by printing a final receipt.
-    """
+def rollout_step_groups(home, thread):
+    """Extract step groups without retaining call IDs or receipt text."""
     uuid.UUID(thread)
     paths=list((home/"sessions").rglob(f"rollout-*-{thread}.jsonl"))
     if len(paths)!=1:
@@ -60,23 +58,30 @@ def audit_rollout(home, thread, turns):
             groups[cid]=set()
             order.append(cid)
         groups[cid].update(steps)
-    # Each step must be returned to the model in chronological order and
-    # through a distinct call/result identity.
-    if len(order)!=turns or [groups[k] for k in order]!=[{i} for i in range(1,turns+1)]:
+    return [groups[k] for k in order]
+
+
+def audit_rollout(home, thread, turns):
+    """Require a distinct model tool-result item for every step, in order."""
+    groups = rollout_step_groups(home, thread)
+    if groups != [{i} for i in range(1, turns+1)]:
         raise RuntimeError("Fixture records were not replayed as distinct sequential tool results")
-    return len(order)
+    return len(groups)
 
 
 def run_cli_agent(base,catalog,codex,transport,agent,turns,tag,args,root,barrier=None):
     path=Path(root)/("agent-"+str(agent))
     home,workspace=path/"home",path/"workspace"
     rows=[]
+    audit=path/"audit.jsonl"
+    run=None
+    stage="setup"
     started=time.perf_counter()
     try:
         workspace.mkdir(parents=True)
         home.mkdir()
         receipts=[secrets.token_hex(4) for _ in range(turns+1)]
-        fixture,audit=path/"fixture.json",path/"audit.jsonl"
+        fixture=path/"fixture.json"
         fixture.write_text(json.dumps({"receipts":receipts,"result_bytes":args.result_bytes}),encoding="utf-8")
         (workspace/"AGENTS.md").write_text("QEngine workload "+tag+"\n"
             +"Workspace reference cache data. "*args.context_words
@@ -101,26 +106,33 @@ def run_cli_agent(base,catalog,codex,transport,agent,turns,tag,args,root,barrier
         if barrier is not None:
             barrier.wait(timeout=60)
         started=time.perf_counter()
+        stage="client_run"
         run=subprocess.run([codex,"exec","--profile","qwen","--sandbox","read-only",
                             "--skip-git-repo-check","--json",*flags,"-"],
                            input=prompt,cwd=workspace,env=dict(os.environ,CODEX_HOME=str(home)),
                            capture_output=True,text=True,encoding="utf-8",errors="replace",
                            timeout=args.timeout)
+        stage="fixture_audit_read"
         rows=[json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()] if audit.exists() else []
+        stage="client_exit"
         if run.returncode:
             raise RuntimeError("Codex exit "+str(run.returncode))
+        stage="client_events"
         events=[json.loads(line) for line in run.stdout.splitlines() if line.strip()]
         if not events or events[-1].get("type")!="turn.completed" or any(e.get("type") in ("error","turn.failed") for e in events):
             raise RuntimeError("Codex did not complete its turn")
         thread=next((e["thread_id"] for e in events if e.get("type")=="thread.started"),None)
         if not thread:
             raise RuntimeError("No Codex thread identity")
+        stage="fixture_sequence"
         if [r["step"] for r in rows]!=list(range(1,turns+1)) or not all(r["accepted"] for r in rows):
             raise RuntimeError("Wrong, missing or duplicate fixture calls")
+        stage="final_receipt"
         answers=[e["item"]["text"] for e in events if e.get("type")=="item.completed"
                  and e.get("item",{}).get("type")=="agent_message"]
         if not answers or answers[-1].strip()!="QENGINE_DONE_"+receipts[-1]:
             raise RuntimeError("Final receipt mismatch")
+        stage="rollout_replay"
         replayed=audit_rollout(home,thread,turns)
         gaps=[(b["time_ns"]-a["time_ns"])/1e9 for a,b in zip(rows,rows[1:])]
         return {"agent":agent,"passed":True,"fixture_calls":len(rows),"replayed_tool_results":replayed,
@@ -130,8 +142,31 @@ def run_cli_agent(base,catalog,codex,transport,agent,turns,tag,args,root,barrier
         if barrier is not None:
             try: barrier.abort()
             except Exception: pass
-        return {"agent":agent,"passed":False,"fixture_calls":sum(bool(r.get("accepted")) for r in rows),
-                "elapsed_s":time.perf_counter()-started,"error":str(ex) if isinstance(ex,RuntimeError) else type(ex).__name__}
+        # Preserve only numeric/allowlisted evidence before the disposable
+        # directory is cleaned. The original pass criteria are unchanged.
+        recovered_rows, malformed_audit = read_partial_audit(audit)
+        rows = recovered_rows if recovered_rows else rows
+        trace = summarize_audit(rows, turns)
+        events, malformed_events = partial_events(run.stdout if run is not None else getattr(ex, "stdout", None))
+        event_summary = summarize_events(events)
+        evidence = {"fixture_audit": trace, "malformed_audit_lines": malformed_audit,
+                    "client_events": event_summary, "malformed_event_lines": malformed_events}
+        thread = next((e.get("thread_id") for e in events if e.get("type") == "thread.started"), None)
+        if isinstance(thread, str):
+            try:
+                groups = rollout_step_groups(home, thread)
+                def bounded_steps(group):
+                    return sorted(i for i in group if 0 <= i <= 2147483647)[:EVIDENCE_LIMIT]
+                evidence["observed_replay_groups"] = len(groups)
+                evidence["first_replay_steps"] = [bounded_steps(g) for g in groups[:EVIDENCE_LIMIT]]
+                evidence["last_replay_steps"] = [bounded_steps(g) for g in groups[-EVIDENCE_LIMIT:]]
+            except (RuntimeError, ValueError, OSError, TypeError, KeyError, RecursionError):
+                evidence["rollout_diagnostics_unavailable"] = True
+        return {"agent":agent,"passed":False,"fixture_calls":trace["accepted_calls"],
+                "elapsed_s":time.perf_counter()-started,"failure_stage":stage,
+                "client_exit":run.returncode if run is not None else None,
+                "usage":event_summary["usage"],"failure_evidence":evidence,
+                "error":str(ex) if isinstance(ex,RuntimeError) else type(ex).__name__}
 
 
 def run_cli_phase(base,catalog,codex,transport,concurrency,turns,args,name):
@@ -180,6 +215,11 @@ def run_cli_phase(base,catalog,codex,transport,concurrency,turns,args,name):
         passed=passed and d.get("websocket_requests",0)==0
     return {"workload":name,"transport":transport,"agents":concurrency,"tool_calls_per_agent":turns,
             "passed":passed,"elapsed_s":elapsed,"fixture_calls":observed,"replayed_tool_results":replayed,
+            "successful_sessions":sum(r["passed"] for r in results),
+            "failed_sessions":sum(not r["passed"] for r in results),
+            "expected_fixture_calls":concurrency*turns,
+            "rejected_fixture_calls":sum(r.get("failure_evidence",{}).get("fixture_audit",{}).get("rejected_calls",0) for r in results),
+            "verified_fixture_calls_per_wall_s":replayed/max(elapsed,1e-6),
             "inter_tool_latency":latency(gaps),"tool_calls_per_wall_s":observed/max(elapsed,1e-6),
             "physical_main_generated_tokens_per_wall_s":d.get("generated_tokens",0)/max(elapsed,1e-6),
             "scheduler_step_tokens_per_wall_s":sessions.get("gen_tokens",0)/max(elapsed,1e-6),

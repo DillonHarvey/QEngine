@@ -466,3 +466,26 @@ adaptive reasoning limits are unchanged. Add CPU fixture cases for recovery,
 atomic dispatch, exhaustion and negative controls. Remaining: run the new
 CPU and real-client/live matrix gates, retain failed-agent evidence and
 aggregate turn-level usage, then address prefill/tool-choice and scheduling.
+
+### P0 evidence and cumulative usage follow-up
+
+Add bounded content-free client-turn aggregation to the existing request
+budget ledger, using explicit hashed thread/turn or session/turn metadata.
+Count retries and sampled partial generation without claiming exact usage
+on disconnect; separate unidentified requests and child threads. Merge
+observations across reporting replicas; retain only recent bounded state.
+No new fixed thinking or global output quota is imposed. The default
+rejection guard bounds confirmed stalls; arbitrary cross-response quota
+enforcement and broader semantic progress tracking remain future work.
+
+Preserve receipt-free failure evidence in real CLI benchmark reports before
+cleaning their isolated homes. Classify invalid receipt, out-of-order step,
+invalid step type and exhausted fixture; retain bounded step traces, event
+counts, available failed-session usage and observed replay groups. Do not
+change fixture inputs/results or acceptance criteria. Add useful verified
+tool calls per wall-second and separate rejection/guard counters.
+New pure CPU tests exercised locally (five tests); verify their committed
+blobs match the tested source. Complete adapter, real Codex and live GPU
+checks still need to run. Final-answer prefix reuse, tail latency, RAM
+access/eviction, tool-definition transfer and summary performance remain
+next phases.

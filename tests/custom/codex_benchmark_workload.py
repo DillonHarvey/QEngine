@@ -41,6 +41,10 @@ COUNTERS = (
     "prompt_build_ns", "prompt_encode_calls", "prompt_encode_ns", "prompt_prefix_hits",
     "prompt_prefix_tokens", "prompt_ram_segment_tokens", "prompt_disk_segment_tokens",
     "prompt_generated_segment_tokens", "prompt_new_tokenized_tokens", "websocket_parsed_requests",
+    "host_rejection_guidance_requests", "host_rejection_guard_attempts",
+    "host_rejection_guard_retries", "host_rejection_guard_stops",
+    "repetition_guidance_requests", "policy_rejection_guidance_requests",
+    "turn_budget_unattributed_responses",
 )
 POOL_EVENTS = ("grow", "move", "evict", "pause", "resume")
 SESSION_COUNTERS = ("requests", "errors", "gen_tokens", "prefill_tokens", "prefill_s", "steps", "seq_steps")

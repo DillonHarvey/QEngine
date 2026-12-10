@@ -217,6 +217,33 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(row["transport_delivered"])
         self.assertNotIn("private", json.dumps(stats))
 
+    def test_cumulative_turn_usage_from_real_request_ledger(self):
+        ledger = BudgetLedger()
+        metadata = {"client_metadata": {"x-codex-turn-metadata": json.dumps(
+            {"thread_id": "private-thread", "turn_id": "private-turn"})}}
+        with patch.dict("os.environ", QE_CODEX_BUDGET_TRACE="0"):
+            for rid, tokens in (("first", [11, 3]), ("second", [7])):
+                ledger.begin(rid, metadata, {}, None, "none", 100, False)
+                for count in tokens:
+                    index = ledger.start_attempt(rid, 100, None)
+                    ledger.observe(rid, index, {"completion_tokens": count}, "stop", 100-count, None)
+                ledger.terminal(rid, "completed", "stop", 0)
+                ledger.end(rid, True)
+            ledger.begin("third", metadata, {}, None, "none", 100, False)
+            index = ledger.start_attempt("third", 100, None)
+            ledger.native_progress("third", index, 5, {"output_limit": 100}, 0)
+            active = ledger.snapshot()["recent_turn_budgets"][0]
+            self.assertEqual((active["generated_tokens"], active["retry_generated_tokens"],
+                              active["active_requests"]), (26, 3, 1))
+            self.assertFalse(active["usage_complete"])
+            ledger.end("third", False)
+        stats = ledger.snapshot()
+        row = stats["recent_turn_budgets"][0]
+        self.assertEqual((row["generated_tokens"], row["responses_finished"],
+                          row["cancelled_responses"], row["unknown_usage_attempts"]), (26, 3, 1, 1))
+        self.assertNotIn("private-thread", json.dumps(stats))
+        self.assertNotIn("private-turn", json.dumps(stats))
+
     def test_live_budget_capacity_and_dashboard_snapshot(self):
         metrics = CodexDiagnostics()
         ledger = metrics.budget

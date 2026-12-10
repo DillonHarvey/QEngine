@@ -1,12 +1,13 @@
 """Synthetic, read-only sequential challenge MCP fixture (stdio JSON-RPC).
 
-The audit contains only step numbers, validity and timestamps, never receipts.
+The audit contains only step numbers, validity, rejection categories and timestamps, never receipts.
 All input data is supplied by the isolated benchmark runner.
 """
 import json
 import sys
 import time
 from pathlib import Path
+from codex_benchmark_evidence import rejection_reason
 
 
 def serve(config_path, audit_path):
@@ -39,11 +40,12 @@ def serve(config_path, audit_path):
             elif method=="tools/call" and message.get("params",{}).get("name")=="read_step":
                 args=message["params"].get("arguments") or {}
                 step=args.get("step")
-                valid=(completed<turns and type(step) is int and step==completed+1
-                       and args.get("receipt")==receipts[completed])
+                reason=rejection_reason(step, args.get("receipt"), completed, receipts)
+                valid=reason=="accepted"
                 with audit.open("a",encoding="utf-8") as f:
                     f.write(json.dumps({"step":step if type(step) is int else None,
-                                        "accepted":valid,"time_ns":time.time_ns()})+"\n")
+                                        "expected_step":completed+1 if completed<turns else None,
+                                        "accepted":valid,"reason":reason,"time_ns":time.time_ns()})+"\n")
                 if valid:
                     completed+=1
                     result=f"QE_STEP_DONE {step}\nQE_NEXT_STEP {step+1}\nQE_NEXT_RECEIPT {receipts[completed]}\nQE_REMAINING {turns-completed}"

@@ -37,6 +37,7 @@ CASES = (
     Case("completion", "cpu", "test_codex_completion.py", ("-v",), "Atomic tool dispatch, response lifecycle and recovery"),
     Case("commentary", "cpu", "test_codex_commentary.py", ("-v",), "Generic progress suppression, phase recovery, replay, summaries and transports"),
     Case("diagnostics", "cpu", "test_codex_diagnostics.py", ("-v",), "Telemetry, budgets, disconnect and retries"),
+    Case("p0-evidence", "cpu", "test_codex_p0_evidence.py", ("-v",), "Turn usage aggregation and receipt-free benchmark evidence"),
     Case("error-recovery", "cpu", "test_codex_error_recovery.py", ("-v",)),
     Case("summaries", "cpu", "test_codex_fast_summary.py", ("-v",)),
     Case("guard", "cpu", "test_codex_guard.py", ("-v",)),
