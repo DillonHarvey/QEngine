@@ -17,9 +17,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from codex_tool_protocol import ToolRegistry, output_content, chat_sse, validate_utf8_text, json_arguments
 from codex_completion import (TurnError, retries, validate_turn, accumulate_usage, checked_result,
                               checked_usage, checked_phase, resolve_message_phase, NONFINAL_PHASES,
-                              legacy_progress_prefixes, progress_candidate, response_usage,
+                              response_usage,
                               validate_call_envelopes, validate_request_options)
 from codex_guard import response_limit, retry_remaining, simple_greeting, repeated_progress_note
+from codex_commentary import (active as commentary_active_for, enabled as commentary_enabled,
+                              is_generic, candidate as commentary_candidate,
+                              suppress as suppress_commentary, prune_replay, plain_text as commentary_text)
 from codex_repetition import enabled as repetition_enabled, repetition_report
 from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
 from codex_error_recovery import recovery_guidance
@@ -400,6 +403,10 @@ async def generate_reasoning_summary(chat, req, body, model_name, reasoning, ans
         text = choice["message"].get("content")
         if not isinstance(text, str) or not text.strip() or choice.get("finish_reason") != "stop":
             return None
+        if commentary_enabled() and is_generic(text):
+            if metrics is not None:
+                metrics.add(generic_summary_suppressed=1)
+            return None
         return {"id": "rs_" + uuid.uuid4().hex, "type": "reasoning",
                 "summary": [{"type": "summary_text", "text": text.strip()}]}
     except Exception:
@@ -706,7 +713,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         retry_thinking_cap = None
         retried_invalid = False
         code_mode = registry.code_mode_exec is not None
-        progress_prefixes = legacy_progress_prefixes(translated)
+        commentary_active = commentary_active_for(translated)
         # Analyze original correlated results once per request, not each retry
         # or rendered history (which adds transport labels).
         repetition = None
@@ -724,9 +731,17 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 if repetition.polling:
                     metrics.add(repetition_polling_exempt_requests=1)
         recovery = recovery_guidance(translated["messages"], registry)
+        # Analyze the original correlated history; only the model-facing copy
+        # omits low-information preambles. Preserve wire/store fingerprints.
+        rendered_history = translated["messages"]
+        if commentary_active:
+            rendered_history, omitted, omitted_chars = prune_replay(rendered_history)
+            if not (native_events and body.get("generate") is False):
+                metrics.add(generic_replay_omitted=omitted, generic_replay_chars=omitted_chars)
         class TranslatedRequest(Request):
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
+            qe_codex_commentary_active = commentary_active
             qe_codex_prefill_only = native_events and body.get("generate") is False
             qe_codex_retain_kv = native_events
             qe_codex_greeting = greeting
@@ -737,7 +752,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             qe_parallel_tool_calls = body.get("parallel_tool_calls", True)
 
             async def json(self):
-                payload = copy.deepcopy(translated)
+                payload = copy.deepcopy({**translated, "messages": rendered_history})
                 payload["max_tokens"] = remaining
                 if retry_thinking_cap is not None:
                     payload["thinking_budget"] = retry_thinking_cap
@@ -931,7 +946,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 validate_call_envelopes(calls)
                 normalized = normalize_code_mode_calls(calls, registry)
                 validate_turn(text, normalized, finish, translated)
-                phase = resolve_message_phase(text, normalized, finish, explicit_phase, progress_prefixes)
+                phase = resolve_message_phase(text, normalized, finish, explicit_phase, commentary_active)
                 for call in normalized:
                     if call["id"] in prior_call_ids:
                         raise ValueError("Generated call ID was already used in this conversation.")
@@ -958,12 +973,21 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 count_tool_batch(max(1, len(calls)), 0, attempt)
                 reason = str(ex) if type(ex) is ValueError else "Malformed tool envelope."
                 raise TurnError("invalid_model_tool_call", reason, True) from ex
-        def invalid_attempt(ex):
+        def invalid_attempt(ex, text=None):
+            if ex.code == "nonterminal_model_response" and commentary_active and is_generic(text):
+                metrics.add(generic_terminal_rejected=1)
             if ex.code in ("nonterminal_model_response", "conflicting_model_phase"):
                 metrics.add(nonterminal_response_attempts=1)
             if ex.code == "invalid_model_tool_call":
                 metrics.add(invalid_tool_attempts=1, unknown_tool_attempts=int(
                     str(ex) == "The generated tool is unavailable."))
+
+        def omit_generated(text, calls, phase, finish):
+            if suppress_commentary(text, calls, phase, finish, commentary_active):
+                metrics.add(generic_commentary_suppressed=1,
+                            generic_commentary_chars=len(commentary_text(text)))
+                return True
+            return False
 
         def retry_note(attempt, ex):
             nonlocal correction, retried_invalid
@@ -977,8 +1001,13 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     "The previous generation did not provide a valid continuation or terminal answer. "
                     "If the requested work remains, issue the next necessary available tool call. "
                     "If the work is complete or blocked, provide the actual result or explain the blocker. "
-                    "Do not return an investigation announcement alone or claim unfinished work is done."
+                    "Use the actual tool schema and confirmed results. Do not return vague progress alone "
+                    "or claim unfinished work is done."
                 )
+                if attempt:
+                    correction += (" Previous correction did not resolve the problem. Do not repeat "
+                                   "the same narration. Take a concrete authorized action or identify the "
+                                   "specific blocker with the evidence already available.")
             elif ex.code == "generation_interrupted":
                 correction = ("The previous generation was interrupted before a valid continuation. "
                               "Use confirmed tool results and existing files. Make the next necessary "
@@ -1013,7 +1042,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     metrics.budget.validate(rid, attempt, len(items))
                 except TurnError as ex:
                     metrics.budget.validate(rid, attempt, error=ex.code)
-                    invalid_attempt(ex)
+                    invalid_attempt(ex, msg.get("content"))
                     if ex.retry and attempt < retry_limit and remaining > 0:
                         retry_note(attempt, ex)
                         first_usage = first_usage if first_usage is not None else current_usage
@@ -1031,6 +1060,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     msg.pop("tool_calls", None)
                 if result.get("qe_tool_parse_error"):
                     msg["content"] = ""
+                if omit_generated(msg.get("content"), calls, phase, finish):
+                    msg["content"] = None if calls else ""
                 msg.pop("phase", None)
                 if isinstance(msg.get("content"), str) and msg["content"].strip():
                     output = [message(msg["content"], phase)] + items
@@ -1125,7 +1156,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                     # tool batch is validated. Longer answers still stream.
                                     buffer_text = (mid is None and
                                                    (code_mode or explicit_phase in NONFINAL_PHASES
-                                                    or (explicit_phase is None and progress_candidate(text, progress_prefixes))))
+                                                    or (commentary_active and commentary_candidate(text))))
                                     if mid is None and text.strip() and (not buffer_text or len(text) >= 1024):
                                         # Explicit nonfinal phases are safe to announce. A final
                                         # phase is only published after complete validation.
@@ -1155,7 +1186,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                         metrics.budget.validate(rid, attempt, len(items))
                     except TurnError as ex:
                         metrics.budget.validate(rid, attempt, error=ex.code)
-                        invalid_attempt(ex)
+                        invalid_attempt(ex, text)
                         # No retries after sending visible output, and no tools have been dispatched yet.
                         if ex.retry and mid is None and attempt < retry_limit and remaining > 0:
                             retry_note(attempt, ex)
@@ -1173,6 +1204,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                             output.append(mid)
                         yield event("response.failed", response=failed(ex, u, output))
                         return
+                    # Never retract published output. Candidate prefixes were
+                    # held until validation; valid calls still dispatch once.
+                    if mid is None and omit_generated(text, calls, phase, finish):
+                        text = ""
                     if mid is None and text.strip():
                         mid = message("", phase)
                         yield event("response.output_item.added", output_index=0, item=dict(mid, status="in_progress", content=[]))

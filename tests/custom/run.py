@@ -35,6 +35,7 @@ CASES = (
     Case("token-cache", "cpu", "test_persistent_cache.py", ("-v", "TokenTests"), "Persistent exact token IDs and namespace isolation"),
     Case("cache-identity", "cpu", "test_persistent_cache.py", ("-v", "IdentityTests"), "Model, template, tokenizer and shard identity"),
     Case("completion", "cpu", "test_codex_completion.py", ("-v",), "Atomic tool dispatch, response lifecycle and recovery"),
+    Case("commentary", "cpu", "test_codex_commentary.py", ("-v",), "Generic progress suppression, phase recovery, replay, summaries and transports"),
     Case("diagnostics", "cpu", "test_codex_diagnostics.py", ("-v",), "Telemetry, budgets, disconnect and retries"),
     Case("error-recovery", "cpu", "test_codex_error_recovery.py", ("-v",)),
     Case("summaries", "cpu", "test_codex_fast_summary.py", ("-v",)),

@@ -23,3 +23,14 @@ In default Codex adaptive mode, do not reintroduce fixed effort-based thinking c
 ## Test ownership
 
 Keep upstream tests outside `tests/custom/` identical to the selected upstream revision. Add fork regression cases inside `tests/custom/` and register them in its `run.py` catalog. Use `python tests/custom/run.py --list` to select independent cases. Preserve both positive and negative checks, native assertions in Release, and explicit skipped/blocked results. Do not count scripted CPU tests as live GPU acceptance. Update `tests/custom/README.md` and PROGRESS.md for new features or verified gates.
+
+## Commentary completion
+
+Keep low-information commentary handling bounded and deterministic. Retry
+unsupported progress-only termination before publication within the existing
+budget or report explicit failure. Suppress only whole generic tool captions
+after validation; preserve useful updates, literal requests, partial answers,
+tool identity, host permissions and canonical history. Keep the native prompt
+policy stable for prefill and replay. Run the independent commentary,
+completion, repetition, diagnostics, summaries and HTTP/WebSocket tests.
+Scripted CPU fixtures do not prove live Qwen task completion.

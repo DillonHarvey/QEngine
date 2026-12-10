@@ -7,6 +7,7 @@ import os
 import re
 
 from codex_guard import repeated_progress_count
+from codex_commentary import is_generic
 from codex_error_recovery import CODE_HEADER, TRUNCATED
 
 MAX_MESSAGES = 256
@@ -342,7 +343,9 @@ _SYNONYMS = {"checking": "check", "checked": "check", "inspect": "check", "inspe
              "details": "detail", "issues": "issue", "problems": "issue", "problem": "issue"}
 
 
-def _signature(value, cap=2000):
+def _signature(value, cap=2000, *, commentary=False):
+    if commentary and is_generic(value):
+        return Counter({"__generic_progress__": 1})
     raw = _text(value, cap)
     if not raw or any(x in raw for x in (chr(96), "<tool_call>", "<function=", "*** Begin Patch")):
         return None
@@ -435,7 +438,7 @@ def _observed(batch, identities):
         identity = identities.get(name)
         op = replace(op, code_mode=(identity[-1] if identity else name) == "exec")
         observations.append((op, _outcome(op, msg, raw)))
-    return observations, _signature(caption), _signature(reasoning, 4000), size
+    return observations, _signature(caption, commentary=True), _signature(reasoning, 4000), size
 
 
 def repetition_report(messages, identities=None):

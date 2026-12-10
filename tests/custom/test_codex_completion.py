@@ -392,10 +392,16 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(len(requests), 2)
             out = response[-1]["response"]["output"] if streaming else response.json()["output"]
             self.assertEqual(out[0]["content"][0]["text"], "The file was updated.")
-        # No history evidence of the loop: do not classify arbitrary answers.
-        requests, events = self.run_case([lambda: chunks([{"content": phrase}])])
-        self.assertEqual(len(requests), 1)
+        # First occurrence must also recover, without any previous caption.
+        requests, events = self.run_case([lambda: chunks([{"content": phrase}]),
+                                          lambda: chunks([{"content": "Verified."}])])
+        self.assertEqual(len(requests), 2)
         self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["text"], "Verified.")
+        requests, events = self.run_case([lambda: chunks([{"content": phrase}])],
+                                         extra={"tools": [], "input": "Repeat exactly: " + phrase})
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["text"], phrase)
 
     def test_usage_total_and_nullable_details(self):
         _, events = self.run_case([lambda: chunks([{"content": "ok"}], usage={

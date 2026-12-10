@@ -34,6 +34,7 @@ jobs:
       - run: python tests/custom/test_codex_models.py -v
       - run: python tests/custom/test_codex_tool_protocol.py -v
       - run: python tests/custom/test_codex_completion.py -v
+      - run: python tests/custom/test_codex_commentary.py -v
       - run: python tests/custom/test_codex_phase1_acceptance.py -v
       - run: python tests/custom/test_codex_p0_model_probe.py -v
       - run: python tests/custom/test_codex_guard.py -v

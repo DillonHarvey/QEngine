@@ -107,6 +107,9 @@ _PROGRESS_NOTE = (
 
 
 def _progress_signature(content):
+    from codex_commentary import is_generic
+    if is_generic(content):
+        return ("__generic_progress__",)
     if isinstance(content, list):
         if not all(isinstance(p, dict) and p.get("type") in ("text", "output_text")
                    and isinstance(p.get("text"), str) for p in content):

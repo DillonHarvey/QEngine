@@ -1,5 +1,6 @@
 """Response completion checks shared by streaming and non-streaming Codex requests."""
 import os
+from codex_commentary import is_generic
 
 
 class TurnError(ValueError):
@@ -114,53 +115,8 @@ def checked_phase(value):
     return value
 
 
-# A narrow legacy fallback, not a classifier of arbitrary prose. Require
-# a prior occurrence of the same generic narration attached to a tool call
-# in the current task; otherwise the unphased provider remains authoritative.
-_LEGACY_PROGRESS = (
-    "i need to investigate this further. let me check the details.",
-    "i need to investigate this further.",
-    "let me check the details.",
-)
-
-
-def legacy_progress_prefixes(translated):
-    if os.environ.get("QE_CODEX_PROGRESS_GUIDANCE", "1") == "0":
-        return ()
-    messages = translated.get("messages") or []
-    if (not messages or messages[-1].get("role") != "tool"
-            or not translated.get("tools") or translated.get("tool_choice") not in (None, "auto")):
-        return ()
-    found = set()
-    for m in reversed(messages[-32:]):
-        if m.get("role") == "user":
-            break
-        if m.get("role") != "assistant" or not m.get("tool_calls"):
-            continue
-        if m.get("phase") in ("partial_answer", "final_answer"):
-            continue
-        text = m.get("content")
-        if isinstance(text, list):
-            parts = text[:8]
-            if not all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in parts):
-                continue
-            text = "".join(p["text"][:256] for p in parts)
-        if isinstance(text, str):
-            text = " ".join(text[:256].casefold().split())
-            found.update(prefix for prefix in _LEGACY_PROGRESS if text.startswith(prefix))
-    return tuple(sorted(found))
-
-
-def progress_candidate(text, prefixes):
-    # This runs on streamed text. Never normalize a growing full answer.
-    if not prefixes or len(text) > 256:
-        return False
-    value = " ".join(text.casefold().split())
-    return bool(value) and any(prefix.startswith(value) for prefix in prefixes)
-
-
-def resolve_message_phase(text, calls, finish, explicit=None, progress_prefixes=()):
-    """Preserve known phases; never treat explicit nonterminal text as completion."""
+def resolve_message_phase(text, calls, finish, explicit=None, guard_generic=False):
+    """A terminal answer must be distinct from a progress-only announcement."""
     explicit = checked_phase(explicit)
     if finish in ("length", "content_filter"):
         return explicit if explicit in NONFINAL_PHASES else None
@@ -168,9 +124,7 @@ def resolve_message_phase(text, calls, finish, explicit=None, progress_prefixes=
         if explicit == "final_answer":
             raise TurnError("conflicting_model_phase", "QEngine declared a final answer while requesting additional tools.", True)
         return explicit or "commentary"
-    if explicit in NONFINAL_PHASES or (explicit is None and isinstance(text, str)
-            and progress_prefixes and len(text) <= 256
-            and " ".join(text.casefold().split()) in progress_prefixes):
+    if explicit in NONFINAL_PHASES or (guard_generic and is_generic(text)):
         raise TurnError("nonterminal_model_response",
                         "QEngine stopped after nonterminal progress text without an executable continuation.", True)
     return explicit or "final_answer"

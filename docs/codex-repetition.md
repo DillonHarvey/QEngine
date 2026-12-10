@@ -58,3 +58,12 @@ on the target server. Compaction or truncated replay can remove old evidence;
 arbitrary JS, external workspace changes and opaque errors are not semantically
 understood. Repetition guidance cannot guarantee model compliance, and no
 automatic tool rejection is introduced because retries can be legitimate.
+
+## Short generic commentary
+
+Whole generic captions receive a canonical signature even when removing filler
+words leaves fewer than four terms. Recognized variants can match across
+different legitimate tool actions. The existing bounded advisory thresholds
+remain; actual suppression and nonterminal recovery are independent and require
+complete tool validation. See docs/codex-completion.md for enforcement, flags,
+literal-output exemptions and metrics.

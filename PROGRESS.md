@@ -333,3 +333,18 @@ old ordering bug and passed the revised SQL in four scenarios; the revised
 parser skip pattern matched the supplied output. Full repository and Windows
 test execution after this patch remains pending. Keep native, host and
 live GPU validation separate.
+
+## Generic commentary and completion upgrade
+
+Original source baseline 7d203c15e93ba0901fd89bef941a619ce0517a56; integrated
+on top of 86f8052fc856391f9ab198216379439ee202bdd2 without overwriting the
+intervening response-store, dashboard or runner changes. Fixed the semantic
+short-caption blind spot and the first-occurrence false-completion path. Added
+bounded whole text classification, retry before visible output, validated
+caption suppression, model-facing replay cleanup, native tool-continuation
+phase, stable prompt policy, auxiliary summary filtering and aggregate
+diagnostics. Updated the old regression expecting first-time completion and
+registered independent custom commentary tests in the runner and CPU CI.
+Upstream tests are unchanged. Verification status at implementation: CI
+execution and live RTX 3090/Qwen and Windows Codex acceptance are outstanding.
+See docs/codex-completion.md.

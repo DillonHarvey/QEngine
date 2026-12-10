@@ -5018,6 +5018,9 @@ def build_app(gen: Generator, args):
             if adaptive:
                 adaptive_action = standalone_action(messages)
                 messages = policy_messages(messages)
+            if is_codex and getattr(req, "qe_codex_commentary_active", False):
+                from codex_commentary import policy_messages as commentary_policy
+                messages = commentary_policy(messages)
             prompt_options = {}
             if is_codex:
                 prompt_options["measure_codex"] = True
@@ -5180,7 +5183,10 @@ def build_app(gen: Generator, args):
                             yield chunk({"tool_calls": tool_calls_out(calls)})
                         finish = "tool_calls" if calls else st["finish"]
                         lp_buf.extend(st.get("logprobs", ()))
-                        yield chunk({}, finish)
+                        # Native parsed calls explicitly signal a continuation;
+                        # the adapter validates the complete batch before publishing.
+                        phase = {"phase": "commentary"} if is_codex and calls else {}
+                        yield chunk(phase, finish)
                         # usage in its own chunk with empty choices (OpenAI stream_options.include_usage)
                         last = {"id": rid, "object": "chat.completion.chunk", "created": created,
                                 "model": model_name, "choices": [], "usage": usage(st)}
@@ -5233,6 +5239,8 @@ def build_app(gen: Generator, args):
             msg["reasoning_content"] = parts["reasoning"] if raw else parts["reasoning"].strip()
         if calls:
             msg["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in tool_calls_out(calls)]
+            if is_codex and st["finish"] not in ("length", "content_filter"):
+                msg["phase"] = "commentary"
         log_stats("chat", st)
         choice = {"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else st["finish"]}
         if logprobs is not None:

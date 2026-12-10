@@ -19,6 +19,7 @@ python tests/custom/run.py token-cache
 python tests/custom/run.py response-store
 python tests/custom/run.py tool-protocol
 python tests/custom/run.py repetition
+python tests/custom/run.py commentary
 python tests/custom/run.py gpu-telemetry
 python tests/custom/run.py hybrid-kv
 ```

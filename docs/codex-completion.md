@@ -31,16 +31,60 @@ Regression coverage: `python tests/custom/test_codex_completion.py -v` and `pyth
 
 ## Phase 1: explicit phase continuation and reconnect safety
 
-The adapter accepts the internal chat backend's optional `message.phase` / `delta.phase` values `commentary`, `partial_answer` and `final_answer`, validates consistency, and preserves a nonfinal phase with a validated tool batch. A nonfinal message without a continuation or a final phase with tools is rejected and may receive a bounded corrective retry before visible output. Legacy Qwen generation does not have to emit these fields; absent explicit metadata, validated tool preambles and ordinary terminal answers retain the existing fallback. A narrowly scoped fallback catches the exact generic investigation narration observed in the supplied transcript only when the same narration previously accompanied a tool call in the current task and the new result is a tool continuation. `QE_CODEX_PROGRESS_GUIDANCE=0` disables this heuristic, not explicit phase validation. No arbitrary prose classifier or task-success claim is introduced. Explicit partial answers are supported with tool calls; multiple phase-changing assistant messages inside a single native generation remain unsupported.
+The adapter accepts the internal chat backend's optional `message.phase` / `delta.phase` values `commentary`, `partial_answer` and `final_answer`, validates consistency, and preserves a nonfinal phase with a validated tool batch. A nonfinal message without a continuation or a final phase with tools is rejected and may receive a bounded corrective retry before visible output. Legacy Qwen generation does not have to emit these fields; absent explicit metadata, validated tool preambles and ordinary terminal answers retain the existing fallback. The generic commentary guard described below supersedes the history-dependent exact-prefix fallback. `QE_CODEX_PROGRESS_GUIDANCE=0` disables this heuristic, not explicit phase validation. No arbitrary prose classifier or task-success claim is introduced. Explicit partial answers are supported with tool calls; multiple phase-changing assistant messages inside a single native generation remain unsupported.
 
 Tool-result fingerprints include nondefault execution status so a pending result cannot be mistaken for a completed or failed result on replay. Both HTTP and WebSocket use `previous_response_not_found` for unavailable or wrong-scope previous responses; the client can explicitly replay its own input. On socket disconnect, cancelled inference is closed and request state is released. QEngine does not execute or cancel client-owned tools; Codex owns those lifecycles. Token totals are derived from reported input/output counts and nullable details are normalized. Real CLI smoke scenarios exercise commentary, partial answer, a yielded JavaScript cell, wait, and final answer on both transports. Hardware inference and actual task success remain separate verification gates.
 
 
 ## Phase 1: replica and compaction failure boundaries
 
-The HTTP replica relay enforces contiguous event sequence numbers and stable response identity. A torn worker stream retains already-delivered assistant text and completed items in a terminal failure, closes open text items as incomplete, and does not synthesize completed tool calls from partial arguments. The router retains its existing 404 status for an unavailable stored owner but supplies the same `previous_response_not_found` code as the direct adapter. No side-effecting call is automatically replayed by QEngine. Compaction validates its backend result and fails explicitly without returning a replacement context when generation is malformed, unfinished or nonterminal. Shared usage formatting normalizes both inference and compaction. Legacy progress-prefix checks are bounded to small text windows and do not repeatedly process long streamed answers.
+The HTTP replica relay enforces contiguous event sequence numbers and stable response identity. A torn worker stream retains already-delivered assistant text and completed items in a terminal failure, closes open text items as incomplete, and does not synthesize completed tool calls from partial arguments. The router retains its existing 404 status for an unavailable stored owner but supplies the same `previous_response_not_found` code as the direct adapter. No side-effecting call is automatically replayed by QEngine. Compaction validates its backend result and fails explicitly without returning a replacement context when generation is malformed, unfinished or nonterminal. Shared usage formatting normalizes both inference and compaction. Generic commentary prefix checks are bounded to small text windows and do not repeatedly process long streamed answers.
 
 
 ## Phase 1 acceptance gate
 
 Malformed tool envelopes and invalid adapter options are rejected before tool dispatch. Explicit result references must resolve consistently; historical client outputs preserve media and status without attaching to unrelated calls. The phase-specific real-client gate reproduces a one-setting TOML edit in a disposable workspace and CODEX_HOME, validates exact target bytes and an unrelated file, requires a readback confirmation, and records command counts, retries, token usage and elapsed time. The at-most-eight shell execution target is reported separately from correctness. CI runs `python tests/custom/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json` with a real CLI and controlled backend, including nonterminal-response recovery on both transports. On an idle local QEngine server run `python tests/custom/codex_phase1_acceptance.py --effort xhigh --trials 3 --report codex-phase1-live.json`. Do not use `--scripted` for GPU acceptance. The full live matrix in `docs/codex-code-mode-acceptance.md` remains the broader hardware gate. No adapter can independently prove completion of arbitrary tasks; verify real task effects. Native Qwen's unphased generation still uses the documented compatibility fallback.
+
+## Generic commentary guard (default on)
+
+Tool-enabled Responses requests now recognize bounded, whole low-information
+announcements even on their first occurrence. Case, punctuation, whitespace,
+short variants and combinations are handled without classifying arbitrary prose.
+A standalone announcement with no continuation raises nonterminal_model_response
+and uses the existing bounded corrective retry budget before exposing text.
+Exhausted retries fail explicitly. No tool is fabricated, forced or re-executed.
+Native parsed tool batches carry commentary phase; final-answer phase is
+assigned after terminal validation. Native Qwen does not emit semantic
+partial-answer markers; explicit provider partial answers remain supported.
+
+Validated tool batches accompanied only by generic narration omit that narration
+from the wire output and newly saved assistant history. The complete tool batch,
+IDs, arguments, results, usage and terminal events are preserved. Potentially
+generic short stream prefixes are buffered until divergence or validation;
+substantive text streams normally and published text is never retracted.
+Output-length and content-filter terminations remain incomplete.
+
+Old generic tool preambles are omitted only from the model-facing copy of
+history, leaving canonical history and wire fingerprints intact. Repetition
+analysis examines original correlated results. Preserve useful commentary,
+reasoning, tool outputs, final and partial answers, quoted/code examples,
+tool-free/no-tool requests and explicit literal output. An auxiliary reasoning
+summary containing only generic narration is omitted; automatic tool summaries
+remain enabled. The stable native prompt policy encourages action instead of
+announcements. A repeated failed correction escalates without bypassing the
+existing retry budget, explicit client constraints or tool permissions.
+No cache namespace or token ID is rewritten; changed rendered prompts can
+naturally miss old prefixes.
+
+QE_CODEX_COMMENTARY_GUARD=0 disables the new enforcement independently;
+QE_CODEX_PROGRESS_GUIDANCE=0 also disables it for legacy rollback compatibility.
+Explicit phase validation remains mandatory. GET /v1/codex/diagnostics reports
+generic_terminal_rejected, generic_commentary_suppressed,
+generic_commentary_chars, generic_replay_omitted, generic_replay_chars and
+generic_summary_suppressed. Replica aggregation includes these counters.
+Character counts measure omitted text, not estimated token savings.
+
+Run python tests/custom/run.py commentary completion repetition diagnostics summaries http-websocket.
+Run the existing live native-patch and live-regression suites on the actual
+checkpoint separately. This is not proof that the model completed an arbitrary
+user task; useful task effects and real GPU behavior require live verification.

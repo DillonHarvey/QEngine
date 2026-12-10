@@ -161,6 +161,19 @@ class RepetitionTests(unittest.TestCase):
         self.assertEqual(self.kinds(r)["reasoning"], 3)
         self.assertIn("Continue necessary polling", r.note)
 
+    def test_short_generic_commentary_across_different_reads(self):
+        for i, caption in enumerate(("I need to investigate this further.",
+                                     "Let me check the details.",
+                                     "I'll look into this further")):
+            r = self.shell("cat file%d.txt" % i, "different evidence %d" % i,
+                           caption=caption)
+        self.assertEqual(self.kinds(r).get("commentary"), 3)
+        self.assertIn("generic progress narration", r.note)
+        self.assertNotIn("read", self.kinds(r))
+        self.history.append({"role": "user", "content": "Next task"})
+        self.assertNotIn("commentary", self.kinds(self.shell(
+            "cat new.txt", "new", caption="I need to investigate this further.")))
+
     def test_unknown_mutations_and_new_tasks_clear_evidence(self):
         for _ in range(2):
             self.shell("cat file.txt", "unchanged")
