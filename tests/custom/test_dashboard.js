@@ -88,15 +88,15 @@ async function dashboardSmoke(html) {
   select("memory");assert(node("poollegend").innerHTML.includes("2,000")&&node("token-cache-meter").attributes["aria-valuenow"]==="50","Memory metrics");
   assert(node("live-kv-tiers").innerHTML.includes("RAM overflow tokens"),"Live overflow tier");
   select("hardware");assert(node("gpus").innerHTML.includes("87%")&&node("gpus").innerHTML.includes("225 W"),"GPU readings");
-  assert(node("gpus").innerHTML.includes("Gigabyte AORUS GeForce RTX 5070 MASTER 12G")&&node("gpus").innerHTML.includes("Board part number")&&node("gpus").innerHTML.includes("10de:2f04:1458:1234"),"Full GPU name and source");
+  assert(node("gpus").innerHTML.includes("Gigabyte AORUS GeForce RTX 5070 MASTER 12G")&&node("gpus").innerHTML.includes("Board part number")&&!node("gpus").innerHTML.includes("10de:2f04:1458:1234")&&!node("gpus").innerHTML.includes("Name source")&&!node("gpus").innerHTML.includes("PCI hardware ID"),"Full GPU name without diagnostic IDs");
   message({...sample,gpus:[sample.gpus[0],{i:1,gpu_display_name:"MSI RTX 3090 VENTUS 3X OC",gpu_name_source:"PCI subsystem database"},{i:2,gpu_name:"<img src=x>"}]});
   assert(node("gpus").innerHTML.includes("MSI RTX 3090 VENTUS 3X OC")&&node("gpus").innerHTML.includes("Gigabyte AORUS GeForce RTX 5070 MASTER 12G"),"Independent GPU names");
   assert(!node("gpus").innerHTML.includes("<img src=x>")&&node("gpus").innerHTML.includes("&lt;img src=x&gt;"),"GPU names escaped");
   message(sample);
   assert(node("gpus").innerHTML.includes("VRAM temperature")&&node("gpus").innerHTML.includes("92 °C"),"VRAM temperature");
-  assert(node("gpus").innerHTML.includes("Gen 4 ×4")&&node("gpus").innerHTML.includes("Gen 4 ×16")&&node("gpus").innerHTML.includes("00000000:05:00.0"),"PCIe current and maximum link");
+  assert(node("gpus").innerHTML.includes("Gen 4 ×4")&&!node("gpus").innerHTML.includes("Gen 4 ×16")&&!node("gpus").innerHTML.includes("00000000:05:00.0")&&!node("gpus").innerHTML.includes("PCIe maximum")&&!node("gpus").innerHTML.includes("PCIe bus ID"),"PCIe current link only");
   message({...sample,gpus:[{...sample.gpus[0],pcie_gen:1,pcie_width:1,mem_temp:88,mem_temp_source:"NVAPI"}]});
-  assert(node("gpus").innerHTML.includes("Gen 1 ×1")&&node("gpus").innerHTML.includes("88 °C (NVAPI)"),"Live link and NVAPI temperature update");
+  assert(node("gpus").innerHTML.includes("Gen 1 ×1")&&node("gpus").innerHTML.includes("88 °C")&&!node("gpus").innerHTML.includes("(NVAPI)"),"Live link and NVAPI temperature update");
   message({...sample,gpus:[{i:0,temp:65,clock:1500,pcie_gen:3,pcie_width:null}]});
   assert(node("gpus").innerHTML.includes("Gen 3")&&node("gpus").innerHTML.includes("N/A")&&!node("gpus").innerHTML.includes("92 °C")&&!node("gpus").innerHTML.includes("Gen 4 ×16"),"Missing or partial telemetry clears stale values");
   message({...sample,gpus:[]});assert(node("gpus").innerHTML.includes("No GPU telemetry"),"Stale GPU readings");
