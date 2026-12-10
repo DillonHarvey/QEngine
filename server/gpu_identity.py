@@ -46,23 +46,31 @@ def _pci_pair(value):
     return f"{vendor:04x}", f"{device:04x}"
 
 
-@lru_cache(maxsize=1)
-def _database():
+def _file_version(path):
     try:
-        data = json.loads((_ROOT / "gpu_pci_ids.json").read_text(encoding="utf-8"))
+        s = path.stat()
+        return (s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=4)
+def _read_names(path, version):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-@lru_cache(maxsize=1)
+def _database():
+    path = _ROOT / "gpu_pci_ids.json"
+    return _read_names(path, _file_version(path))
+
+
 def _local_names():
-    path = os.environ.get("QENGINE_GPU_NAMES_FILE") or str(_ROOT / "gpu_names.local.json")
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return {k.lower(): v for k, v in data.items()} if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    path = Path(os.environ.get("QENGINE_GPU_NAMES_FILE") or str(_ROOT / "gpu_names.local.json"))
+    return {k.lower(): v for k, v in _read_names(path, _file_version(path)).items()}
 
 
 def _model(name):

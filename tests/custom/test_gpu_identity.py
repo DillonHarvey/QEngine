@@ -77,6 +77,16 @@ class GpuIdentityTests(unittest.TestCase):
         other.busId = b"00000000:01:00.0"
         self.assertEqual(gi.gpu_identity(nv(), 1, other)["gpu_display_name"], "Board A")
 
+    def test_database_cache_reloads_changed_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "gpu_pci_ids.json"
+            path.write_text('{"subsystems": {}}', encoding="utf-8")
+            first = gi._read_names(path, gi._file_version(path))
+            self.assertEqual(first, {"subsystems": {}})
+            path.write_text('{"subsystems": {"10de:2204:1458:4039": "WATERFORCE"}}', encoding="utf-8")
+            self.assertEqual(gi._read_names(path, gi._file_version(path))["subsystems"]["10de:2204:1458:4039"], "WATERFORCE")
+
     def test_missing_or_invalid_ids(self):
         self.assertTrue(all(x is None for x in gi.gpu_identity(object(), 0, None).values()))
         self.assertEqual(gi.gpu_identity(nv(), 0, None)["gpu_display_name"], "NVIDIA GeForce RTX 5070")
