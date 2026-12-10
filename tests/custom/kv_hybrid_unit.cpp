@@ -20,6 +20,18 @@ int main() {
     assert(periods(9999, 1000, 3) == 3);
     assert(periods(-1, 1000, 20) == 0);
     assert(periods(1, 0, 20) == 0);
+    // Active-first promotion only targets a lower region intersecting VRAM.
+    assert(promote_to(20, 4, 12));
+    assert(promote_to(8, 0, 12));
+    assert(!promote_to(20, 13, 12)); // RAM -> RAM gives no VRAM benefit
+    assert(!promote_to(4, 4, 12));
+    assert(!promote_to(4, -1, 12));
+    // Never discard a RAM owner for a queued, stale, missing or busy SSD file.
+    assert(disk_committed(7, 7, true, false));
+    assert(!disk_committed(7, 6, true, false));
+    assert(!disk_committed(7, 7, false, false));
+    assert(!disk_committed(7, 7, true, true));
+    assert(!disk_committed(0, 0, true, false));
     // Simulate the ordered nonoverlapping chunks of the actual slot mover.
     auto move = [&](size_t src, size_t dst, size_t n) {
         std::vector<int> gpu(boundary), ram(20), expected(32);

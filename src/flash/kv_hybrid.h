@@ -34,4 +34,16 @@ inline size_t spill_rows(size_t logical_rows, size_t resident_rows) {
     return logical_rows > resident_rows ? logical_rows - resident_rows : 0;
 }
 
+// Move only toward the resident tier. A lower all-VRAM placement may also
+// coalesce a gap for the next active request; never shuffle RAM-only regions.
+inline bool promote_to(int base, int target, int resident) {
+    return target >= 0 && target < base && target < resident;
+}
+
+// A successful write of the *current* snapshot and a still-indexed, unprotected
+// file are required before dropping its in-memory owner.
+inline bool disk_committed(uint64_t current, uint64_t saved, bool indexed, bool busy) {
+    return current != 0 && current == saved && indexed && !busy;
+}
+
 }  // namespace qe_kvhybrid

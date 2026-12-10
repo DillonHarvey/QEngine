@@ -2671,6 +2671,7 @@ class Generator:
                                     mp = getattr(e, "mem_pressure", None)
                                     if mp is not None:
                                         mp()
+                                    self.metrics.engine_snapshot(e.pool_info(), {})
                                 except Exception:
                                     pass
                                 finally:
@@ -2688,6 +2689,7 @@ class Generator:
                         self.cv.release()
                         try:
                             e.mem_guard()
+                            self.metrics.engine_snapshot(e.pool_info(), {})
                             tick = getattr(e, "idle_tick", None)  # [dsv4-rel8-giveback] (DSV4) only here: never while queued
                             if tick is not None and not self.queue and not self.ctrl:
                                 tick()

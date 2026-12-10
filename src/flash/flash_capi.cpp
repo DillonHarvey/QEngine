@@ -58,6 +58,7 @@
 #include "guard_rule.h"
 #include "constrained_step.h"
 #include "kv_evict.h"
+#include "kv_hybrid.h"
 #include "repeat_prefix.h"
 #include "host_slabs.h"
 #include "kv_disk.h"
@@ -443,8 +444,8 @@ struct Conv {
     int parked = 0;                           // [qfn-ttft-park] parked replies of it (qe_park): its archive copy is never evicted
     // the disk cache (FE::dk): its file, what that file holds, when it was last queued; dk_no: a part read back for a branch, never written
     std::string dk_path;
-    uint64_t dk_sig = 0;
-    double dk_ms = -1e18;
+    uint64_t dk_sig = 0, dk_saved_sig = 0;  // queued vs successfully committed snapshot
+    double dk_ms = -1e18, dk_loaded_ms = -1e18, cold_attempt_ms = -1e18;
     bool dk_no = false;
     int turns = 0;                            // [dyn-slots-r1] starts of it (requests; a fork starts at 0): a warm idle one (slot_policy.h)
 };
@@ -519,6 +520,7 @@ struct Slot {
     std::vector<std::shared_ptr<Seg>> f_segs;
     unsigned long long used = 0;
     double idle_ms = 0;       // when its last reply ended (qe_release; 0: never released)
+    double cold_retry_ms = 0; // backoff after a refused optional cold archive copy
     double retain_until = 0;  // soft Codex idle lease; never prevents admission under pressure
     // draft statistics since the slot was created (qe_draft_stats): steps, MTP drafted / accepted, lookup drafted / accepted
     long long ds[5] = {0, 0, 0, 0, 0};
@@ -1158,12 +1160,12 @@ struct FE {
     // valid KV positions of a slot (its tokens + the rows of a step past them)
     int kv_len(const Slot& q) const { return std::min(q.cap * period, (int)q.hist.size() + MAXP + 1); }
     // first gap of `need` periods not used by any slot but `skip`
-    int find_gap(int need, int skip) const {
+    int find_gap(int need, int skip, int floor = 0) const {
         std::vector<std::pair<int, int>> used;
         for (int i = 0; i < (int)sl.size(); i++)
             if (i != skip && sl[i].cap) used.push_back({sl[i].base, sl[i].base + sl[i].cap});
         std::sort(used.begin(), used.end());
-        int at = 0;
+        int at = std::max(0, floor);
         for (auto& [a, b] : used) {
             if (a - at >= need) return at;
             at = std::max(at, b);
@@ -1326,6 +1328,9 @@ struct FE {
                     fixed += sl[i].cap;
             if (fixed + need > np) return false;
         }
+        // An incoming request may use a lower VRAM gap instead of overflowing
+        // behind a completed conversation. Do not disturb any in-flight prefill.
+        if (!q.cap && !q.active) prefer_vram_for(s, need, protect);
         const double t0 = now_ms();
         auto free_above = [&]() {
             if (q.base + need > np) return false;
@@ -1545,7 +1550,7 @@ struct FE {
             const bool keep_it = budget && kve::reachable(*c);
             const int id = c->id, prio = c->prio, kept = c->kv_n;
             const size_t u0 = hpool.used();
-            if (dk && keep_it && q.synced && !q.fault && !q.active) dk_enqueue(*c, false);
+            if (dk && keep_it && q.synced && !q.fault && !q.active) dk_enqueue(*c, false, active_first());
             if (!keep_it) forget(c);
             if (part && keep_it)
                 fprintf(stderr, "[qflash] archive: conversation %d (%zu tokens, prio %d) left VRAM, the archive could not take all of it: "
@@ -1580,9 +1585,171 @@ struct FE {
     // leaves after FLASH_EC_RECLAIM_FAST_S seconds, else after 30 s. FLASH_EC_RECLAIM_S set: that fixed timer (0: off). Every
     // conversation alike, a session's main too (user decision 2026-11-12; FLASH_EC_RECLAIM_MAIN_S, its own 30 s wait, is gone:
     // #1928 after the soak, one idle main kept the pool top at 87 of 256 periods, 6,598 of 9,042 live slots).
+    // Hybrid serving: keep active regions in the fast prefix and treat finished
+    // conversations as cold, independently of expert-cache occupancy.
+    bool active_first() const {
+        static const bool enabled = env_int("FLASH_KV_ACTIVE_FIRST", 1) != 0;
+        return enabled && dyn_serving && batch_api && !ppb && !pph && !W.empty() && W[0]->kv_hybrid();
+    }
+    int resident_periods() const {
+        int r = np;
+        for (Worker* w : W) r = std::min(r, w->kv_resident_periods());
+        return r;
+    }
+    bool cold_slot(int s) const {
+        const Slot& q = sl[s];
+        return q.conv && q.cap && !q.active && !q.paused && !q.fault && q.idle_ms > 0 &&
+               !prefilling(s) && q.conv != hold && !q.conv->parked;
+    }
+    static size_t cold_copy_limit() {
+        return (size_t)std::clamp(env_int("FLASH_KV_COLD_COPY_MB", 128), 1, 1024) << 20;
+    }
+    // Preserve the completed context first. Optional maintenance never evicts
+    // another archive to create a new one, and never drops an unsaved live slot.
+    // One bounded chunk per tick; on admission only take a small complete copy.
+    bool cold_archive_slot(int s, bool on_path) {
+        if (!budget || !cold_slot(s)) return false;
+        Slot& q = sl[s];
+        if (!q.synced) {
+            if (qe_hostmem::deficit() || qe_memp::holding()) return false;
+            size_t need = 0, card = 0;
+            write_need(s, need, card);
+            if (on_path && card > cold_copy_limit()) return false;
+            drain();
+            if (!cold_slot(s)) return false;
+            const int hn = (int)q.hist.size();
+            if (!on_path && q.conv->kv_n < hn && card > cold_copy_limit()) {
+                size_t per = 0;
+                for (size_t x : sizes_of([&](int r, std::vector<Worker::Piece>& ps) {
+                    W[r]->kv_pieces_at(q.base, 0, period, ps);
+                })) per = std::max(per, x);
+                const long long blocks = std::max<long long>(1, cold_copy_limit() / std::max<size_t>(per, 1));
+                const int upto = (int)std::min<long long>(hn, ((long long)q.conv->kv_n / period + blocks) * period);
+                if (!sync(s, upto, false, ROOM_NONE) || upto < hn) return false;
+            }
+            if (!sync(s, 1 << 30, true, ROOM_NONE)) return false;
+        }
+        if (!cold_slot(s) || !q.synced || q.conv->toks != q.hist ||
+            q.conv->kv_n < (int)q.hist.size() || !kve::reachable(*q.conv)) return false;
+        drain();
+        if (!cold_slot(s)) return false;
+        evict_slot(s, false, "active-first KV: finished conversation to archive");
+        update_top();
+        rebind();
+        return true;
+    }
+    void prefer_vram_for(int s, int need, const std::vector<int>& protect) {
+        if (!active_first() || !budget || !pfs.empty()) return;
+        const int resident = resident_periods();
+        if (!resident) return;
+        // Bound the work on the admission path. Long cold contexts are handled
+        // by maintenance; a new request may temporarily use the overflow tier.
+        for (int pass = 0; pass < 2; ++pass) {
+            const int at = find_gap(need, s);
+            if (at == 0 || (at >= 0 && at + need <= resident)) return;
+            int v = -1;
+            for (int i = 0; i < (int)sl.size(); ++i) {
+                if (i == s || !cold_slot(i) || sl[i].base >= resident ||
+                    std::find(protect.begin(), protect.end(), i) != protect.end()) continue;
+                if (!sl[i].synced) {
+                    size_t all = 0, card = 0;
+                    write_need(i, all, card);
+                    if (card > cold_copy_limit()) continue;
+                }
+                if (v < 0 || sl[i].conv->used < sl[v].conv->used) v = i;
+            }
+            if (v < 0 || !cold_archive_slot(v, true)) return;
+        }
+    }
+    // Lower a generating region into an available gap, without touching other
+    // active or protected regions. Existing kv_move handles cross-tier overlap.
+    bool promote_active(int resident) {
+        int v = -1, target = -1;
+        for (int i = 0; i < (int)sl.size(); ++i) {
+            const Slot& q = sl[i];
+            if (!q.active || q.paused || q.fault || !q.cap || prefilling(i)) continue;
+            const int at = find_gap(q.cap, i);
+            if (!qe_kvhybrid::promote_to(q.base, at, resident)) continue;
+            if (v < 0 || at < target || (at == target && q.base < sl[v].base)) { v = i; target = at; }
+        }
+        if (v < 0) return false;
+        drain();
+        if (!sl[v].active || sl[v].paused || sl[v].fault || !sl[v].cap) return false;
+        move_region(v, target);
+        update_top();
+        rebind();
+        return true;
+    }
+    // If a cold copy cannot leave immediately (large context, slow SSD, or
+    // archive pressure), first make room for active VRAM use by moving that
+    // idle region into available RAM. This is a temporary fallback, not a
+    // second retention policy. The normal bounded archive sweep still applies.
+    bool cold_move_to_ram(int s, int resident) {
+        if (!cold_slot(s) || sl[s].base >= resident) return false;
+        Slot& q = sl[s];
+        const int to = find_gap(q.cap, s, resident);
+        if (to < resident) return false;
+        drain();
+        if (!cold_slot(s)) return false;
+        int top = to + q.cap;
+        for (const auto& x : sl) if (x.cap) top = std::max(top, x.base + x.cap);
+        job = [&](int r) { W[r]->set_kv_top(top); W[r]->kv_claim(0); };
+        run("cold_move_to_ram");
+        move_region(s, to);
+        update_top();
+        rebind();
+        return true;
+    }
+    double cold_tick_ms = -1e18;
+    void reclaim_active_first() {
+        if (!pfs.empty()) return;
+        const double t = now_ms();
+        if (t - cold_tick_ms < 500.0) return;
+        cold_tick_ms = t;
+        refresh_np();
+        if (dk) {
+            dk_reap();
+            cold_disk_sweep(t);
+        }
+        const int resident = resident_periods();
+        bool overflow = false, active = false;
+        for (const Slot& q : sl) if (q.active && !q.paused && q.cap) {
+            active = true;
+            overflow |= q.base + q.cap > resident;
+        }
+        // Leave a very short tool-turn grace in an otherwise idle pool; no
+        // idle lease may block active VRAM reclamation.
+        static const double idle_ms = 1000.0 * std::max(0.0, env_double("FLASH_KV_IDLE_S", 2.0));
+        int v = -1;
+        for (int i = 0; i < (int)sl.size(); ++i) {
+            const Slot& q = sl[i];
+            if (!cold_slot(i)) continue;
+            const bool blocks = overflow && q.base < resident;
+            if ((!dk && !blocks) || (!blocks && t - q.idle_ms < idle_ms) ||
+                (!blocks && t < q.cold_retry_ms)) continue;
+            if (v < 0 || (blocks && sl[v].base >= resident) ||
+                (blocks == (overflow && sl[v].base < resident) && q.conv->used < sl[v].conv->used)) v = i;
+        }
+        if (v >= 0) {
+            Slot& q = sl[v];
+            const int before = q.conv->kv_n;
+            const bool blocks = overflow && q.base < resident;
+            // Do not fill RAM with arbitrarily many pending SSD writes. Existing
+            // complete staging copies can leave; otherwise let the writer catch up.
+            const bool can_copy = q.synced || !dk || dk->queued() < 2;
+            if (can_copy && t >= q.cold_retry_ms && cold_archive_slot(v, false)) {
+                ++n_reclaim;
+            } else if (cold_slot(v)) {
+                if (q.conv->kv_n == before) q.cold_retry_ms = t + 2000.0;
+                if (blocks) cold_move_to_ram(v, resident);
+            }
+        }
+        if (active) promote_active(resident);
+    }
     double reclaim_last = 0;
     long long n_reclaim = 0;
     void reclaim_idle() {
+        if (active_first()) { reclaim_active_first(); return; }
         static const bool fixed = env_set("FLASH_EC_RECLAIM_S");
         static const double Tfix = env_double("FLASH_EC_RECLAIM_S", 30.0), Tfast = env_double("FLASH_EC_RECLAIM_FAST_S", 2.0);
         // [dyn-slots-r2] KV in RAM: the rows live in the host pool, so an idle conversation costs the expert cache only its state
@@ -2549,6 +2716,7 @@ struct FE {
         if (sig == c.dk_sig || (!force && ((!eager && t - c.dk_ms < dk_min_ms) || dk->queued() >= 8))) return;
         kvd::Job j;
         j.key = c.id;
+        j.signature = sig;
         j.incremental = dk_incremental;
         j.shared = dk_incremental && dk_shared;
         j.m.fp = dk_fp;
@@ -2662,6 +2830,7 @@ struct FE {
                 if (c) {
                     drop_replaced(c->dk_path);
                     c->dk_path = d.path;
+                    c->dk_saved_sig = d.signature;
                 }
                 dk_backoff = 60000;
                 dk_retry_at = 0;
@@ -2678,6 +2847,47 @@ struct FE {
         }
         if (!completed.empty() || (dk_shared_dirty && dk_quiescent())) dk_refresh_shared(dk_quiescent());
         dk_count();
+    }
+    // Disk-only is cold storage: remove a RAM conversation owner only after
+    // its exact snapshot is committed, indexed, and not being read/replaced.
+    // Shared blobs needed by live forks/pins retain their own references.
+    void cold_disk_sweep(double t) {
+        if (!dk) return;
+        static const double restore_grace = 1000.0 * std::max(1.0, env_double("FLASH_KV_DISK_RESTORE_GRACE_S", 10.0));
+        Conv* pending = nullptr;
+        for (auto it = convs.begin(); it != convs.end();) {
+            Conv& c = *it;
+            if (c.slot >= 0 || c.parked || &c == hold || t - c.dk_loaded_ms < restore_grace) {
+                ++it;
+                continue;
+            }
+            const uint64_t current = dk_sig(c);
+            bool indexed = false;
+            if (!c.dk_path.empty()) {
+                for (const auto& x : dk_idx) {
+                    if (!x.own || x.path != c.dk_path || x.m.kv_n < c.kv_n) continue;
+                    indexed = c.dk_no ? x.m.toks.size() >= c.toks.size() &&
+                        std::equal(c.toks.begin(), c.toks.end(), x.m.toks.begin()) : x.m.toks == c.toks;
+                    if (indexed) break;
+                }
+            }
+            if (qe_kvhybrid::disk_committed(current, c.dk_saved_sig, indexed, dk_protected(c.dk_path))) {
+                fprintf(stderr, "[qflash] active-first KV: conversation %d (%zu tokens) is SSD-only\n", c.id, c.toks.size());
+                it = convs.erase(it);
+                continue;
+            }
+            if (!c.dk_no && kve::reachable(c) && (int)c.toks.size() >= dk_min &&
+                t - c.cold_attempt_ms >= 2000.0 && dk->pending_path(c.id).empty() &&
+                (!pending || c.used < pending->used)) pending = &c;
+            ++it;
+        }
+        if (pending && dk->queued() < 2) {
+            pending->cold_attempt_ms = t;
+            // A file may have been removed by the bounded SSD LRU. A queued
+            // signature alone must not prevent saving it again.
+            if (pending->dk_sig == dk_sig(*pending)) pending->dk_sig = 0;
+            dk_enqueue(*pending, false, true);
+        }
     }
     // (the index entry only: the file on disk was just replaced)
     void dk_drop_entry(const std::string& path) {
@@ -2828,10 +3038,10 @@ struct FE {
             else d.ck.push_back(std::static_pointer_cast<State>(it.second));
         }
         d.dk_no = !l->whole;
-        if (l->whole) {
-            d.dk_path = l->path;
-            d.dk_sig = dk_sig(d);
-        }
+        d.dk_path = l->path;
+        d.dk_loaded_ms = now_ms();
+        d.dk_saved_sig = dk_sig(d);
+        if (l->whole) d.dk_sig = d.dk_saved_sig;
         const int id = d.id;
         convs.push_back(std::move(d));
         utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used
@@ -9116,7 +9326,7 @@ void qe_mem_guard(void* p) {  // (also the idle reclaim: the next request decode
     e->mem_guard();
     e->mem_pressure();
     if (!e->ppb) e->reclaim_idle();
-    if (!e->ppb) e->pre_archive();  // [dyn-slots-r1fix] (review M3)
+    if (!e->ppb && !e->active_first()) e->pre_archive();  // active-first owns its own cold staging
     if (e->dk) e->dk_reap();
 }
 // [disk-eager review M2] the host-memory part of qe_mem_guard alone: no idle reclaim (idle conversations stay in VRAM until
@@ -9125,10 +9335,10 @@ void qe_mem_pressure(void* p) {
     FE* e = (FE*)p;
     e->mem_guard();
     e->mem_pressure();
-    if (e->dk && e->dk_eager) e->dk_reap();
+    if (e->active_first()) e->reclaim_idle();
+    else if (e->dk && e->dk_eager) e->dk_reap();
 }
-int qe_archive_more(void* p, long long budget) {
-    FE* e = (FE*)p;
+static int archive_more_impl(FE* e, long long budget) {
     if (!e->budget || !e->pfs.empty()) return 1;
     e->mem_guard();
     // the host below its margin: no optional copies (they would fill the free ranges the guard is freeing; KV in RAM: the rows
@@ -9160,11 +9370,20 @@ int qe_archive_more(void* p, long long budget) {
     }
     return 1;
 }
+int qe_archive_more(void* p, long long budget) {
+    FE* e = (FE*)p;
+    if (e->active_first() && e->dk) {
+        e->reclaim_idle();
+        return 1;  // periodic maintenance, not a busy idle loop filling RAM
+    }
+    return archive_more_impl(e, budget);
+}
 // archive the idle resident sequences; with the disk cache queue their files, without waiting for the disk: a request arriving
 // during an idle save starts at once. qe_disk_flush waits (shutdown)
 void qe_persist(void* p) {
-    while (!qe_archive_more(p, 1LL << 40)) {}
     FE* e = (FE*)p;
+    // Explicit persistence/shutdown still attempts all restorable conversations.
+    while (!archive_more_impl(e, 1LL << 40)) {}
     if (e->dk) e->dk_persist();
 }
 // until the queued files are written, at most `seconds`; 1: all done (or no disk cache), 0: the time ran out. Any thread

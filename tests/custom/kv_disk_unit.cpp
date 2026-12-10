@@ -181,11 +181,14 @@ int main() {
         std::vector<std::vector<char>> big = {bytes(64 << 20, 5), bytes(64 << 20, 6), bytes(16, 7), bytes(16, 8)};
         Writer w;
         Job first = make_job(dir + "/w0.qfk", big, 7);
+        first.signature = 1007;
         auto keep = std::make_shared<int>(1);
         first.hold.push_back(keep);
         w.push(std::move(first), 10);
         Job second = make_job(dir + "/w1.qfk", d, 8);
         Job third = make_job(dir + "/w2.qfk", d, 8);
+        second.signature = 2008;
+        third.signature = 3008;
         w.push(std::move(second), 20);
         w.push(std::move(third), 30);
         std::vector<const void*> held;
@@ -195,7 +198,10 @@ int main() {
         EXPECT(dn.size() == 3);
         uint64_t res = 0;
         int ok = 0, canc = 0;
-        for (auto& x : dn) { res += x.reserved; ok += x.ok; canc += x.cancelled; }
+        for (auto& x : dn) {
+            res += x.reserved; ok += x.ok; canc += x.cancelled;
+            EXPECT(x.signature == (x.reserved == 10 ? 1007u : x.reserved == 20 ? 2008u : 3008u));
+        }
         EXPECT(res == 60 && ok == 2 && canc == 1);
         EXPECT(exists(dir + "/w0.qfk") && exists(dir + "/w2.qfk") && !exists(dir + "/w1.qfk"));
         EXPECT(keep.use_count() == 1);  // the writer let go of the blobs

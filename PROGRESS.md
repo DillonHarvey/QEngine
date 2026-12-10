@@ -8,6 +8,24 @@ At the starting commit, the adapter preferred its model-only shell alias, valida
 
 Resume on the codex branch. Check the branch history and working tree before continuing. Keep the configured model, context size, client permissions, and cache directory when comparing warm requests. Measure identical cold/warm inputs separately from replay of a named response.
 
+## Active-first hybrid KV and SSD cold storage
+
+Hybrid Flash/Qwen4 serving now defaults to active-first allocation: bounded
+admission-time reclaim of ready idle regions, periodic cold archiving independent
+of expert-cache pressure, safe downward promotion of active regions into VRAM,
+and temporary RAM relocation when an idle region blocks active VRAM and cannot
+yet be archived. Successful asynchronous SSD commits release their matching
+RAM conversation owners; queued, stale, failed or protected writes do not.
+Restore grace prevents demotion while a queued request is acquiring its cache.
+Idle scheduler snapshots now report reclaimed memory even without new requests.
+Existing disk budgets, exact token matching, shared prefixes, active/parked
+protection, and explicit persistence remain in force. See the cross-session
+cache documentation for configuration and limitations.
+
+Added CPU policy assertions and writer completion-signature regression to
+the existing hybrid-kv and disk-kv cases. Native build, CPU suite and physical
+GPU/SSD soak measurements have not yet been run for this change.
+
 ## Per-request live KV placement
 
 Requests & queue now shows green VRAM and orange RAM labels, both when occupied

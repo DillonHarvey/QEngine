@@ -92,3 +92,48 @@ non-streaming and streaming, rather than increasing the output cap.
 The CPU archive-policy unit runs on Windows and Ubuntu. CUDA compilation and
 live deterministic GPU reuse (including cancellation, parked replies, restart
 and concurrent agents) are separate verification gates.
+
+## Active-first hybrid KV and SSD cold storage
+
+With `FLASH_KV=hybrid`, the default `FLASH_KV_ACTIVE_FIRST=1` gives current
+requests first claim on the VRAM prefix rather than retaining idle histories
+until the entire combined pool fills. Idle conversations are incrementally
+archived and their regions released even when the expert cache is not under
+pressure. Ready/small idle copies can be reclaimed at admission; active slots
+are promoted into lower free VRAM gaps at scheduler maintenance points.
+Active prefill, paused/parked requests and a protected restore source are not
+cold victims. If a large idle region cannot be archived promptly, it can move
+temporarily to available RAM to make room for active requests. The live RAM
+tier remains available for active overflow.
+
+The native disk writer continues asynchronously. Only a successful commit of
+the matching snapshot, with its manifest still indexed and not being replaced
+or read, allows a cold RAM conversation owner to be removed. Shared live
+references and the separate pinned system-prefix cache remain valid. Disk
+restores are protected from immediate re-demotion by a short grace period.
+Completed request dashboard labels remain historical snapshots, not claims of
+current residency.
+
+Defaults and optional overrides:
+
+- `FLASH_KV_ACTIVE_FIRST=0`: restore the former hybrid reclaim behavior.
+- `FLASH_KV_IDLE_S=2`: short idle grace; active VRAM pressure bypasses it.
+- `FLASH_KV_COLD_COPY_MB=128`: optional archive chunk target in MiB per card
+  (at least one KV period; a final recurrent-state copy may be additional).
+- `FLASH_KV_DISK_RESTORE_GRACE_S=10`: allow a queued restore to be consumed.
+- The server's existing `--disk-cache` / `--disk-cache-gb` (default 64 GiB)
+  select the persistent directory and budget. Active-first queues cold writes
+  without the ordinary per-conversation minimum write interval; the existing
+  disk queue, checksum, deduplication, LRU and failure backoff still apply.
+
+Without a usable disk cache, VRAM reclaim can stage a bounded RAM archive
+under active contention but cannot promise persistence. A context larger than
+the host archive staging budget cannot be guaranteed a complete SSD snapshot
+by the current writer; temporary RAM relocation or ordinary pressure-driven
+cache misses/re-prefill are possible. Pinned allocator capacity, model weights,
+indexer keys and the VRAM block cache remain reserved independently of occupied
+KV tokens. Monitor actual live tier usage and archive bytes, not just process
+memory. Rebuilding native code may select a new compatible cache namespace;
+older files are not deleted by that change. Verify with the existing native
+`hybrid-kv` / `disk-kv` tests and concurrent GPU requests spanning the tier
+boundary, including an idle-to-SSD-to-active restore.

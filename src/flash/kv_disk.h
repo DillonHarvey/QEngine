@@ -339,6 +339,7 @@ struct Job {
     bool incremental = false;  // engine enables V3/V4; legacy fixture/reader remains supported
     bool shared = false; // V4 shared block storage, only under exclusive directory lock
     uint64_t reused_bytes = 0, written_bytes = 0;
+    uint64_t signature = 0;  // in-memory snapshot identity, not part of the file format
 };
 struct Done {
     long long key = 0;
@@ -349,6 +350,7 @@ struct Done {
     int err = 0;
     double ms = 0;
     uint64_t reused_bytes = 0, written_bytes = 0;
+    uint64_t signature = 0;
 };
 // The whole write: hashes, <path>.part, sync, rename. A cancel between chunks stops it. false: nothing stays behind
 inline bool write_full_file(Job& j, const std::atomic<bool>* cancel, int& err) {
@@ -788,6 +790,7 @@ private:
     void finish_locked(Job& j, uint64_t reserved, bool ok, bool cancelled, int err, double ms) {
         Done d;
         d.key = j.key;
+        d.signature = j.signature;
         d.path = std::move(j.path);
         d.old_path = std::move(j.old_path);
         d.m = std::move(j.m);
