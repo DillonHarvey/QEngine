@@ -44,6 +44,52 @@ policy and catalog descriptions for A/B comparison **without** restoring
 fixed thinking limits. `QE_CODEX_ADAPTIVE_REASONING=0` remains the separate
 legacy rollback and disables the adaptive policy and profiles.
 
+## Task-aware action guidance
+
+Default-on in adaptive Qwen Responses. Alongside the shared reasoning
+policy and selected effort, a compact action playbook gives the model
+specific methods to apply to the **next** action in a larger task.
+
+| Task profile | Specific focus |
+| --- | --- |
+| list_files | Known directory, bounded scope, no duplicate listings |
+| read_file | Exact file/range, truncation checks, reuse verified content |
+| process_status | Poll the existing process; do not restart to check it |
+| search_code | Exact symbols and paths, expand only useful results |
+| simple_edit | Minimal correct edit, preserve other changes, verify diff |
+| run_tests | Relevant checks, actual exit status, avoid redundant runs |
+| test_results | Distinguish product, fixture and environment failures |
+| module | Interfaces, coherent implementation, failure paths and tests |
+| debugging | Evidence-driven hypotheses, root cause, regression tests |
+| architecture | Design alternatives, invariants, state and resource costs |
+| code_review | Prioritized concrete findings, no unrequested edits |
+| tool_recovery | Actual error/schema, authorized correction and verification |
+
+The exact instructions and deterministic selector live in
+`server/codex_task_reasoning.py`. Only an unambiguous, bounded, full-match
+latest user instruction selects a focused prompt. Mixed, long or rich input
+falls back to the general playbook; during complex tasks Qwen uses the
+applicable next-action rule itself. The server does not guess the next
+action from a previous tool call, tool output or arbitrary Code Mode JS.
+A matched focus is advisory and follows the current user turn across
+tool results and retries, not a command to repeat the completed action.
+Historical tool outputs represented as user messages are excluded.
+
+The general playbook is stable in the system prefix; the focus is rendered
+as an in-place developer message immediately after the current user turn.
+Identical input renders identically, and the focus does not split tool-call
+batches. Focus changes can invalidate the cached suffix beginning at a
+previous or current user turn, not the common system prefix. Neither
+profile text nor focus markers are stored in canonical history. The
+existing strict standalone fast-budget classifier still runs before any
+guidance injection; task profiles do not change token limits, tool
+selection, validation, cancellation or permissions.
+
+Set `QE_CODEX_TASK_PROFILES=0` before server startup for A/B comparison
+without disabling the effort profiles or adaptive budgets. The native
+generation diagnostics expose only a whitelisted `task_reasoning_profile`
+label (including `general`) per attempt when enabled, not prompt text.
+
 A client that explicitly supplies a numeric reasoning.max_tokens still gets
 that limit (0 disables thinking, negative means no separate cap). Internal
 retries of explicitly capped requests retain their measured unused allowance.

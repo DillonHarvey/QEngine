@@ -13,6 +13,7 @@ import time
 
 from codex_guard import reasoning_limit, preset_effort, CODEX_THINKING_LIMITS
 from codex_reasoning import FAST_ACTIONS, TARGETS
+from codex_task_reasoning import TASK_PROFILES
 from codex_turn_budget import TurnUsageLedger
 
 RECENT_LIMIT = 128
@@ -103,6 +104,10 @@ def safe_native_details(usage):
             "adaptive", "adaptive_fast", "loop_guard", "disabled", "unavailable") or source in (
                 "effort:low", "effort:medium", "effort:high", "effort:xhigh",
                 "effort:max", "effort:none", "effort:minimal") else "other"
+    # Bounded server-owned classification; never retain raw prompt text.
+    profile = raw.get("task_reasoning_profile")
+    if isinstance(profile, str) and (profile == "general" or profile in TASK_PROFILES):
+        result["task_reasoning_profile"] = profile
     # New adaptive fast paths have no separate request-wide ceiling.
     # Accept only a known action paired with its exact native threshold.
     action = raw.get("adaptive_action")

@@ -21,6 +21,7 @@ python tests/custom/run.py tool-protocol
 python tests/custom/run.py repetition
 python tests/custom/run.py commentary
 python tests/custom/run.py reasoning
+python tests/custom/run.py task-reasoning
 python tests/custom/run.py warmup
 python tests/custom/run.py gpu-telemetry
 python tests/custom/run.py hybrid-kv

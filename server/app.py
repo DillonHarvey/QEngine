@@ -3708,6 +3708,8 @@ class Job:
                     thinking_budget_source=tc.src if tc is not None else (
                         "unavailable" if self.p.get("thinking") else "disabled"),
                     thinking_close_reason=tc.forced if tc is not None else None,
+                    **({"task_reasoning_profile": self.p["task_reasoning_profile"]}
+                       if "task_reasoning_profile" in self.p else {}),
                     **({"adaptive_action": self.p["adaptive_reasoning_action"]}
                        if tc is not None and tc.src == "adaptive_fast"
                        and "adaptive_reasoning_action" in self.p else {}),
@@ -5010,7 +5012,7 @@ def build_app(gen: Generator, args):
         t_pr0 = time.time()
         is_codex = getattr(req, "qe_codex_response", False)
         codex_qwen = is_codex and gen.effort_rules.name.startswith("qwen")
-        adaptive_action = fast_action = None
+        adaptive_action = fast_action = task_profile = None
         adaptive = False
         explicit_budget = budget_src in ("request", "off")
         if codex_qwen:
@@ -5032,6 +5034,9 @@ def build_app(gen: Generator, args):
             messages = openai_messages(body["messages"])
             if adaptive:
                 adaptive_action = standalone_action(messages)
+                from codex_task_reasoning import apply_task_guidance
+                messages, task_profile = apply_task_guidance(
+                    messages, getattr(req, "qe_codex_task_focus", None))
                 messages = policy_messages(messages, codex_effort,
                                            thinking=kw.get("enable_thinking") is not False)
             if is_codex and getattr(req, "qe_codex_commentary_active", False):
@@ -5115,6 +5120,8 @@ def build_app(gen: Generator, args):
             params["codex_budget_attempt"] = req.scope.get("qe_codex_budget_attempt")
             if fast_action is not None:
                 params["adaptive_reasoning_action"] = fast_action
+            if task_profile is not None:
+                params["task_reasoning_profile"] = task_profile
         if getattr(req, "qe_codex_auxiliary", False):
             params["codex_auxiliary"] = True
         if logprobs is not None:

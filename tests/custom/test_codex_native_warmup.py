@@ -9,14 +9,17 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 from codex_responses import install_responses
 from codex_reasoning import policy_messages
+from codex_task_reasoning import TaskFocus, apply_task_guidance
+from unittest.mock import patch
 
 
 class NativeWarmupTests(unittest.TestCase):
+    @patch.dict("os.environ", QE_CODEX_TASK_PROFILES="1")
     def test_gpu_warmup_usage_and_continuation(self):
         seen = []
         async def chat(req):
             body = await req.json()
-            seen.append((getattr(req,"qe_codex_prefill_only",False),body))
+            seen.append((getattr(req,"qe_codex_prefill_only",False),body,req.qe_codex_task_focus))
             if getattr(req,"qe_codex_prefill_only",False):
                 return {"qe_prefill_only":True,"prompt_tokens":99,"cached_tokens":80,"completion_tokens":0}
             async def chunks():
@@ -24,7 +27,7 @@ class NativeWarmupTests(unittest.TestCase):
                 yield "data: [DONE]\n\n"
             return StreamingResponse(chunks())
         app=FastAPI()
-        install_responses(app,chat,"test",native_prefill=True)
+        install_responses(app,chat,"test",native_prefill=True,adaptive_reasoning=True)
         def result(ws):
             while True:
                 item=ws.receive_json()
@@ -32,7 +35,7 @@ class NativeWarmupTests(unittest.TestCase):
                     return item
         with TestClient(app) as client:
             with client.websocket_connect("/v1/responses") as ws:
-                ws.send_json({"type":"response.create","input":"setup","store":False,"generate":False,
+                ws.send_json({"type":"response.create","input":"read server/app.py","store":False,"generate":False,
                               "reasoning":{"effort":"high","summary":"none"}})
                 warm=result(ws)
                 self.assertEqual(warm["type"],"response.completed")
@@ -47,6 +50,12 @@ class NativeWarmupTests(unittest.TestCase):
                 self.assertEqual([v[1]["reasoning_effort"] for v in seen], ["high", "high"])
                 self.assertEqual(policy_messages(seen[0][1]["messages"], seen[0][1]["reasoning_effort"]),
                                  policy_messages(seen[1][1]["messages"], seen[1][1]["reasoning_effort"]))
+                self.assertEqual([v[2] for v in seen], [TaskFocus(0, "read_file")] * 2)
+                def render(row):
+                    messages, label = apply_task_guidance(row[1]["messages"], row[2])
+                    self.assertEqual(label, "read_file")
+                    return policy_messages(messages, row[1]["reasoning_effort"])
+                self.assertEqual(render(seen[0]), render(seen[1]))
                 self.assertEqual([v[0] for v in seen],[True,False])
             metrics=client.get("/v1/codex/diagnostics").json()
             self.assertEqual(metrics["websocket_gpu_warmups"],1)

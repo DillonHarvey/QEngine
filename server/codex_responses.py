@@ -25,6 +25,7 @@ from codex_commentary import (active as commentary_active_for, enabled as commen
                               suppress as suppress_commentary, prune_replay, plain_text as commentary_text)
 from codex_repetition import enabled as repetition_enabled, repetition_report, host_rejection_report
 from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
+from codex_task_reasoning import enabled as task_profiles_enabled, select_task
 from codex_error_recovery import recovery_guidance
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance, is_raw_patch
 
@@ -747,7 +748,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
             rendered_history, omitted, omitted_chars = prune_replay(rendered_history)
             if not (native_events and body.get("generate") is False):
                 metrics.add(generic_replay_omitted=omitted, generic_replay_chars=omitted_chars)
+        # Resolve before role metadata is stripped or recovery notes are added.
+        task_focus = (select_task(rendered_history)
+                      if adaptive_reasoning and task_profiles_enabled() else None)
         class TranslatedRequest(Request):
+            qe_codex_task_focus = task_focus
             qe_codex_initial_prefix = initial_prefix
             qe_codex_response = True
             qe_codex_commentary_active = commentary_active

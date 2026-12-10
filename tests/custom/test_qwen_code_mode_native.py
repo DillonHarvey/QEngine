@@ -149,6 +149,43 @@ class NativeEnvelopes(unittest.TestCase):
                 self.assertTrue(rendered[effort].startswith(prefix))
         self.assertEqual(msgs[0]["content"], "Shared coding instructions")
 
+    def test_task_guidance_with_native_checkpoint_template(self):
+        path = os.environ.get("QE_CODEX_TEST_TOKENIZER")
+        if not path:
+            self.skipTest("set QE_CODEX_TEST_TOKENIZER to the checkpoint tokenizer.json")
+        from unittest.mock import patch
+        from model_profile import Profile
+        from codex_reasoning import policy_messages
+        from codex_task_reasoning import PLAYBOOK, TASK_PROFILES, apply_task_guidance, select_task
+        model = Path(path).parent
+        tok, _, _ = Profile(model).tokenizer()
+        with patch.dict(os.environ, QE_CODEX_TASK_PROFILES="1", QE_CODEX_EFFORT_PROFILES="1"):
+            for template in (model / "chat_template.jinja", ROOT / "server/templates/qwen38_syssafe.jinja"):
+                tmpl = Template(str(template))
+                texts = []
+                for task, label in (("read server/app.py", "read_file"), ("run tests", "run_tests"),
+                                    ("implement this entire system", "general")):
+                    msgs = [{"role": "system", "content": "Shared coding instructions"},
+                            {"role": "user", "content": task}]
+                    def render():
+                        focused, actual = apply_task_guidance(msgs, select_task(msgs))
+                        self.assertEqual(actual, label)
+                        return tmpl.render(policy_messages(focused, "xhigh"),
+                                           prompt_tools(TOOLS, exec_name=JS), enable_thinking=True)
+                    text = render()
+                    self.assertIn(PLAYBOOK, text)
+                    self.assertIn(task, text)
+                    if label != "general":
+                        self.assertIn(TASK_PROFILES[label], text)
+                        self.assertGreater(text.index(TASK_PROFILES[label]), text.index(task))
+                    self.assertEqual(text, render())
+                    ids = tok.encode(text, add_special_tokens=False).ids
+                    self.assertEqual(ids, tok.encode(render(), add_special_tokens=False).ids)
+                    texts.append(text)
+                prefix = texts[0].split("read server/app.py", 1)[0]
+                self.assertIn(PLAYBOOK, prefix)
+                self.assertTrue(all(text.startswith(prefix) for text in texts[1:]))
+
 
 class NativeMasks(unittest.TestCase):
     def setUp(self):

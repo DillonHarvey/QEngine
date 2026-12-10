@@ -45,6 +45,22 @@ Historical hover text distinguishes that snapshot from live occupancy.
 Dashboard smoke: 83 assertions passed. Python fixture and live GPU/dashboard
 verification remain pending.
 
+## Task-aware adaptive reasoning guidance
+
+Added 12 focused task profiles plus a stable next-action playbook for
+adaptive Qwen Codex Responses. Clear latest-user intent selects a focused
+render-only note after that user message; mixed tasks retain the playbook
+and model-selected next-action guidance. Tool results cannot select a task.
+The existing six effort profiles, native template default, adaptive budget
+logic and tool/recovery controls are unchanged. Added bounded per-attempt
+task_reasoning_profile diagnostics and independent QE_CODEX_TASK_PROFILES=0
+rollback. Six standalone local CPU unit tests passed against the exact
+new module and test blobs, including all 12 classifications, ambiguous
+fallback, same-turn continuations and history isolation. The existing
+Windows/Ubuntu CI suite now includes these tests, plus expanded HTTP retry,
+WebSocket warmup and checkpoint template/tokenizer regression coverage.
+Full CI and live inference remain unverified for this change.
+
 ## Adaptive behavioral reasoning profiles
 
 Added distinct default-on none/low/medium/high/xhigh/max render-only guidance

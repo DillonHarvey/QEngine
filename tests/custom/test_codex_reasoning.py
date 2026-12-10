@@ -240,6 +240,15 @@ class AdaptiveTests(unittest.TestCase):
             legacy, _ = model_catalog("qwen", QWEN4_RULES, 1048576)
             self.assertIn("Up to 4,096 thinking tokens", legacy["models"][0]["supported_reasoning_levels"][1]["description"])
 
+    def test_task_profile_diagnostics_are_bounded(self):
+        from codex_task_reasoning import TASK_PROFILES
+        for label in ("general", *TASK_PROFILES):
+            details = safe_native_details({"qe_generation": {"task_reasoning_profile": label}})
+            self.assertEqual(details["task_reasoning_profile"], label)
+        for label in ("private path", {"read_file": "secret"}, ["read_file"], None):
+            details = safe_native_details({"qe_generation": {"task_reasoning_profile": label}})
+            self.assertNotIn("task_reasoning_profile", details)
+
     def test_legacy_worker_retry_ceiling_and_telemetry(self):
         usage = {"completion_tokens": 200, "completion_tokens_details": {"reasoning_tokens": 150},
                  "qe_generation": {"output_limit": 131072, "context_room": 131072,
@@ -272,7 +281,9 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(ledger.snapshot()["recent_budget_requests"][0]["remaining_thinking_tokens"], 32618)
 
 
+    @patch.dict(os.environ, QE_CODEX_TASK_PROFILES="1")
     def test_responses_retry_does_not_reintroduce_fixed_thinking_budget(self):
+        from codex_task_reasoning import TaskFocus, apply_task_guidance
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from codex_responses import install_responses
@@ -280,6 +291,10 @@ class AdaptiveTests(unittest.TestCase):
         async def chat(req):
             payload = await req.json()
             seen.append(payload)
+            self.assertEqual(req.qe_codex_task_focus, TaskFocus(0, "list_files"))
+            rendered, label = apply_task_guidance(payload["messages"], req.qe_codex_task_focus)
+            self.assertEqual(label, "list_files")
+            self.assertEqual(rendered[2]["role"], "developer")
             first = len(seen) == 1
             usage = {"prompt_tokens": 100, "completion_tokens": 150 if first else 80001,
                      "completion_tokens_details": {"reasoning_tokens": 128 if first else 80000},
