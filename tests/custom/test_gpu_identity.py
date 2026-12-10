@@ -51,6 +51,19 @@ class GpuIdentityTests(unittest.TestCase):
         d = gi.gpu_identity(model, 1, pci(0x2204, 0x1462, 0x3882))
         self.assertEqual(d["gpu_display_name"], "MSI GeForce RTX 3090")
 
+    def test_shipped_database_identifies_both_3090_boards(self):
+        import json
+        gi._database.return_value = json.loads((Path(gi.__file__).parent / "gpu_pci_ids.json").read_text(encoding="utf-8"))
+        model = nv("NVIDIA GeForce RTX 3090")
+        for index in (0, 1):
+            d = gi.gpu_identity(model, index, pci(0x2204, 0x1458, 0x4039))
+            self.assertEqual(d["gpu_display_name"], "Gigabyte AORUS GeForce RTX 3090 XTREME WATERFORCE 24G")
+            self.assertEqual(d["gpu_name_source"], "PCI subsystem database")
+            d = gi.gpu_identity(model, 1 - index, pci(0x2204, 0x1462, 0x3881))
+            self.assertEqual(d["gpu_display_name"], "MSI RTX 3090 VENTUS 3X OC")
+        d = gi.gpu_identity(model, 0, pci(0x2204, 0x1458, 0x4038))
+        self.assertEqual(d["gpu_display_name"], "Gigabyte GeForce RTX 3090")
+
     def test_system_label_does_not_replace_gpu_name(self):
         gi._database.return_value = {"subsystems": {"10de:2f04:1458:1234": "Desktop Gaming PC"}}
         d = gi.gpu_identity(nv(), 0, pci())
