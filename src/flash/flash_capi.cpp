@@ -1664,13 +1664,20 @@ struct FE {
     // Lower a generating region into an available gap, without touching other
     // active or protected regions. Existing kv_move handles cross-tier overlap.
     bool promote_active(int resident) {
-        int v = -1, target = -1;
+        int v = -1, target = -1, best_gain = -1;
         for (int i = 0; i < (int)sl.size(); ++i) {
             const Slot& q = sl[i];
             if (!q.active || q.paused || q.fault || !q.cap || prefilling(i)) continue;
             const int at = find_gap(q.cap, i);
             if (!qe_kvhybrid::promote_to(q.base, at, resident)) continue;
-            if (v < 0 || at < target || (at == target && q.base < sl[v].base)) { v = i; target = at; }
+            const int gain = std::min(q.cap, std::max(0, resident - at)) -
+                             std::min(q.cap, std::max(0, resident - q.base));
+            // Promote the active context that gains the most resident capacity
+            // before compacting already-resident regions into lower gaps.
+            if (v < 0 || gain > best_gain ||
+                (gain == best_gain && (at < target || (at == target && q.base < sl[v].base)))) {
+                v = i; target = at; best_gain = gain;
+            }
         }
         if (v < 0) return false;
         drain();
@@ -3038,10 +3045,14 @@ struct FE {
             else d.ck.push_back(std::static_pointer_cast<State>(it.second));
         }
         d.dk_no = !l->whole;
-        d.dk_path = l->path;
-        d.dk_loaded_ms = now_ms();
-        d.dk_saved_sig = dk_sig(d);
-        if (l->whole) d.dk_sig = d.dk_saved_sig;
+        // Retain a partial restore's origin only for active-first demotion.
+        // Other allocation modes keep their original partial-load behaviour.
+        if (l->whole || active_first()) {
+            d.dk_path = l->path;
+            d.dk_loaded_ms = now_ms();
+            d.dk_saved_sig = dk_sig(d);
+            if (l->whole) d.dk_sig = d.dk_saved_sig;
+        }
         const int id = d.id;
         convs.push_back(std::move(d));
         utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used

@@ -23,8 +23,12 @@ protection, and explicit persistence remain in force. See the cross-session
 cache documentation for configuration and limitations.
 
 Added CPU policy assertions and writer completion-signature regression to
-the existing hybrid-kv and disk-kv cases. Native build, CPU suite and physical
-GPU/SSD soak measurements have not yet been run for this change.
+the existing hybrid-kv and disk-kv cases. Verified the exact committed
+kv_hybrid.h blob with a standalone C++20 compile: ten new policy assertions
+and exhaustive small-domain promotion/demotion predicate checks passed.
+Active promotion selects the greatest VRAM gain first; partial disk-restore
+origin tracking is restricted to active-first mode. Full native build, disk
+writer suite, and physical GPU/SSD soak measurements remain unverified.
 
 ## Per-request live KV placement
 
