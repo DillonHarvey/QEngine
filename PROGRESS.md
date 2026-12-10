@@ -22,12 +22,24 @@ TP prefill chunks and time split can adapt; explicitly set values, pass-bound
 chunks, slice mode and the existing QA window are preserved. No second queue,
 native cache modification, parent priority or protocol changes.
 
-Standalone policy tests: six passed on the exact committed source blobs
-(9c04b195). Integration, dashboard, CI, full native build and live dual-GPU
-benchmark results remain pending. Native per-tier restore timing/bytes and
-per-conversation service credits are not yet implemented; start-call duration
-is not a measurement of SSD/PCIe transfer time. See docs/multi-agent-scheduling.md
-for phase gates and rollback.
+Bounded decaying service debt now applies to tracked conversations with
+explicit client session identity; no guessed parent priority or cross-client
+prefix-based identity. Native disk admission refusals and successful retry
+waits are recorded as host observations; they are not SSD transfer times.
+Automatic compute-bound chunk reductions have hysteresis. Mixed-context and
+staggered-arrival benchmark flags, distinct context identities, required
+scheduler-policy checks, and before/after worker observations were added.
+Existing native cache and Codex lifecycle semantics remain unchanged.
+
+Verification: eight standalone policy tests passed against exact committed
+blobs b1d5814f and e694abae. All 101 dashboard smoke assertions passed using
+the exact committed dashboard/test content at 5dc0ef5f. Added integration
+admission and benchmark fixtures; full repository CPU/CI results, native
+build and live dual-GPU measurements remain pending. Native per-tier restore
+timing/bytes, physical PCIe scheduling, native restore deduplication and
+cost-aware pause-victim changes remain unimplemented. Native source/header
+edits were deferred to avoid invalidating the existing native cache identity.
+See docs/multi-agent-scheduling.md for phase gates and rollback.
 
 ## Active-first hybrid KV and SSD cold storage
 

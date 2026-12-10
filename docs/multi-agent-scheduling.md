@@ -1,6 +1,6 @@
 # Multi-agent scheduling optimisation
 
-Status: initial experimental implementation (P0 telemetry, P1 measured admission, P2 bounded automatic batching adjustments, P5 dashboard and test registration). Native per-tier restore accounting, service credits, workload extensions, and live acceptance remain pending.
+Status: experimental server scheduler implemented; live acceptance pending. P0 host telemetry, P1 measured admission/service fairness, P2 bounded automatic batching adjustments, P3 disk-refusal observations, P4 continuation scoring on the existing tool-turn lifecycle, P5 controller/dashboard, and P6 mixed-context benchmark tooling are present. Native per-tier restore accounting, measured PCIe/I/O budgets, restore deduplication and physical validation remain pending.
 
 ### Try and compare
 
@@ -18,6 +18,15 @@ or pipelined positions are not fabricated. Native start cost is bucketed by
 ready/cached rows; cache source and transfer bytes are not known from this API.
 The current active-first KV and Codex tool-turn handling remain unchanged.
 Adaptive concurrency is a conservative admission limit, not a forced preemption.
+Fairness uses bounded, decaying observed service time for tracked conversations
+with explicit client session identity, never a main-agent label or shared
+prompt alone. Unknown identities get ordinary cost/age scoring. Native DISK
+refusals and successful retry-to-admission time are recorded separately; this
+includes backoff/queue delay and is not physical disk-read latency. Automatic
+compute-bound chunk reductions recover with hysteresis. Copy-bound prefill
+passes retain the existing large-batch path. Native source and API headers
+are intentionally unchanged: the native cache fingerprint hashes those files,
+so a native edit would change cache compatibility on rebuild.
 Use the benchmark commands below with identical settings and preserve the
 legacy fallback until the physical acceptance gates pass.
 Target: integration/codex-upstream-2.1.0-e316851. Initial hardware: Windows, Qwen4-35B-A3B, dual RTX 3090 24 GiB, TP2/PP1, 128 GiB system RAM, requested 64 GiB KV RAM budget, up to 1M logical context subject to fitted capacity. Keep existing cache directory and native model state.
@@ -79,10 +88,26 @@ Baseline commands (same model/configuration on idle Windows server):
     python tests/custom/codex_benchmark_cli.py --mode matrix --agents 1,4,8,16 --turns 10
     python tests/custom/run.py --list
 
+For mixed-context, staggered arrivals on the legacy baseline (restart the
+existing server launcher with `$env:QE_SCHED_POLICY = "legacy"` first):
+
+    python tests/custom/codex_benchmark_workload.py --mode matrix --agents 1,2,4,8,16 --turns 10 --transports ws-delta --context-pattern 256,3072,8192,32768 --arrival-stagger-ms 25 --tool-delay-ms 100 --require-scheduler-policy legacy --report scheduler-legacy.json
+
+Restart the same launcher with `$env:QE_SCHED_POLICY = "adaptive"`, keeping
+model, settings, and native cache directory unchanged, then run:
+
+    python tests/custom/codex_benchmark_workload.py --mode matrix --agents 1,2,4,8,16 --turns 10 --transports ws-delta --context-pattern 256,3072,8192,32768 --arrival-stagger-ms 25 --tool-delay-ms 100 --require-scheduler-policy adaptive --report scheduler-adaptive.json
+
+Context pattern values count repeated four-word phrases, not exact tokens;
+the benchmark reports actual prompt token counts. Add `--unique-prefix` for
+distinct synthetic context identities (some common template/tool tokens can
+still be shared). Reports retain before/after per-worker scheduler snapshots
+without combining percentiles or claiming exact transfer timings.
+
 Run the same matrix with each policy, repeat at least three times with controlled warm/cold states and identical seeds/inputs where applicable; extend workloads as needed. Report p50/p95 queue, TTFT/tool-ready, terminal and inter-token latency; validated tool calls/s, useful output tok/s and physical tokens including retries; computed prefill; GPU memory/power, per-tier bytes, transfer latency, disk writes, fairness and faults. Report per-concurrency, not just peak aggregate. Distinguish cache/CPU gains from GPU compute gains. Include 30–60 minute pressure soak and restart with persistent cache, explicit failure/skip results.
 
 Initial engineering targets (proposals, not measured): singleton throughput/latency within 5% of baseline; 8–16-agent validated throughput +20% where compute or I/O headroom exists; p95 tool-ready latency -25% on mixed workload; p95 inter-token gap no worse than baseline by >10%; zero attributable OOM, cache identity errors, duplicate/missing terminal events and starvation of feasible jobs. If targets conflict, correctness and bounded responsiveness win. Measure fairness under sustained arrivals and admission feasibility; do not claim an absolute latency bound for an impossible-to-fit request. Preserve legacy rollback and existing cache files. Only switch default after CPU, native build, live dual-GPU regression and benchmark gates pass; update PROGRESS.md and tests/custom/README.md with actual results.
 
 ## Execution order
 
-P0 instrumentation and baseline → P1 admission → P2 adaptive batches → P3 tier/PCIe integration → P4 Codex lifecycle → P5 controller/dashboard → P6 live rollout. Ship small independently verifiable commits. Rebase on current branch head and preserve unrelated changes. No scheduling runtime change is included in this plan commit.
+P0 instrumentation and baseline → P1 admission → P2 adaptive batches → P3 tier/PCIe integration → P4 Codex lifecycle → P5 controller/dashboard → P6 live rollout. Ship small independently verifiable commits. Rebase on current branch head and preserve unrelated changes. The implemented server policy remains experimental until the live acceptance gates pass. No native scheduler, cache format, or protocol change has been made in this implementation pass.
