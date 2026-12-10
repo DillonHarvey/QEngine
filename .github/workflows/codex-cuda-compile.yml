@@ -8,7 +8,7 @@ on:
       - 'src/compat/win/**'
       - 'CMakeLists.txt'
       - 'packaging/windows/pins.env'
-      - 'tests/constrained_step_unit.cpp'
+      - 'tests/custom/**'
       - '.github/workflows/codex-cuda-compile.yml'
   pull_request:
     branches: [codex]
@@ -18,7 +18,7 @@ on:
       - 'src/compat/win/**'
       - 'CMakeLists.txt'
       - 'packaging/windows/pins.env'
-      - 'tests/constrained_step_unit.cpp'
+      - 'tests/custom/**'
       - '.github/workflows/codex-cuda-compile.yml'
   workflow_dispatch:
 
@@ -60,7 +60,7 @@ jobs:
           fi
       - name: Check speculative row accounting
         run: |
-          g++ -std=c++20 -O2 -Isrc tests/constrained_step_unit.cpp -o /tmp/constrained-step
+          g++ -std=c++20 -O2 -Isrc tests/custom/constrained_step_unit.cpp -o /tmp/constrained-step
           /tmp/constrained-step
 
   windows:
@@ -84,5 +84,5 @@ jobs:
           set "PATH=%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe" "-DCUDAToolkit_ROOT=%CUDA_PATH%" || exit /b 1
           cmake --build build --parallel 2 --target CMakeFiles/qflash_q35.dir/src/flash/flash.cu.obj CMakeFiles/qflash_q35.dir/src/flash/flash_capi.cpp.obj CMakeFiles/qflash_q35.dir/src/flash/flash_seq.cu.obj || exit /b 1
-          cl /nologo /EHsc /std:c++20 /O2 /Isrc tests\constrained_step_unit.cpp /Fe:build\constrained_step_unit.exe || exit /b 1
+          cl /nologo /EHsc /std:c++20 /O2 /Isrc tests\custom\constrained_step_unit.cpp /Fe:build\constrained_step_unit.exe || exit /b 1
           build\constrained_step_unit.exe

@@ -69,8 +69,8 @@ supports_websockets field. GET /v1/codex/diagnostics reports:
 - websocket_wire_bytes and websocket_errors
 - the existing computed-prefill, cached-token and completion counters
 
-CPU: python tests/test_codex_websocket.py -v
-Pinned real CLI: python tests/codex_cli_smoke.py --websocket
+CPU: python tests/custom/test_codex_websocket.py -v
+Pinned real CLI: python tests/custom/codex_cli_smoke.py --websocket
 
 The CLI smoke uses real tool execution and scripted inference; run a separate
 live GPU workload for timing and cache correctness. Compare identical tasks,
@@ -80,7 +80,7 @@ from transport counters alone.
 
 ### Live native acceptance (local GPU)
 
-Run `python tests/codex_live_websocket.py --rounds 3` against an idle local
+Run `python tests/custom/codex_live_websocket.py --rounds 3` against an idle local
 QEngine. It checks actual native warmup counters, zero generated tokens during
 warmup, same-prefix KV reuse, greedy replay parity and retention counters. It
 reports HTTP and WS time to first text separately from combined warmup and

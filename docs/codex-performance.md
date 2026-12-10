@@ -13,7 +13,7 @@ Install the pinned requirements and restart the updated server. The test
 uses Python's persistent HTTP connection and a native WebSocket client. No
 extra package besides the server's websockets dependency is required.
 
-    python tests/codex_benchmark_workload.py --mode sustained --single-turns 50
+    python tests/custom/codex_benchmark_workload.py --mode sustained --single-turns 50
 
 Runs 50 sequential model-generated fixture calls in one session plus a final
 answer for each of HTTP full replay, WebSocket full replay and WebSocket
@@ -24,7 +24,7 @@ The first turn primes each session and is separately reported; subsequent
 turns are not artificially warmed. The fixture never runs a model-generated
 command.
 
-    python tests/codex_benchmark_workload.py --mode matrix --agents 1,4,8,16 --turns 10 --report codex-concurrency.json
+    python tests/custom/codex_benchmark_workload.py --mode matrix --agents 1,4,8,16 --turns 10 --report codex-concurrency.json
 
 Compares the same workload at each concurrency. Independent sessions share
 only the identical initial prefix within a phase; unrelated histories never
@@ -44,7 +44,7 @@ waiting before the result is returned.
 
 ## Summary overhead
 
-    python tests/codex_benchmark_workload.py --mode sustained --single-turns 50 --transports ws-delta --effort low --summary auto --max-output-tokens 4096 --report codex-summary-auto.json
+    python tests/custom/codex_benchmark_workload.py --mode sustained --single-turns 50 --transports ws-delta --effort low --summary auto --max-output-tokens 4096 --report codex-summary-auto.json
 
 Repeat with --summary none for the no-summary reference. For an exact
 automatic-summary scheduling A/B, restart the same server with
@@ -61,7 +61,7 @@ enrichment, cancellation, session ownership and foreground priority.
 
 ## Cache pressure and throughput
 
-    python tests/codex_benchmark_workload.py --mode matrix --agents 1,4,8,16 --turns 10 --transports ws-delta --context-words 8192 --result-bytes 8192 --report codex-cache-pressure.json
+    python tests/custom/codex_benchmark_workload.py --mode matrix --agents 1,4,8,16 --turns 10 --transports ws-delta --context-words 8192 --result-bytes 8192 --report codex-cache-pressure.json
 
 Increase the context gradually according to the actual fitted pool and
 per-sequence context limit. Do not assume RAM archive capacity equals
@@ -107,8 +107,8 @@ archives are not deleted.
 
 ## Actual Codex CLI workload
 
-    python tests/codex_benchmark_cli.py --mode sustained --single-turns 50
+    python tests/custom/codex_benchmark_cli.py --mode sustained --single-turns 50
 
-    python tests/codex_benchmark_cli.py --mode matrix --agents 1,4,8,16 --turns 10
+    python tests/custom/codex_benchmark_cli.py --mode matrix --agents 1,4,8,16 --turns 10
 
 This separate workload launches the installed real Codex CLI, with its native JavaScript host and a private read-only MCP fixture. Every session uses a disposable CODEX_HOME and synthetic workspace (no user profile or configured MCP servers are copied). The fixture's audit verifies all 50 calls in order with valid receipts. The runner also inspects its own disposable rollout to verify each step's result was replayed to the model through a separate call identity, rejecting a script that batches or loops all steps in one cell. Run it only on the idle local server; model-generated code still runs under Codex's read-only sandbox and approval policy. HTTP and WebSocket phases use the same real CLI, and inter-tool latency includes client host and model overhead. These are concurrent independent CLI sessions, not parent/child subagent spawning. The real child-agent smoke test remains separate. The installed client must support named profiles and the Code Mode host; CI targets 0.174.0. Use --effort low --summary auto to include reasoning summary overhead. Any unexpected model behavior is reported as a failed session rather than silently counted as a successful tool call.

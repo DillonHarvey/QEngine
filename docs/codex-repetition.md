@@ -51,8 +51,8 @@ calls. Replicas sum the counters.
 
 ## Verification and limitations
 
-Run python tests/test_codex_repetition.py -v and
-python tests/test_codex_completion.py -v. The Codex CPU workflow runs both on
+Run python tests/custom/test_codex_repetition.py -v and
+python tests/custom/test_codex_completion.py -v. The Codex CPU workflow runs both on
 Windows and Ubuntu. Live Qwen4 and official client behavior still needs testing
 on the target server. Compaction or truncated replay can remove old evidence;
 arbitrary JS, external workspace changes and opaque errors are not semantically

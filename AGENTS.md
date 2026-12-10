@@ -19,3 +19,7 @@ Read docs/codex-live-regression.md before enabling experimental constrained DFla
 ## Adaptive Qwen reasoning
 
 In default Codex adaptive mode, do not reintroduce fixed effort-based thinking ceilings or server budget-map defaults. All non-off efforts share the adaptive policy; the ranges are soft next-action targets, and temporary read-only fast-path thresholds must not constrain eligible retries. Preserve explicit client limits, total output/context capacity, off mode, and existing safety guards. Keep telemetry explicit about uncapped reasoning versus finite total generation.
+
+## Test ownership
+
+Keep upstream tests outside `tests/custom/` identical to the selected upstream revision. Add fork regression cases inside `tests/custom/` and register them in its `run.py` catalog. Use `python tests/custom/run.py --list` to select independent cases. Preserve both positive and negative checks, native assertions in Release, and explicit skipped/blocked results. Do not count scripted CPU tests as live GPU acceptance. Update `tests/custom/README.md` and PROGRESS.md for new features or verified gates.

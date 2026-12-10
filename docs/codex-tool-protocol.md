@@ -24,7 +24,7 @@ A yielded cell or process must be polled via its exact returned identity using a
 
 Actual model output exhaustion still produces the standard Responses incomplete status with `max_output_tokens`; QEngine does not invent a checkpoint or dispatch a truncated call. Codex owns continuation. For truncated tool output the model receives guidance to retain confirmed progress, checkpoint through the available client workflow and request narrower output. Pre-dispatch validation retries also receive category-specific guidance within the existing retry budget.
 
-CPU fixtures: `python tests/test_codex_error_recovery.py -v` and `python tests/test_codex_completion.py -v`. Live behavior must be checked with the installed CLI and checkpoint.
+CPU fixtures: `python tests/custom/test_codex_error_recovery.py -v` and `python tests/custom/test_codex_completion.py -v`. Live behavior must be checked with the installed CLI and checkpoint.
 
 ## Observability
 

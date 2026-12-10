@@ -16,7 +16,7 @@ Cache archives use a conservative native compatibility fingerprint, not the Git 
 
 From the repository root in a second terminal, after startup reports ready:
 
-    python tests/codex_live_regression.py --dflash off --grammar off --concurrency 2 --report regression-mtp.json
+    python tests/custom/codex_live_regression.py --dflash off --grammar off --concurrency 2 --report regression-mtp.json
 
 For the baseline, set FLASH_DFLASH=0 and QE_CODEX_TOOL_GRAMMAR=0 in the server's launch environment. Restart with FLASH_DFLASH=1 and repeat, using --dflash on and a new report. The script verifies actual loaded drafter and grammar diagnostics rather than trusting the intended configuration. If a launcher overrides variables, check effective settings before running. Repeat at concurrency 1, 4 and 8 after smaller gates pass. The script is synthetic, read-only and does not execute tool calls. Responses probes advertise a synthetic optional JavaScript host to exercise Code Mode; an unexpected call fails the gate. It tests bare xhigh greetings, exact unique text responses and varying prompt lengths. It does not establish complete tool compatibility or prove the original fault is resolved. A failed test exits nonzero; check console output for native numerical guards and failed/cancelled generation.
 

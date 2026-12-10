@@ -50,10 +50,11 @@ jobs:
           fetch RedHatAI/Qwen3.8-27B-INT4 2f0fa48fea4949b56685ddfc48c05dd81c7d772b models/Qwen3.8-27B-INT4
           fetch bpx03/Qwen3.8-Flash-Next-QEngine v1.3.4 models/Qwen3.8-Flash-Next-QE-INT4
       - run: python tests/test_parser_chunks.py
+      - run: python tests/custom/test_integration_parser_chunks.py
       - run: python tests/test_flash_template.py
       - run: python tests/test_flash_toolcall.py
       - name: Exercise native grammar, Unicode masks and speculative rows
-        run: python tests/test_json_utf8.py
+        run: python tests/custom/test_integration_json_utf8.py
       - name: Exercise direct OpenAI and Anthropic APIs with the compiled mock engine
         if: runner.os == 'Linux'
         run: python tests/test_tool_choice.py

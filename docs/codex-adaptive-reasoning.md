@@ -48,7 +48,7 @@ tokenizer/grammar APIs.
 
 ## Verification
 
-Run python tests/test_codex_reasoning.py -v and Codex guard/diagnostics
+Run python tests/custom/test_codex_reasoning.py -v and Codex guard/diagnostics
 regressions. CI includes this suite on Windows and Ubuntu. Scripted tests
 cover uncapped adaptive requests, explicit limits, fast-path retries,
 catalog labels and budget telemetry. Compare flag 0/1 on the real checkpoint

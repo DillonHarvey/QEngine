@@ -8,7 +8,7 @@ The existing native chat endpoint reports a parser fallback flag to the Codex ad
 
 Set `QE_CODEX_EMPTY_RETRIES=0` to disable adapter resampling (errors remain explicit); values 0–3 are accepted. Recovery may cost additional decode time, and deterministic decoding may fail again. Logs identify `empty_model_response`, `invalid_model_tool_call`, or `invalid_model_finish` without copying hidden reasoning or prompt content.
 
-CPU test: `python tests/test_codex_completion.py -v`. A real GPU model may still legitimately decide to finish early with visible text; the adapter cannot judge whether the coding task is actually complete. Test a real Codex session and inspect server logs to diagnose the specific incident.
+CPU test: `python tests/custom/test_codex_completion.py -v`. A real GPU model may still legitimately decide to finish early with visible text; the adapter cannot judge whether the coding task is actually complete. Test a real Codex session and inspect server logs to diagnose the specific incident.
 
 
 ## Assistant phases and bounded workflow guidance
@@ -17,7 +17,7 @@ A completed assistant message accompanying validated tool calls now carries `pha
 
 The model catalog also instructs the local assistant to reuse findings, consult authoritative schemas, group independent reads where appropriate, and stop when the requested change is verified. When at least three recent tool turns in the current task share the same short progress preamble, the adapter can append a bounded request-local developer note. This catches repetitive narration even when the individual tool calls/results differ. It does not reject calls, alter tool output, create additional inference, or persist new instructions into response history. Set `QE_CODEX_PROGRESS_GUIDANCE=0` to disable that note. Legitimate polling and new user tasks are not hard-limited.
 
-CPU regressions: `python tests/test_codex_completion.py -v`. A live Codex workload must still measure total commands, repeated preambles, first-attempt tool validity, completion correctness, and latency before claiming a speedup.
+CPU regressions: `python tests/custom/test_codex_completion.py -v`. A live Codex workload must still measure total commands, repeated preambles, first-attempt tool validity, completion correctness, and latency before claiming a speedup.
 
 
 ## Phase 1: terminal lifecycle and tool result correlation
@@ -26,7 +26,7 @@ Non-streaming inference replies must contain exactly one well-formed assistant c
 
 Tool-result replay retains explicitly supplied status, success and exit-code metadata in the model view, without changing stored result text. A queued/in-progress result does not clear its pending identity. Explicit alternate references must match a known call; unrelated local outputs arriving alongside a pending generated call remain historical data rather than being attributed to that call. Codex still owns tool execution, waits, permissions and cancellation. The adapter does not claim that a successful response proves the user's overall task is complete. Long streaming text still uses an unknown phase until its completed item is available.
 
-Regression coverage: `python tests/test_codex_completion.py -v` and `python tests/test_codex_adapter.py -v`. Live Codex/GPU acceptance is required separately.
+Regression coverage: `python tests/custom/test_codex_completion.py -v` and `python tests/custom/test_codex_adapter.py -v`. Live Codex/GPU acceptance is required separately.
 
 
 ## Phase 1: explicit phase continuation and reconnect safety
@@ -43,4 +43,4 @@ The HTTP replica relay enforces contiguous event sequence numbers and stable res
 
 ## Phase 1 acceptance gate
 
-Malformed tool envelopes and invalid adapter options are rejected before tool dispatch. Explicit result references must resolve consistently; historical client outputs preserve media and status without attaching to unrelated calls. The phase-specific real-client gate reproduces a one-setting TOML edit in a disposable workspace and CODEX_HOME, validates exact target bytes and an unrelated file, requires a readback confirmation, and records command counts, retries, token usage and elapsed time. The at-most-eight shell execution target is reported separately from correctness. CI runs `python tests/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json` with a real CLI and controlled backend, including nonterminal-response recovery on both transports. On an idle local QEngine server run `python tests/codex_phase1_acceptance.py --effort xhigh --trials 3 --report codex-phase1-live.json`. Do not use `--scripted` for GPU acceptance. The full live matrix in `docs/codex-code-mode-acceptance.md` remains the broader hardware gate. No adapter can independently prove completion of arbitrary tasks; verify real task effects. Native Qwen's unphased generation still uses the documented compatibility fallback.
+Malformed tool envelopes and invalid adapter options are rejected before tool dispatch. Explicit result references must resolve consistently; historical client outputs preserve media and status without attaching to unrelated calls. The phase-specific real-client gate reproduces a one-setting TOML edit in a disposable workspace and CODEX_HOME, validates exact target bytes and an unrelated file, requires a readback confirmation, and records command counts, retries, token usage and elapsed time. The at-most-eight shell execution target is reported separately from correctness. CI runs `python tests/custom/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json` with a real CLI and controlled backend, including nonterminal-response recovery on both transports. On an idle local QEngine server run `python tests/custom/codex_phase1_acceptance.py --effort xhigh --trials 3 --report codex-phase1-live.json`. Do not use `--scripted` for GPU acceptance. The full live matrix in `docs/codex-code-mode-acceptance.md` remains the broader hardware gate. No adapter can independently prove completion of arbitrary tasks; verify real task effects. Native Qwen's unphased generation still uses the documented compatibility fallback.

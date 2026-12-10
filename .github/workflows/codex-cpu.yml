@@ -1,7 +1,7 @@
 name: Codex CPU regression
 on:
   push:
-    branches: [codex]
+    branches: [codex, "integration/codex-*"]
   pull_request:
     branches: [codex]
   workflow_dispatch:
@@ -19,85 +19,60 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install fastapi httpx uvicorn websockets==15.0.1 Jinja2 numpy tokenizers==0.22.2 llguidance==1.9.1 tomlkit==0.13.3 jsonschema==4.26.0
       - run: python -m compileall -q server
-      - run: python tests/test_codex_adapter.py -v
-      - run: python tests/test_codex_websocket.py -v
-      - run: python tests/test_codex_replica_websocket.py -v
-      - run: python tests/test_codex_fast_summary.py -v
-      - run: python tests/test_codex_native_warmup.py -v
-      - run: python tests/test_codex_prompt_prefix.py -v
-      - run: python tests/test_codex_benchmark_workload.py -v
-      - run: python tests/codex_benchmark_workload.py --help
-      - run: python tests/codex_benchmark_cli.py --help
-      - run: python tests/test_codex_models.py -v
-      - run: python tests/test_codex_tool_protocol.py -v
-      - run: python tests/test_codex_completion.py -v
-      - run: python tests/test_codex_phase1_acceptance.py -v
-      - run: python tests/test_codex_p0_model_probe.py -v
-      - run: python tests/test_codex_guard.py -v
-      - run: python tests/test_codex_repetition.py -v
-      - run: python tests/test_codex_error_recovery.py -v
-      - run: python tests/test_codex_reasoning.py -v
-      - run: python tests/codex_live_regression.py --help
-      - run: cmake -P tests/native_cache_identity_test.cmake
+      - run: python tests/custom/test_runner.py -v
+      - run: python tests/custom/test_persistent_cache.py -v
+      - run: python tests/custom/test_live_gpu_telemetry.py -v
+      - run: python tests/custom/test_codex_adapter.py -v
+      - run: python tests/custom/test_codex_websocket.py -v
+      - run: python tests/custom/test_codex_replica_websocket.py -v
+      - run: python tests/custom/test_codex_fast_summary.py -v
+      - run: python tests/custom/test_codex_native_warmup.py -v
+      - run: python tests/custom/test_codex_prompt_prefix.py -v
+      - run: python tests/custom/test_codex_benchmark_workload.py -v
+      - run: python tests/custom/codex_benchmark_workload.py --help
+      - run: python tests/custom/codex_benchmark_cli.py --help
+      - run: python tests/custom/test_codex_models.py -v
+      - run: python tests/custom/test_codex_tool_protocol.py -v
+      - run: python tests/custom/test_codex_completion.py -v
+      - run: python tests/custom/test_codex_phase1_acceptance.py -v
+      - run: python tests/custom/test_codex_p0_model_probe.py -v
+      - run: python tests/custom/test_codex_guard.py -v
+      - run: python tests/custom/test_codex_repetition.py -v
+      - run: python tests/custom/test_codex_error_recovery.py -v
+      - run: python tests/custom/test_codex_reasoning.py -v
+      - run: python tests/custom/codex_live_regression.py --help
+      - run: cmake -P tests/custom/native_cache_identity_test.cmake
       - name: Fetch the official Qwen4 tokenizer and template at a pinned revision
-        run: python tests/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
-      - run: python tests/test_qwen_code_mode_native.py -v
+        run: python tests/custom/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
+      - run: python tests/custom/test_qwen_code_mode_native.py -v
         env:
           QE_CODEX_TEST_TOKENIZER: ${{ runner.temp }}/qwen4/tokenizer.json
-      - run: python tests/test_codex_native_protocol.py -v
-      - run: python tests/test_codex_release_fixture.py -v
-      - run: python tests/test_codex_diagnostics.py -v
-      - run: python tests/test_codex_replica_protocol.py -v
+      - run: python tests/custom/test_codex_native_protocol.py -v
+      - run: python tests/custom/test_codex_release_fixture.py -v
+      - run: python tests/custom/test_codex_diagnostics.py -v
+      - run: python tests/custom/test_codex_replica_protocol.py -v
       - run: python tests/test_toolcall_parse.py
       - run: python tests/test_tool_arg_coerce.py
       - run: python tests/test_turn_key.py
+      - run: python tests/custom/test_integration_turn_key.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node tests/test_dashboard.js
-      - run: python tests/test_gpu_identity.py -v
-      - run: python tests/test_gpu_telemetry.py -v
-      - run: python tests/test_cache_routing.py -v
+      - run: node tests/custom/test_dashboard.js
+      - run: python tests/custom/test_gpu_identity.py -v
+      - run: python tests/custom/test_gpu_telemetry.py -v
+      - run: python tests/custom/test_cache_routing.py -v
       - run: python tests/test_parser_chunks.py
-      - run: python tests/test_sched.py
-      - run: python tests/test_inkling_ctx.py
-      - name: Test native repeat-prefix policy
+      - run: python tests/custom/test_integration_parser_chunks.py
+      - run: python tests/custom/test_integration_sched.py
+      - run: python tests/custom/test_integration_inkling_ctx.py --cpu-only
+      - name: Build and run the isolated native CPU tests
+        run: python tests/custom/run.py --suite native --timeout 300
+      - name: Check upstream host budget
         if: runner.os == 'Linux'
         run: |
-          g++ -std=c++20 -O2 -Isrc tests/repeat_prefix_unit.cpp -o /tmp/repeat_prefix_unit
-          /tmp/repeat_prefix_unit
-          g++ -std=c++20 -O2 -Isrc tests/rejected_prompt_unit.cpp -o /tmp/rejected_prompt_unit
-          /tmp/rejected_prompt_unit
-          g++ -std=c++20 -O2 -Isrc tests/slot_policy_unit.cpp -o /tmp/slot_policy_unit
-          /tmp/slot_policy_unit
-      - name: Compile and test native KV disk archive
-        if: runner.os == 'Linux'
-        run: |
-          g++ -std=c++20 -O2 -pthread -Isrc tests/kv_disk_unit.cpp -o /tmp/kv_disk_unit
-          /tmp/kv_disk_unit
-      - name: Compile and test hybrid KV planning and layout
-        if: runner.os == 'Linux'
-        run: |
-          g++ -std=c++20 -O2 -pthread -Isrc tests/kv_hybrid_unit.cpp -o /tmp/kv_hybrid_unit
-          /tmp/kv_hybrid_unit
           g++ -std=c++20 -O2 -pthread -Isrc tests/host_budget_unit.cpp -o /tmp/host_budget_unit
           /tmp/host_budget_unit
-      - name: Test native Windows prefix reuse, hybrid planning and KV archives
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "QE_VS=%%v"
-          call "%QE_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\repeat_prefix_unit.cpp /Fe:repeat_prefix_unit.exe || exit /b 1
-          repeat_prefix_unit.exe || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\rejected_prompt_unit.cpp /Fe:rejected_prompt_unit.exe || exit /b 1
-          rejected_prompt_unit.exe || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\slot_policy_unit.cpp /Fe:slot_policy_unit.exe || exit /b 1
-          slot_policy_unit.exe || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\kv_hybrid_unit.cpp /Fe:kv_hybrid_unit.exe || exit /b 1
-          kv_hybrid_unit.exe || exit /b 1
-          cl /nologo /std:c++20 /EHsc /O2 /utf-8 /Zc:preprocessor /Zc:__cplusplus /Isrc /Isrc\compat\win /FIqe_win_compat.h tests\kv_disk_unit.cpp src\compat\win\qe_posix_win.cpp /Fe:kv_disk_unit.exe /link psapi.lib || exit /b 1
-          kv_disk_unit.exe
   interoperability:
     strategy:
       fail-fast: false
@@ -119,26 +94,26 @@ jobs:
         with:
           ref: 8cfa757575e2bfc15e0539130675bd8ea0e0014e
           path: prompt-baseline
-      - run: python tests/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
-      - run: python tests/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json --prompt-fixture "${{ runner.temp }}/codex-test-requests.json"
+      - run: python tests/custom/codex_prompt_tokens.py fetch "${{ runner.temp }}/qwen4"
+      - run: python tests/custom/codex_cli_smoke.py --no-environment --capture codex-app-server-shapes.json --prompt-fixture "${{ runner.temp }}/codex-test-requests.json"
       - name: Compare initial and replay token counts with the checkpoint template
-        run: python tests/codex_prompt_tokens.py compare prompt-baseline "${{ runner.temp }}/qwen4" "${{ runner.temp }}/codex-test-requests.json"
+        run: python tests/custom/codex_prompt_tokens.py compare prompt-baseline "${{ runner.temp }}/qwen4" "${{ runner.temp }}/codex-test-requests.json"
       - name: Remove the transient isolated requests
         if: always()
         shell: bash
         run: rm -f "$RUNNER_TEMP/codex-test-requests.json"
-      - run: python tests/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
-      - run: python tests/codex_cli_smoke.py --nested --capture codex-nested-shapes.json
-      - run: python tests/codex_cli_smoke.py --capture codex-wire-shapes.json
-      - run: python tests/codex_cli_smoke.py --websocket
-      - run: python tests/test_codex_benchmark_cli.py
-      - run: python tests/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json
+      - run: python tests/custom/codex_cli_smoke.py --goal --capture codex-goal-shapes.json
+      - run: python tests/custom/codex_cli_smoke.py --nested --capture codex-nested-shapes.json
+      - run: python tests/custom/codex_cli_smoke.py --capture codex-wire-shapes.json
+      - run: python tests/custom/codex_cli_smoke.py --websocket
+      - run: python tests/custom/test_codex_benchmark_cli.py
+      - run: python tests/custom/codex_phase1_acceptance.py --scripted --effort none --report codex-phase1-cpu.json
       - name: Native patch acceptance (independent of legacy shell-edit fixture)
         if: ${{ !cancelled() }}
-        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
+        run: python tests/custom/codex_phase1_acceptance.py --scripted --native-patch --effort none --report codex-p0-file-edit-cpu.json
       - name: Native patch in explicit non-temp Windows workspace
         if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --transport http --effort none --timeout 60 --fixture-parent "${{ runner.workspace }}" --host-details --report codex-p0-windows-workspace.json
+        run: python tests/custom/codex_phase1_acceptance.py --scripted --native-patch --transport http --effort none --timeout 60 --fixture-parent "${{ runner.workspace }}" --host-details --report codex-p0-windows-workspace.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -175,7 +150,7 @@ jobs:
       - run: python -m pip install numpy tokenizers==0.22.2 Jinja2 fastapi uvicorn websockets==15.0.1 tomlkit==0.13.3 jsonschema==4.26.0
       - run: npm install -g @openai/codex@0.174.0
       - name: Scripted native patch with explicit full access (no live model)
-        run: python tests/codex_phase1_acceptance.py --scripted --native-patch --full-access --effort none --timeout 60 --report codex-p0-windows-full-access.json
+        run: python tests/custom/codex_phase1_acceptance.py --scripted --native-patch --full-access --effort none --timeout 60 --report codex-p0-windows-full-access.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

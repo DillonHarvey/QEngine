@@ -380,22 +380,6 @@ int main() {
     EXPECT(slotp::incoming_states(20000, 8192, 3, 4096, 0) == 5);    // 1 + 2 + 1 + 1
     EXPECT(slotp::incoming_states(20000, 0, 3, 4096, 0) == 3);       // FLASH_CKPT=0
 
-    // Codex soft retention: an older leased slot is not a cold victim, and ordinary idle
-    // slots take precedence at capacity. A lease must never prevent progress if no alternative exists.
-    {
-        auto leased = cv(1, 60.0, 1, 100);
-        leased.retained = true;
-        auto ordinary = cv(2, 60.0, 1, 100);
-        auto c = slotp::scan({leased, ordinary}, 10.0, 4096);
-        EXPECT(c.v_any == 1 && c.v_cold == 1);
-        c = slotp::scan({leased, fr(false)}, 10.0, 4096);
-        EXPECT(c.v_any == 0 && c.v_cold == -1 && c.lfree == 1);
-        EXPECT(pick({leased, fr(false)}, false, Why::NONE).pick == Pick::GROW);
-        EXPECT(pick({leased}, false, Why::NONE).pick == Pick::REUSE);
-        leased.retained = false;
-        c = slotp::scan({leased, ordinary}, 10.0, 4096);
-        EXPECT(c.v_any == 0 && c.v_cold == 0);
-    }
     if (fails) { printf("slot_policy_unit: %d FAILED\n", fails); return 1; }
     printf("slot_policy_unit: all passed\n");
     return 0;

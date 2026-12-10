@@ -1,0 +1,147 @@
+# QEngine custom regression and acceptance tests
+
+This directory owns fork-specific tests. The upstream `tests/` tree outside
+this directory is byte-for-byte identical to QEngine 2.1.0 revision
+[`7793da1`](https://github.com/DillonHarvey/QEngine/commit/7793da12c335501fa09e994e13cc9b9363d68810)
+(118 files). The integration branch's 46 additional test/fixture files were
+relocated; the custom versions of seven modified upstream tests were preserved
+here while the originals were restored. Do not add custom assertions to upstream
+test files.
+
+## Run a single test
+
+Run from the repository root. The runner itself requires only Python 3.10+;
+individual tests have the same dependencies as the server and existing CI.
+
+```powershell
+python tests/custom/run.py --list
+python tests/custom/run.py token-cache
+python tests/custom/run.py response-store
+python tests/custom/run.py tool-protocol
+python tests/custom/run.py repetition
+python tests/custom/run.py gpu-telemetry
+python tests/custom/run.py hybrid-kv
+```
+
+To install the CPU test dependencies in a dedicated Python environment, use
+the repository's requirements or the pinned CPU dependency command in
+`.github/workflows/codex-cpu.yml`. Node.js is required for the dashboard fixture.
+CMake 3.24+ and a C++20 compiler are required for native policy tests.
+
+## Run several or all safe CPU tests
+
+```powershell
+python tests/custom/run.py adapter completion error-recovery --report tests/custom/reports/protocol.json
+python tests/custom/run.py --suite cpu --report tests/custom/reports/cpu.json
+python tests/custom/run.py --suite native --report tests/custom/reports/native.json
+python tests/custom/run.py --suite host --report tests/custom/reports/host.json
+```
+
+The default suite is CPU only. Each named check runs sequentially in a separate
+process; one failure does not stop subsequent checks unless `--fail-fast` is
+used. `--timeout` is a per-process override in seconds. `--suite native`
+configures a standalone C++20 CMake project, builds each selected target and
+runs its exact CTest name. It needs no CUDA toolkit, model, or GPU. The default
+native build is `tests/custom/build/`; use `--build-dir` for a different
+dedicated custom-test build (not the production engine build directory).
+Assertions remain enabled in Release builds.
+
+The full engine CMake project also registers the native checks under the
+`custom` label. After building the full project, run
+`ctest --test-dir build -C Release -L custom --output-on-failure` for custom
+native tests and `ctest --test-dir build -C Release -LE custom --output-on-failure`
+for upstream native tests.
+
+Exit status 0 means every selected case passed. FAIL, PARTIAL (some checks
+skipped), SKIP, BLOCKED, TIMEOUT and NOT RUN are distinct; all incomplete
+selections return nonzero. JSON summaries retain case names, duration,
+commands, step return codes, bounded output tails and not-run entries. Child
+acceptance reports default to unique files under `reports/`, ignored by Git.
+Do not publish local logs without reviewing them for paths and other private
+details. An individual unittest method can also be run directly, for example:
+
+```powershell
+python tests/custom/test_codex_adapter.py -v CodexTests.test_token_restart_and_namespace
+python tests/custom/test_persistent_cache.py -v TokenTests.test_budget_and_integrity
+```
+
+## Coverage map
+
+| Component | Named runner checks |
+| --- | --- |
+| Responses adapter, history, exact replay, streaming and compaction | adapter, completion, real-cli-fixture |
+| Model catalog, profile, model routing, reasoning effort and output budgets | models-profile, reasoning, diagnostics, guard |
+| Tool declarations, argument validation, namespace/call IDs, native JavaScript, MCP discovery, patches, wait/replay | tool-protocol, native-tool-protocol, qwen-envelope, qwen-mask, patch-acceptance-fixture |
+| Recovery, retry limits, repetition, loops and completion phases | error-recovery, repetition, guard, completion |
+| Reasoning summaries and asynchronous summary scheduling | summaries, adapter, completion |
+| HTTP/SSE, WebSocket, replica WebSocket and cache-aware routing | http-websocket, replica-protocol, replica-websocket, cache-routing, warmup |
+| Persistent content/response/token stores and corruption, bounds, namespaces | content-store, response-store, token-cache, cache-identity, adapter |
+| Prompt-prefix reuse and tokenization correctness | prompt-prefix, parser, turn-key, qwen-checkpoint, json-unicode, prompt-token-audit |
+| VRAM/RAM/disk KV policy, shared disk blocks, rejected-input retention, repeat-prefix policy, native cache identity | hybrid-kv, disk-kv, rejected-prompt-kv, repeat-prefix, native-cache-identity |
+| Scheduling, admission, slot policy, Inkling settings and native slots | scheduler, slot-policy, inkling-settings, inkling-native-slots |
+| Constrained speculative/DFlash row accounting and grammar masks | constrained-step, qwen-mask |
+| GPU identity, PCIe, VRAM temperature, dashboard telemetry and presentation | gpu-identity, gpu-telemetry, gpu-comparison-fixture, dashboard, live-gpu-telemetry |
+| Real Codex binary with isolated scripted inference; goal, subagents, MCP, patch, transport | host-cli, host-no-environment, host-goal, host-subagents-mcp, host-websocket, host-benchmark, host-native-patch |
+| Live Qwen/DFlash/grammar, code generation, native patch and actual independent sessions | live-regression, live-code-mode, live-model-probe, live-native-patch, live-cross-session, live-cache-warm, live-cache-restore |
+| Concurrency, physical throughput, HTTP/WS benchmarking | benchmark-fixture, live-websocket, live-workload, live-cli-workload |
+
+The map is subsystem coverage, not a claim of exhaustive line, branch,
+hardware, timing or numerical coverage. Individual checks are listed with
+`--list`. Real-host tests require the pinned Codex CLI and a disposable fixture.
+`inkling-native-slots` requires the native Inkling library at the existing
+`build_srv/libqinkling.so` path; that is a separate Linux native gate.
+
+## Live GPU and real-host acceptance
+
+The live cases must be selected explicitly using `--allow-live`. Use an
+isolated checkout, fresh test cache path, idle QEngine server, correct checkpoint
+and a build matching this commit. Start with bounded trials. An actual model
+pass must never be inferred from the scripted fixtures. The runner does not
+restart your running server or alter your installed Codex profile.
+
+```powershell
+python tests/custom/run.py live-regression --allow-live -- --dflash off --grammar off --concurrency 1 --trials 1
+python tests/custom/run.py live-regression --allow-live -- --dflash on --grammar off --concurrency 1 --trials 1
+python tests/custom/run.py live-model-probe --allow-live -- --case simple
+python tests/custom/run.py live-model-probe --allow-live -- --case stress
+python tests/custom/run.py live-cross-session --allow-live
+python tests/custom/run.py live-cache-warm --allow-live
+```
+
+After the warm phase, gracefully stop/restart the identical isolated server
+using the same model and cache directory, then run:
+
+```powershell
+python tests/custom/run.py live-cache-restore --allow-live
+python tests/custom/run.py live-gpu-telemetry --allow-live -- --dashboard http://127.0.0.1:9393
+python tests/custom/run.py live-workload --allow-live -- --agents 1,2,4,8 --turns 4
+```
+
+For an exact retail board SKU check, add `--expect-board "PCI_BUS_ID=DISPLAY_NAME"`
+after the separator, once per independently verified board. The physical
+telemetry check uses bus IDs, not card ordering. It reports unavailable or
+asynchronously unmatched driver metrics as partial rather than inventing values.
+
+The existing restricted-host and full-access diagnostics remain different tests.
+Full access is permitted only for the deterministic scripted native-patch
+fixture; it is not a sandbox-security test or live model run:
+
+```powershell
+python tests/custom/run.py host-native-patch
+python tests/custom/run.py host-full-access-patch --allow-full-access -- --host-details
+```
+
+For actual checkpoint grammar/token counts, set `QE_CODEX_TEST_TOKENIZER` and
+`QE_MODEL` as documented in the tokenizer workflow. The token audit uses
+`prompt-token-audit -- compare <baseline checkout> <model directory> <requests JSON>`.
+See [release validation](../../docs/codex-upstream-2.1.0-validation.md),
+[Code Mode acceptance](../../docs/codex-code-mode-acceptance.md) and
+[cross-session cache](../../docs/codex-cross-session-cache.md).
+
+## Maintenance
+
+Every future custom production change should add a positive and negative
+regression here, register the check in `run.py`, and update this map.
+Do not weaken tests to make them pass. Native cache identity conservatively
+includes the root CMakeLists.txt, so this reorganization changes that fingerprint
+on the next engine rebuild; do not bypass the existing compatibility check.

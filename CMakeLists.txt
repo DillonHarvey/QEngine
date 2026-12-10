@@ -165,7 +165,7 @@ endforeach()
 # CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
 # src/safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/gptoss/build.sh, not CMake)
 enable_testing()
-foreach(t constrained_step_unit comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
+foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
@@ -180,6 +180,11 @@ foreach(t constrained_step_unit comm_rule_unit drv_gate_unit xchg_seq_unit sampl
     endif()
   endif()
 endforeach()
+
+# Fork-specific CPU tests; can also be configured independently without CUDA.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/custom/CMakeLists.txt")
+  add_subdirectory(tests/custom)
+endif()
 
 # [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/vmm_lazy.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)

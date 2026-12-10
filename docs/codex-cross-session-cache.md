@@ -14,7 +14,7 @@ Tokenization cache hits are not GPU prefill/KV hits. The definitive client metri
 ## Verify against the real server
 
 ```powershell
-python tests/test_codex_cross_session_http.py http://127.0.0.1:8080 qwen4-35b-a3b-qengine
+python tests/custom/test_codex_cross_session_http.py http://127.0.0.1:8080 qwen4-35b-a3b-qengine
 ```
 
 The script sends short and long identical prompts, and a different task with the same long header, from independent session identities with no previous response ID. It verifies actual reported KV reuse in both streaming and non-streaming requests. To test persistence, run with `--phase warm`, gracefully restart the same build/model/cache directory, then run with `--phase restore`. This requires the real GPU server; CPU CI only verifies policy and routing, not CUDA execution.
