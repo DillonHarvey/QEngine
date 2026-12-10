@@ -144,6 +144,26 @@ See [release validation](../../docs/codex-upstream-2.1.0-validation.md),
 [Code Mode acceptance](../../docs/codex-code-mode-acceptance.md) and
 [cross-session cache](../../docs/codex-cross-session-cache.md).
 
+## Codex client version selection
+
+The host runner automatically selects an installed 0.174.0 or 0.175.0 client.
+Select an exact release explicitly to test another version; an exact mismatch
+or unknown automatically selected release is BLOCKED, not a functional failure.
+The smoke-tested list does not certify patch acceptance. Direct smoke and
+phase-1 scripts retain their historical 0.174.0 default for pinned CI, and accept
+`--expect-version` explicitly. The runner records the observed client version
+for each version-aware case. It never installs, downgrades or modifies Codex.
+
+```powershell
+python tests/custom/run.py --suite host --codex-version 0.175.0 --report tests/custom/reports/host-0175.json
+python tests/custom/run.py host-native-patch --codex-version 0.175.0 --report tests/custom/reports/host-patch-0175.json
+python tests/custom/run.py host-full-access-patch --allow-full-access --codex-version 0.175.0 --report tests/custom/reports/host-full-access-0175.json
+```
+
+The explicit full-access case remains scripted-only with a disposable local
+workspace and isolated Codex configuration; no permission settings are changed
+for the normal user profile. Restricted native patch remains a separate gate.
+
 ## Maintenance
 
 Every future custom production change should add a positive and negative

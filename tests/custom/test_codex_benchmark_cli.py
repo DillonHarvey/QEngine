@@ -15,6 +15,7 @@ from fastapi import FastAPI
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server"))
 from codex_benchmark_cli import run_cli_phase
 from codex_cli_smoke import stream
+from codex_host_version import HostVersionBlocked, require_host_version
 from codex_models import model_catalog
 from codex_responses import install_responses
 from think_budget import QWEN4_RULES
@@ -82,7 +83,12 @@ def test(codex):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--codex",default="codex")
+    p.add_argument("--expect-version", default="auto")
     args=p.parse_args()
     executable=shutil.which(args.codex)
-    if not executable: p.error("Codex CLI missing")
+    try:
+        require_host_version(executable, args.expect_version)
+    except HostVersionBlocked as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
     test(executable)

@@ -359,3 +359,24 @@ Added server-local suppression markers for repeated tool turns, stronger
 caption guidance at six matches, a native Code Mode regression and a dedicated
 read-only live-commentary acceptance case. New integration tests remain
 pending execution.
+
+## 2026-12-10 — Windows native and Codex 0.175.0 host validation
+
+User-supplied local reports: 38/38 CPU groups (including the added commentary
+regression), 6/6 standalone native C++ Release checks, and five real Codex
+0.175.0 smoke cases (CLI, no environment, goal, nested MCP/subagent and native
+WebSocket) passed with scripted inference. The five smoke reports together
+show seven first-attempt native JS calls, ten validated calls and zero
+bridges, invalid calls, retries, stream failures or disconnects. The real
+CLI benchmark replay fixture also passed HTTP and WebSocket. Restricted
+and explicit full-access native patch were blocked before execution by the
+0.174.0 version guard. These reports do not embed the Git revision and do
+not establish live checkpoint or GPU acceptance.
+
+The test-only host version gate now supports auto selection of the two
+smoke-tested versions, exact overrides, and BLOCKED prerequisite results.
+The direct smoke and phase-1 defaults remain pinned for existing CI.
+All native patch byte-verification, permission restrictions and explicit
+full-access opt-in remain intact. The new test infrastructure changes
+require a local rerun; do not mark patch acceptance complete until actual
+host file edits and receipts pass. No production server code changed.

@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "server"))
 from codex_profile import checked_models, fetch_catalog, install_profile, local_base
 
-VERSION = "0.174.0"
+from codex_host_version import BASELINE_VERSION as VERSION, HostVersionBlocked, require_host_version
 OLD = b"max_concurrent_threads_per_session = 5"
 NEW = b"max_concurrent_threads_per_session = 15"
 COUNTERS = ("requests", "validated_calls", "native_js_calls", "native_patch_calls",
@@ -688,9 +688,10 @@ def execute(args, base, codex, report, evidence=None):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--base", type=local_base, default="http://127.0.0.1:8080/v1")
     p.add_argument("--codex", default="codex")
+    p.add_argument("--expect-version", default=VERSION, help="Exact Codex release or auto (known smoke-tested releases)")
     p.add_argument("--transport", choices=("http", "ws", "both"), default="both")
     p.add_argument("--effort", choices=("none", "low", "medium", "high", "xhigh", "max"), default="xhigh")
     p.add_argument("--trials", type=int, default=1)
@@ -724,12 +725,14 @@ def main():
         if not args.fixture_parent.is_dir():
             p.error("--fixture-parent must be an existing directory")
     codex = shutil.which(args.codex)
-    if (not codex or args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900
+    if (args.report.exists() or not 1 <= args.trials <= 10 or not 10 <= args.timeout <= 900
             or args.max_requests < 0 or args.max_generated_tokens < 0):
-        p.error("Codex required; use a new report, 1–10 trials, 10–900 second timeout")
-    version = subprocess.check_output([codex, "--version"], text=True).strip().split()[-1]
-    if version != VERSION:
-        p.error("Phase 1 acceptance targets Codex " + VERSION)
+        p.error("Use a new report, 1–10 trials, 10–900 second timeout")
+    try:
+        version = require_host_version(codex, args.expect_version)
+    except HostVersionBlocked as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr, flush=True)
+        return 2
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {"mode": "scripted_cpu" if args.scripted else "live_checkpoint",
               "codex_version": version, "passed": False, "cases": [],

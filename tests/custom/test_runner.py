@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import run
+from codex_host_version import HostVersionBlocked, require_host_version
 
 
 class RunnerTests(unittest.TestCase):
@@ -35,6 +36,42 @@ class RunnerTests(unittest.TestCase):
                                      (1, "part 2 skipped: no tokenizer", "FAIL"),
                                      (0, "OK (skipped=0)", "PASS")):
             self.assertEqual(run.classify(code, out), expected)
+
+    def test_codex_version_gate(self):
+        with patch("codex_host_version.subprocess.check_output", return_value="codex-cli 0.175.0\n"):
+            self.assertEqual(require_host_version("codex", "auto"), "0.175.0")
+            self.assertEqual(require_host_version("codex", "0.175.0"), "0.175.0")
+            with self.assertRaisesRegex(HostVersionBlocked, "Expected Codex 0.174.0"):
+                require_host_version("codex", "0.174.0")
+        with patch("codex_host_version.subprocess.check_output", return_value="codex-cli 0.176.0"):
+            with self.assertRaisesRegex(HostVersionBlocked, "not in the automatic"):
+                require_host_version("codex", "auto")
+            self.assertEqual(require_host_version("codex", "0.176.0"), "0.176.0")
+        with self.assertRaises(HostVersionBlocked):
+            require_host_version(None, "auto")
+        with patch("codex_host_version.subprocess.check_output", return_value="bad"):
+            with self.assertRaises(HostVersionBlocked):
+                require_host_version("codex", "auto")
+        self.assertEqual(run.classify(2, "BLOCKED: Expected Codex 0.174.0, found 0.175.0"), "BLOCKED")
+        self.assertEqual(run.classify(1, "native patch assertion failed"), "FAIL")
+
+    def test_version_option_propagation(self):
+        passed = {"name": "host", "suite": "host", "status": "PASS", "seconds": 0, "steps": []}
+        with patch.object(run, "run_case", return_value=passed) as called, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.main(["--suite", "host", "--codex-version", "0.175.0"]), 0)
+            self.assertEqual(len(called.call_args_list), 7)
+            for call in called.call_args_list:
+                self.assertEqual(call.args[-1], ["--expect-version", "0.175.0"])
+            self.assertEqual(run.main(["host-native-patch"]), 0)
+            self.assertEqual(called.call_args.args[-1], ["--expect-version", "auto"])
+            self.assertEqual(run.main(["host-full-access-patch", "--allow-full-access", "--codex-version", "0.175.0"]), 0)
+            self.assertEqual(called.call_args.args[-1], ["--expect-version", "0.175.0"])
+            self.assertEqual(run.main(["host-cli", "--", "--expect-version", "0.175.0"]), 0)
+            self.assertEqual(called.call_args.args[-1], ["--expect-version", "0.175.0"])
+            self.assertEqual(run.main(["adapter"]), 0)
+            self.assertEqual(called.call_args.args[-1], [])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.main(["host-full-access-patch", "--codex-version", "0.175.0"])
 
     def test_native_exact_selection(self):
         configure, build, ctest = run.commands(run.INDEX["hybrid-kv"], Path("build"), "Release")

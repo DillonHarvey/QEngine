@@ -26,7 +26,7 @@ from think_budget import QWEN4_RULES
 from codex_live_goal import exercise_app_server
 from codex_nested_fixture import NestedFixture
 
-VERSION = "0.174.0"
+from codex_host_version import BASELINE_VERSION as VERSION, HostVersionBlocked, require_host_version
 SCRIPT = '// @exec: {"yield_time_ms": 1}\ntext("begin"); await new Promise(r => setTimeout(r, 500));\nconst name = "QEngine"; text(name + "_" + (19 * 7));'
 RESULT = "QEngine_133"
 FINAL = "Verified the host result."
@@ -89,11 +89,7 @@ def isolated_temp():
 
 def smoke(codex, expected_version=VERSION, capture=None, no_environment=False, goal=False, prompt_fixture=None, nested=False, websocket=False):
     executable = shutil.which(codex)
-    if not executable:
-        raise RuntimeError("Codex CLI not found: " + codex)
-    version = subprocess.check_output([executable, "--version"], text=True).strip().split()[-1]
-    if version != expected_version:
-        raise RuntimeError(f"Expected Codex {expected_version}, found {version}")
+    version = require_host_version(executable, expected_version)
 
     app = FastAPI()
     captures, steps, requests = [], [], []
@@ -228,4 +224,8 @@ if __name__ == "__main__":
     parser.add_argument("--nested", action="store_true", help="discover and call a real fixture MCP, then spawn and await a Codex child")
     parser.add_argument("--websocket", action="store_true", help="require native Responses WebSocket continuation")
     args = parser.parse_args()
-    smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture, args.nested, args.websocket)
+    try:
+        smoke(args.codex, args.expect_version, args.capture, args.no_environment, args.goal, args.prompt_fixture, args.nested, args.websocket)
+    except HostVersionBlocked as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(2)

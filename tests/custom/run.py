@@ -114,6 +114,7 @@ INDEX = {case.name: case for case in CASES}
 REPORT_SCRIPTS = {"codex_phase1_acceptance.py", "codex_p0_model_probe.py", "codex_live_regression.py",
                   "codex_live_acceptance.py", "codex_live_commentary.py", "codex_live_websocket.py", "codex_benchmark_workload.py",
                   "codex_benchmark_cli.py", "live_gpu_telemetry.py"}
+VERSIONED_HOST_SCRIPTS = {"codex_cli_smoke.py", "codex_phase1_acceptance.py", "test_codex_benchmark_cli.py"}
 SKIPPED = re.compile(
     r"(?im)(?:^\s*SKIP(?:PED)?\b|^\s*OK\s*\([^)]*skipped=[1-9]\d*"
     r"|^\s*\d+% tests passed.*\b[1-9]\d* tests? skipped|\*\*\*Skipped"
@@ -208,6 +209,10 @@ def run_case(case, build_dir, config, timeout=None, extra=()):
                 output = step.pop("output")
                 if output:
                     print(output.rstrip(), flush=True)
+                if case.script in VERSIONED_HOST_SCRIPTS:
+                    observed = re.search(r"(?m)^Codex client version: ([^\r\n]+)", output)
+                    if observed:
+                        result["codex_version"] = observed.group(1)
                 result["steps"].append({"command": command, **step, "output_tail": output[-4000:]})
                 result["status"] = step["status"]
                 if step["status"] != "PASS":
@@ -246,6 +251,7 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, help="Override per-process timeout (seconds)")
     p.add_argument("--report", type=Path, help="Write runner JSON summary")
     p.add_argument("--fail-fast", action="store_true")
+    p.add_argument("--codex-version", help="Exact real-client version; default auto selects known smoke-tested releases")
     p.add_argument("--allow-live", action="store_true", help="Explicitly permit live-model tests")
     p.add_argument("--allow-full-access", action="store_true", help="Permit only the explicit scripted full-access fixture")
     args = p.parse_args(argv)
@@ -276,10 +282,19 @@ def main(argv=None):
     # Extra arguments cannot turn a safe runner entry into an unsandboxed or live case.
     if extra and chosen[0].suite not in ("live", "explicit") and chosen[0].script == "codex_phase1_acceptance.py":
         p.error("Use the named patch fixture or explicit live case; no extra arguments for scripted patches")
+    child_version = any(a == "--expect-version" or a.startswith("--expect-version=") for a in extra)
+    if args.codex_version is not None:
+        if child_version:
+            p.error("Choose --codex-version or child --expect-version, not both")
+        if not any(case.script in VERSIONED_HOST_SCRIPTS for case in chosen):
+            p.error("--codex-version applies to host and native-patch acceptance cases")
     results = []
     for case in chosen:
         print(f"\n=== {case.name} [{case.suite}] ===", flush=True)
-        result = run_case(case, args.build_dir.resolve(), args.config, args.timeout, extra)
+        case_extra = list(extra)
+        if case.script in VERSIONED_HOST_SCRIPTS and not child_version:
+            case_extra += ["--expect-version", args.codex_version or "auto"]
+        result = run_case(case, args.build_dir.resolve(), args.config, args.timeout, case_extra)
         results.append(result)
         print(f"{result['status']}: {case.name} ({result['seconds']:.2f}s)", flush=True)
         if args.fail_fast and result["status"] != "PASS":
