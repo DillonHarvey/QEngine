@@ -730,7 +730,10 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                                 **{"repetition_" + kind: 1 for kind, _ in repetition.findings})
                 if repetition.polling:
                     metrics.add(repetition_polling_exempt_requests=1)
-        recovery = recovery_guidance(translated["messages"], registry)
+        recovery_categories = set()
+        recovery = recovery_guidance(translated["messages"], registry, categories=recovery_categories)
+        if "policy_rejection" in recovery_categories and not (native_events and body.get("generate") is False):
+            metrics.add(policy_rejection_guidance_requests=1)
         # Analyze the original correlated history; only the model-facing copy
         # omits low-information preambles. Preserve wire/store fingerprints.
         rendered_history = translated["messages"]
