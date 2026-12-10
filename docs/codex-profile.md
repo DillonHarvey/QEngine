@@ -4,18 +4,29 @@ The Codex branch serves a normal OpenAI model list at `GET /v1/models` and a Cod
 
 For loaded Qwen4 and Qwen3.8 checkpoints the Codex base slug supports none, low, medium, high, xhigh and max. The Codex picker lists only the flexible base model; its reasoning submenu contains all six efforts. Fixed-effort aliases of the same checkpoint remain in the catalog with Codex visibility `hide` for API and old-session compatibility. They do not load separate model weights. The flexible model defaults to xhigh when supported. Fixed aliases override stale reasoning values in a request. Unknown Responses model IDs return model_not_found.
 
-Default Codex budgets (1k = 1024 tokens):
+Default Qwen Codex behavior (1k = 1024 tokens):
 
-| Effort | Thinking tokens | Total generation tokens |
-| --- | ---: | ---: |
-| None / off | 0 | 131072 |
-| Low | 4096 | 131072 |
-| Medium | 8192 | 131072 |
-| High | 16384 | 131072 |
-| Extra High | 32768 | 131072 |
-| Max | 65536 | 262144 |
+| Effort | Thinking policy | Total generation tokens |
+| --- | --- | ---: |
+| None / off | Disabled; direct execution | 131072 |
+| Low | Adaptive; fast, focused reasoning | 131072 |
+| Medium | Adaptive; balanced reasoning | 131072 |
+| High | Adaptive; root causes and regressions | 131072 |
+| Extra High | Adaptive; comprehensive integration analysis | 131072 |
+| Max | Adaptive; deepest reasoning when warranted | 262144 |
 
-Total generation includes reasoning, final text and tool calls, per the Responses API; the actual remaining model context can reduce it. Qwen4 renders medium as native high and max as native xhigh without collapsing their Codex budgets. Qwen3.8 renders high and max as native xhigh. Thinking-off disables reasoning. The existing fresh simple-greeting guard remains capped at 512 thinking and 1024 total tokens by default. Explicit request max_output_tokens, reasoning.max_tokens and server thinking-budget overrides retain precedence; QE_CODEX_DEFAULT_OUTPUT_TOKENS overrides the normal total limit and QE_CODEX_MAX_OUTPUT_TOKENS overrides the Max total limit. These are ceilings, not required token consumption.
+Total generation includes reasoning, final text and tool calls, per the
+Responses API; actual remaining context can reduce it. All enabled adaptive
+efforts use the same native template default and different behavioral
+profiles. There is no fixed thinking ceiling except an explicit client
+limit; the fresh-greeting total guard and temporary read-only thresholds
+remain. Explicit request `max_output_tokens` and `reasoning.max_tokens` take
+precedence. `QE_CODEX_DEFAULT_OUTPUT_TOKENS` and
+`QE_CODEX_MAX_OUTPUT_TOKENS` override the corresponding total defaults.
+`QE_CODEX_EFFORT_PROFILES=0` restores the common adaptive prompt only;
+`QE_CODEX_ADAPTIVE_REASONING=0` restores legacy 4K/8K/16K/32K/64K ceilings.
+See [adaptive reasoning](codex-adaptive-reasoning.md) for the complete policy
+and cache/verification details.
 
 With the engine already serving localhost:8080, run:
 

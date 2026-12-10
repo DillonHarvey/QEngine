@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 from codex_responses import install_responses
+from codex_reasoning import policy_messages
 
 
 class NativeWarmupTests(unittest.TestCase):
@@ -31,16 +32,21 @@ class NativeWarmupTests(unittest.TestCase):
                     return item
         with TestClient(app) as client:
             with client.websocket_connect("/v1/responses") as ws:
-                ws.send_json({"type":"response.create","input":"setup","store":False,"generate":False})
+                ws.send_json({"type":"response.create","input":"setup","store":False,"generate":False,
+                              "reasoning":{"effort":"high","summary":"none"}})
                 warm=result(ws)
                 self.assertEqual(warm["type"],"response.completed")
                 self.assertEqual(warm["response"]["output"],[])
                 self.assertEqual(warm["response"]["usage"]["input_tokens"],99)
                 self.assertEqual(warm["response"]["usage"]["output_tokens"],0)
                 ws.send_json({"type":"response.create","input":[],"store":False,
-                              "previous_response_id":warm["response"]["id"]})
+                              "previous_response_id":warm["response"]["id"],
+                              "reasoning":{"effort":"high","summary":"none"}})
                 self.assertEqual(result(ws)["type"],"response.completed")
                 self.assertEqual(seen[0][1]["messages"],seen[1][1]["messages"])
+                self.assertEqual([v[1]["reasoning_effort"] for v in seen], ["high", "high"])
+                self.assertEqual(policy_messages(seen[0][1]["messages"], seen[0][1]["reasoning_effort"]),
+                                 policy_messages(seen[1][1]["messages"], seen[1][1]["reasoning_effort"]))
                 self.assertEqual([v[0] for v in seen],[True,False])
             metrics=client.get("/v1/codex/diagnostics").json()
             self.assertEqual(metrics["websocket_gpu_warmups"],1)

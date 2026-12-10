@@ -111,6 +111,44 @@ class NativeEnvelopes(unittest.TestCase):
         self.assertEqual(full, render(exec_name=JS, shell=True, discovery=True, wait=WAIT))
         self.assertNotIn("Use the native function envelope", tmpl.render(msgs, TOOLS))
 
+    def test_effort_profiles_with_real_checkpoint_template_and_tokenizer(self):
+        path = os.environ.get("QE_CODEX_TEST_TOKENIZER")
+        if not path:
+            self.skipTest("set QE_CODEX_TEST_TOKENIZER to the checkpoint tokenizer.json")
+        from unittest.mock import patch
+        from model_profile import Profile
+        from codex_reasoning import EFFORT_PROFILES, POLICY, policy_messages
+        model = Path(path).parent
+        tok, _, _ = Profile(model).tokenizer()
+        tmpl = Template(str(model / "chat_template.jinja"))
+        msgs = [{"role": "system", "content": "Shared coding instructions"},
+                {"role": "user", "content": "Implement and test the module."}]
+        tools = prompt_tools(TOOLS, exec_name=JS)
+        rendered, encoded = {}, {}
+        with patch.dict(os.environ, QE_CODEX_EFFORT_PROFILES="1"):
+            for effort, profile in EFFORT_PROFILES.items():
+                # Match adaptive generation: no native reasoning_effort kwarg.
+                def render():
+                    return tmpl.render(policy_messages(msgs, effort, thinking=effort != "none"),
+                                       tools, enable_thinking=effort != "none")
+                text = render()
+                self.assertIn(POLICY, text)
+                self.assertIn(profile, text)
+                self.assertEqual(text.count("Reasoning effort profile:"), 1)
+                self.assertIn(msgs[1]["content"], text)
+                self.assertEqual(text, render())
+                ids = tok.encode(text, add_special_tokens=False).ids
+                self.assertEqual(ids, tok.encode(render(), add_special_tokens=False).ids)
+                rendered[effort], encoded[effort] = text, tuple(ids)
+            self.assertEqual(len(set(rendered.values())), 6)
+            self.assertEqual(len(set(encoded.values())), 6)
+            # Enabled profiles share the original policy bytes before diverging.
+            prefix = rendered["low"].split("Reasoning effort profile:", 1)[0]
+            self.assertIn(POLICY, prefix)
+            for effort in ("medium", "high", "xhigh", "max"):
+                self.assertTrue(rendered[effort].startswith(prefix))
+        self.assertEqual(msgs[0]["content"], "Shared coding instructions")
+
 
 class NativeMasks(unittest.TestCase):
     def setUp(self):

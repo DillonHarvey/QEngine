@@ -7,7 +7,7 @@ import copy
 import os
 
 from codex_guard import CODEX_THINKING_LIMITS, CODEX_OUTPUT_LIMIT, CODEX_MAX_OUTPUT_LIMIT
-from codex_reasoning import enabled as adaptive_enabled
+from codex_reasoning import enabled as adaptive_enabled, effort_profiles_enabled
 
 EFFORT_DESCRIPTIONS = {
     "none": "Thinking disabled; fastest direct answers.",
@@ -16,6 +16,13 @@ EFFORT_DESCRIPTIONS = {
     "high": "Deeper reasoning for complex tasks.",
     "xhigh": "Highest native reasoning effort for difficult tasks.",
     "max": "Maximum native reasoning effort.",
+}
+ADAPTIVE_DESCRIPTIONS = {
+    "low": "Fast, focused reasoning and targeted verification.",
+    "medium": "Balanced reasoning and practical verification.",
+    "high": "Deeper root-cause, edge-case and regression analysis.",
+    "xhigh": "Comprehensive architecture and integration analysis when needed.",
+    "max": "Maximum depth when warranted and end-to-end validation.",
 }
 BASE_INSTRUCTIONS = (
     "You are a coding assistant running locally through QEngine in Codex. "
@@ -63,8 +70,9 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
         raise ValueError("QENGINE_CODEX_TOOL_MODE must be direct, code_mode or code_mode_only")
     code_mode = tool_mode != "direct"
     # Keep Codex's recognized effort values and old aliases wire-compatible.
-    # In adaptive mode all enabled choices share the native template default
-    # and reasoning policy. Max still selects the larger total output limit.
+    # Adaptive mode shares the native template default and soft policy;
+    # the server adds the selected effort profile during rendering.
+    # Max still selects the larger total output limit.
     levels = tuple(CODEX_THINKING_LIMITS) if qwen else native
     if not levels:
         levels = ("none",)
@@ -78,7 +86,8 @@ def model_catalog(model_name, rules, context_window, modalities=("text",), *, to
         if adaptive:
             if e == "none":
                 return f"Thinking disabled; {output:,} total generation tokens (default)."
-            return f"Adaptive reasoning; no fixed thinking cap; {output:,} total generation tokens (default)."
+            profile = ADAPTIVE_DESCRIPTIONS[e] + " " if effort_profiles_enabled() else ""
+            return f"{profile}Adaptive reasoning; no fixed thinking cap; {output:,} total generation tokens (default)."
         thinking = CODEX_THINKING_LIMITS[e]
         return f"Up to {thinking:,} thinking tokens; {output:,} total generation tokens (default limits). Reason only as needed."
 

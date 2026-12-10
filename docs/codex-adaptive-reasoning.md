@@ -3,12 +3,46 @@
 Default-on for Qwen Codex Responses (HTTP, SSE and WebSocket). The ordinary
 4K/8K/16K/32K/64K effort-based thinking ceilings and configured server thinking
 budget maps are bypassed in adaptive mode. All non-off effort values use the
-same native template default and adaptive allocation policy. The existing
-Codex effort names/aliases remain accepted; no new wire enum is required.
+same native template default and adaptive allocation policy, but have distinct
+request-local behavioral profiles enabled by default. The existing Codex
+effort names/aliases remain accepted; no new wire enum is required.
 None/off disables thinking. Max retains its 262144-token total output default;
 other presets retain 131072. Explicit max_output_tokens, real context room,
 the answer-tail reservation, repetition/loop guards and cancellation remain
 in force. The existing short fresh-greeting output guard also remains.
+
+## Behavioral effort profiles
+
+| Codex effort | Model guidance |
+| --- | --- |
+| none | Thinking disabled; direct execution and essential verification |
+| low | Simplest correct approach; focused reads, edits and verification |
+| medium | Balance speed, dependencies, practical alternatives and tests |
+| high | Root causes, edge cases, assumptions and regressions |
+| xhigh | Architecture, competing approaches, failure modes and integration |
+| max | Resolve material uncertainty and systemic causes; end-to-end validation |
+
+The exact text is in `server/codex_reasoning.py` (`EFFORT_PROFILES`). These
+are instructions, not native effort settings or guaranteed thinking-token
+counts. Every enabled profile still follows the common next-action policy
+below. Even Max should immediately execute an obvious authorized action.
+
+The original resolved Codex effort is captured before Qwen native template
+aliases can collapse it. The profile is appended after the common policy
+inside the first system message, or in a new render-only system message if
+one is absent. A disabled thinking request (including an explicit zero
+budget) gets the none profile. The catalog displays distinct descriptions
+without changing model slugs, supported wire values or the shared base
+instructions. Warmup, HTTP/SSE, WebSocket generation and eligible retries
+use the same render path. History, tool payloads and cache namespaces are
+unchanged. Same-effort requests render identically for identical inputs;
+switching effort changes the prompt at the profile and can invalidate
+the following cached prefix. Existing exact-prefix checks remain in force.
+
+Set `QE_CODEX_EFFORT_PROFILES=0` before server startup to restore the shared
+policy and catalog descriptions for A/B comparison **without** restoring
+fixed thinking limits. `QE_CODEX_ADAPTIVE_REASONING=0` remains the separate
+legacy rollback and disables the adaptive policy and profiles.
 
 A client that explicitly supplies a numeric reasoning.max_tokens still gets
 that limit (0 disables thinking, negative means no separate cap). Internal
@@ -30,7 +64,9 @@ Ranges are soft targets, not fixed ceilings. Difficult work can exceed
 65536 if total generation and actual context capacity allow it. A stable
 render-only system policy guides each next action without modifying stored
 history or tool payloads. Warmup and generation use the same policy.
-Updating the rendered prefix causes a one-time matching-prefix change.
+Updating the rendered prefix causes a one-time matching-prefix change per
+effective effort. Cross-effort reuse is limited to tokens before divergence;
+no KV state is relabeled as compatible.
 
 The conservative standalone listing/reading/process classifier can apply
 a temporary native first-attempt threshold, only for unambiguous requests
@@ -51,7 +87,10 @@ tokenizer/grammar APIs.
 Run python tests/custom/test_codex_reasoning.py -v and Codex guard/diagnostics
 regressions. CI includes this suite on Windows and Ubuntu. Scripted tests
 cover uncapped adaptive requests, explicit limits, fast-path retries,
-catalog labels and budget telemetry. Compare flag 0/1 on the real checkpoint
+catalog labels and budget telemetry, distinct profiles, alias/off resolution,
+render-only idempotence, rollback, same-effort warmup/continuation, and
+checkpoint-template/tokenizer rendering in the native test suite. Compare
+the profile flag 0/1 on the real checkpoint
 using disposable Codex workloads across HTTP and WebSocket. Test exact edits,
 correctness, concurrent workers, median/p95 reasoning tokens and wall time,
 and prefix reuse after warmup. Exercise a hard task that actually needs more

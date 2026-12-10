@@ -2,7 +2,7 @@
 import os
 import re
 
-from codex_guard import reasoning_limit
+from codex_guard import preset_effort, reasoning_limit
 
 # Initial targets, not measured optima or minimums.
 TARGETS = {
@@ -42,23 +42,92 @@ def enabled():
     return os.environ.get("QE_CODEX_ADAPTIVE_REASONING", "1") != "0"
 
 
-def policy_messages(messages):
-    """Stable render-only prefix: same during warmup, generation and replay."""
+
+# These profiles guide depth and verification, never allocate a fixed token budget.
+# Keep the common policy first so a change of effort only invalidates the suffix.
+EFFORT_PROFILES = {
+    "none": (
+        "Reasoning effort profile: none. Thinking is disabled. Execute instructions directly. "
+        "Use the necessary tools, inspect relevant evidence, make the requested change and "
+        "perform essential verification. Do not add extended deliberation or progress narration."
+    ),
+    "low": (
+        "Reasoning effort profile: low. Prioritise speed and efficiency. Choose the simplest "
+        "correct approach, use targeted reads and edits, and perform focused verification. "
+        "Avoid speculative exploration; investigate further when evidence or a failure warrants it."
+    ),
+    "medium": (
+        "Reasoning effort profile: medium. Balance speed, accuracy and reasoning depth. "
+        "Inspect relevant dependencies, compare practical alternatives when useful, and verify "
+        "the implementation against the requirements and likely regressions."
+    ),
+    "high": (
+        "Reasoning effort profile: high. For complex work, investigate root causes, dependencies, "
+        "edge cases and potential regressions before committing to a solution. Validate assumptions "
+        "with evidence and use relevant tests to verify the chosen implementation."
+    ),
+    "xhigh": (
+        "Reasoning effort profile: xhigh. For difficult work, reason comprehensively across "
+        "architecture, interacting components, competing approaches, failure scenarios and "
+        "integration requirements. Verify the complete requested scope; act immediately when "
+        "the next step is obvious."
+    ),
+    "max": (
+        "Reasoning effort profile: max. Apply the deepest reasoning when warranted. Resolve "
+        "material uncertainty using evidence, challenge consequential assumptions, investigate "
+        "systemic causes and evaluate alternatives and failure modes. Validate correctness "
+        "end to end, including important negative cases, until the requested scope is complete. "
+        "Do not redo verified work or prolong an obvious action."
+    ),
+}
+_PROFILE_BLOCKS = tuple(POLICY + "\n\n" + profile for profile in EFFORT_PROFILES.values())
+
+
+def effort_profiles_enabled():
+    """Independent A/B or rollback switch; never changes adaptive token limits."""
+    return os.environ.get("QE_CODEX_EFFORT_PROFILES", "1") != "0"
+
+
+def policy_text(effort=None, *, thinking=True):
+    if not effort_profiles_enabled():
+        return POLICY
+    effective = preset_effort(effort) if thinking else "none"
+    return POLICY + "\n\n" + EFFORT_PROFILES[effective]
+
+
+def policy_messages(messages, effort=None, *, thinking=True):
+    """Render-only system policy, stable for the same effective effort.
+
+    Use the original Codex effort before native template aliases collapse it.
+    Never mutate canonical history. Re-rendering replaces an existing exact
+    policy block rather than accumulating profiles or conflicting instructions.
+    """
+    policy = policy_text(effort, thinking=thinking)
     out = list(messages)
     if out and out[0].get("role") == "system":
         first = dict(out[0])
         content = first.get("content")
         if isinstance(content, str):
-            if POLICY not in content:
-                first["content"] = content + "\n\n" + POLICY
+            previous = next((block for block in _PROFILE_BLOCKS if block in content), None)
+            if previous is None and POLICY in content:
+                previous = POLICY
+            first["content"] = (content.replace(previous, policy, 1) if previous is not None
+                                else content + "\n\n" + policy)
             out[0] = first
             return out
         if isinstance(content, list):
-            if not any(isinstance(p, dict) and p.get("text") == POLICY for p in content):
-                first["content"] = [*content, {"type": "text", "text": POLICY}]
+            parts = list(content)
+            for i, part in enumerate(parts):
+                if (isinstance(part, dict) and part.get("type") == "text"
+                        and part.get("text") in (POLICY, *_PROFILE_BLOCKS)):
+                    parts[i] = dict(part, text=policy)
+                    break
+            else:
+                parts.append({"type": "text", "text": policy})
+            first["content"] = parts
             out[0] = first
             return out
-    return [{"role": "system", "content": POLICY}, *out]
+    return [{"role": "system", "content": policy}, *out]
 
 
 # Strict complete matches only: never classify arbitrary files, tool results,

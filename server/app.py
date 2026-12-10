@@ -5008,16 +5008,17 @@ def build_app(gen: Generator, args):
             if budget_src == "disabled":
                 kw["enable_thinking"] = False
             if adaptive:
-                # All enabled Codex effort values render the same native
-                # template default. The adaptive policy chooses the depth.
-                # Keep the original wire effort for output-limit selection.
+                # Keep the native template default in adaptive mode. The
+                # original wire effort selects the request-local behavioral
+                # profile, not a fixed cap or a native template effort.
                 kw.pop("reasoning_effort", None)
         prompt_start = time.perf_counter_ns()
         try:
             messages = openai_messages(body["messages"])
             if adaptive:
                 adaptive_action = standalone_action(messages)
-                messages = policy_messages(messages)
+                messages = policy_messages(messages, codex_effort,
+                                           thinking=kw.get("enable_thinking") is not False)
             if is_codex and getattr(req, "qe_codex_commentary_active", False):
                 from codex_commentary import policy_messages as commentary_policy
                 messages = commentary_policy(messages)
