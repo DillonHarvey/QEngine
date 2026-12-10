@@ -1258,7 +1258,8 @@ class Admission:
             order = sorted(range(len(q)), key=lambda i: (
                 bool(q[i].p.get("codex_auxiliary")),
                 self.policy.cost(q[i].est, max(0, len(q[i].ids) - q[i].est),
-                                 self.wait_age(q[i], now, mono), self.aging)))
+                                 self.wait_age(q[i], now, mono), self.aging,
+                                 getattr(q[i], "sched_owner", None), mono)))
         else:
             order = sorted(range(len(q)), key=lambda i: (bool(q[i].p.get("codex_auxiliary")),
                             q[i].est - (now - q[i].t_enq) * self.aging))
@@ -1417,7 +1418,7 @@ class Admission:
         blocked = None
         if self.policy is not None:
             self.policy.blocked = None
-            if g.queue and not self.policy.allows(
+            if self.policy.enabled and g.queue and not self.policy.allows(
                     active_count, max(self.wait_age(j, now) for j in g.queue), self.backfill_wait):
                 return None
         order = self.pick_next(now, prefills)
@@ -2520,6 +2521,8 @@ class Generator:
         if policy is not None:
             now_mono = time.monotonic()
             policy.record_decode(1, len(toks), now_mono - ts_mono, now_mono)
+            if toks:
+                policy.charge(getattr(j, "sched_owner", None), now_mono - ts_mono, now_mono)
         if not toks:
             self.cur_slot = -1
         tr("step", ts, 1, len(toks))
@@ -2879,7 +2882,13 @@ class Generator:
                     admit.begin_start()
                     if policy.observe:
                         # pf0 is native ready position, not evidence of a particular cache tier.
-                        policy.record_start(getattr(admit, "pf0", None), time.monotonic() - tb_mono)
+                        started = time.monotonic()
+                        policy.record_start(getattr(admit, "pf0", None), started - tb_mono)
+                        policy.charge(getattr(admit, "sched_owner", None), started - tb_mono, started)
+                        disk_since = getattr(admit, "_disk_refused_mono", None)
+                        if disk_since is not None:
+                            policy.record_disk_wait(started - disk_since)
+                            admit._disk_refused_mono = None
                         admit._sched_pf_pos = getattr(admit, "pf0", None)
                     self.starting = None
                     # the engine is bound to the new prompt's slot now: the next single step must resume its own
@@ -2899,6 +2908,11 @@ class Generator:
                     # Only a refusal that can go away (no room, prompts in flight) and only while something runs (idle,
                     # nothing can change: the refusal is final); bad input / too long fail at once with their message
                     t_ref = getattr(admit, "t_refused", None) or time.monotonic()
+                    if isinstance(ex, StartRefused):
+                        disk = ex.code == StartRefused.DISK
+                        policy.record_refusal(disk)
+                        if disk and getattr(admit, "_disk_refused_mono", None) is None:
+                            admit._disk_refused_mono = time.monotonic()
                     # (a disk cache read ends by itself, also with nothing running)
                     retry = isinstance(ex, StartRefused) and ex.retry and (active or prefills or ex.code == StartRefused.DISK) and not self.stopping
                     if retry and time.monotonic() - t_ref < START_RETRY_S:
@@ -2970,7 +2984,8 @@ class Generator:
                 budget = self.idle_budget(budget, busy, prefills, adm)
                 if policy.observe:
                     budget = policy.prefill_budget(budget, 512, busy,
-                                                   auto_chunk and self.args.prefill_chunk > 0, adm.pass_bound)
+                                                   auto_chunk and self.args.prefill_chunk > 0, adm.pass_bound,
+                                                   time.monotonic())
                 share = self.args.prefill_share if busy and self.args.prefill_chunk > 0 else 0.0
                 if policy.observe:
                     share = policy.decode_share(share, min(0.10, share),
@@ -3009,9 +3024,13 @@ class Generator:
                                 finished = [cur]
                         adm.account(prefills, budget)  # (a no-op unless batch_order set a long prompt's share)
                         if policy.observe:
-                            elapsed = time.monotonic() - tc_mono
-                            rows = self.pf_progress(order if ready is not None else [cur], prefills, count_rows=True)
+                            sampled = time.monotonic()
+                            elapsed = sampled - tc_mono
+                            selected = order if ready is not None else [cur]
+                            rows = self.pf_progress(selected, prefills, count_rows=True)
                             policy.record_prefill(rows, elapsed)
+                            if policy.enabled:
+                                policy.charge_batch([getattr(j, "sched_owner", None) for j in selected], elapsed, sampled)
                         else:
                             self.pf_progress(order if ready is not None else [cur], prefills)
                         tc = time.time() - tc
@@ -3143,6 +3162,8 @@ class Generator:
                     if policy.observe:
                         yield_mono = time.monotonic()
                         policy.record_decode(1, len(toks), yield_mono - ts_mono, yield_mono)
+                        if toks:
+                            policy.charge(getattr(j, "sched_owner", None), yield_mono - ts_mono, yield_mono)
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -3181,6 +3202,9 @@ class Generator:
                     if policy.observe:
                         yield_mono = time.monotonic()
                         policy.record_decode(len(others), sum(map(len, res)), yield_mono - ts_mono, yield_mono)
+                        if policy.enabled:
+                            policy.charge_batch([getattr(j, "sched_owner", None) for j, tokens in zip(others, res) if tokens],
+                                                yield_mono - ts_mono, yield_mono)
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -3297,6 +3321,9 @@ class Job:
         # the main-thread label (server/agents.py): logs, /api/stats and the CACHE_PARTIAL check only. Neither the
         # scheduler nor the engines order by it (no main-thread priority, user decision 2026-11-12)
         info = getattr(ids, "agent", None)
+        # Advisory fairness only: never group independent clients by a shared prompt.
+        conv, session = getattr(info, "conv", None), getattr(info, "session", None)
+        self.sched_owner = conv.id if conv is not None and getattr(session, "client", False) else None
         self.prio = 2 if (gen.agents.is_main_now(info) if info is not None
                           else getattr(ids, "label", "") == "main agent") else 1
         self.prof, self.prof_detok, self.prof_emit = [], 0.0, 0.0  # QE_STEP_PROF
