@@ -1,6 +1,6 @@
 # Multi-agent scheduling optimisation
 
-Status: initial experimental implementation (P0 telemetry, P1 measured admission, P2 bounded automatic batching adjustments, test registration). Native per-tier restore accounting, service credits, workload extensions, and live acceptance remain pending.
+Status: initial experimental implementation (P0 telemetry, P1 measured admission, P2 bounded automatic batching adjustments, P5 dashboard and test registration). Native per-tier restore accounting, service credits, workload extensions, and live acceptance remain pending.
 
 ### Try and compare
 
@@ -8,8 +8,9 @@ The legacy scheduler stays the default; it collects host-observed metrics unless
 `QE_SCHED_TELEMETRY=0`. Restart with `QE_SCHED_POLICY=adaptive` to exercise the
 experimental policy. On PowerShell set `$env:QE_SCHED_POLICY = "adaptive"` before
 starting the existing launcher; rollback with `$env:QE_SCHED_POLICY = "legacy"`.
-No cache directory changes are required. The `/v1/codex/performance`
-worker.scheduler exposes sampled policy data.
+No cache directory changes are required. The Activity dashboard Scheduler card and
+`/v1/codex/performance` worker.scheduler expose sampled policy data. Queue/Ready/Gap
+columns are retained in finished and recently completed rows.
 Request Queue/Ready/Gap metrics are monotonic host-observed durations; Ready is
 engine first-token readiness, not a client TTFT, and Gap is a yield gap (may
 include parking). Prefill rows are observable position advances; unknown final

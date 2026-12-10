@@ -11,7 +11,8 @@ Resume on the codex branch. Check the branch history and working tree before con
 ## Multi-agent scheduler — experimental policy and observability
 
 Added bounded host-observed start/prefill/decode timing samples, engine-ready and
-request yield-gap metrics, and preserved completed-request timings.
+request yield-gap metrics, preserved completed-request timings, and an Activity
+Scheduler card with the current policy, admission cap and measured call latencies.
 The adaptive policy is opt-in with QE_SCHED_POLICY=adaptive; legacy is the
 default and native fit/preemption/cut-in constraints remain authoritative.
 It ranks using measured start-cost buckets and prefill row advances when

@@ -61,7 +61,9 @@ class RequestKVPlacement(unittest.TestCase):
         now = time.time()
         self.metrics.jobs[id(job)] = {"state": "decode", "slot": 1, "t_q": now,
                                      "t_d": now, "label": "Agent", "prompt": 500,
-                                     "cached": 0, "gen": 1}
+                                     "cached": 0, "gen": 1,
+                                     "queue_wait_ms": 7.5, "engine_first_ready_ms": 123.4,
+                                     "max_yield_gap_ms": 45.6, "_q_mono": 1.0, "_last_yield_mono": 2.0}
         self.metrics.ended = collections.deque()
         self.metrics.last_done = collections.deque(maxlen=12)
         self.metrics.engine_snapshot(self.info, {id(job): 1})
@@ -75,6 +77,11 @@ class RequestKVPlacement(unittest.TestCase):
         for record in (ended, recent):
             self.assertEqual((record["kv_vram_tokens"], record["kv_ram_tokens"]), (200, 300))
             self.assertNotIn("_last_kv_placement", record)
+            self.assertEqual(record["queue_wait_ms"], 7.5)
+            self.assertEqual(record["engine_first_ready_ms"], 123.4)
+            self.assertEqual(record["max_yield_gap_ms"], 45.6)
+            self.assertNotIn("_q_mono", record)
+            self.assertNotIn("_last_yield_mono", record)
         self.metrics.engine_snapshot(self.info, {0: 0})
         self.assertEqual(recent["kv_ram_tokens"], 300)
         self.assertEqual(ended["kv_vram_tokens"], 200)

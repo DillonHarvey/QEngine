@@ -64,7 +64,7 @@ async function dashboardSmoke(html) {
   assert(!node("codex-empty").hidden,"Missing Codex telemetry should show empty state");
   const counters={uptime_s:65,requests:20,errors:1,prompt_tokens:10000,cached_tokens:9000,prefill_tokens:1000,prefill_s:2,gen_tokens:500,decode_s:5,images:0,image_tokens:0,energy_j:100};
   const jobs=Array.from({length:8},(_,i)=>({label:i?"Agent "+i:'<img src=x onerror="bad">',state:"decode",slot:i,prompt:1000,cached:900,gen:100-i,tps:80,tps_now:90,prefill_tps:500,prefill_tok:100,age_s:15}));
-  Object.assign(jobs[0],{reasoning_effort:"xhigh",kv_vram_tokens:1000,kv_ram_tokens:0});
+  Object.assign(jobs[0],{reasoning_effort:"xhigh",kv_vram_tokens:1000,kv_ram_tokens:0,queue_wait_ms:7.5,engine_first_ready_ms:123.4,max_yield_gap_ms:45.6});
   Object.assign(jobs[1],{reasoning_effort:"none",kv_vram_tokens:0,kv_ram_tokens:1100});
   Object.assign(jobs[2],{reasoning_effort:"max",kv_vram_tokens:600,kv_ram_tokens:400});
   jobs.push({label:"Prefill test",state:"prefill",reasoning_effort:"medium",prompt:1000,cached:200,gen:0,prefill_tps:1200,prefill_tok:200,elapsed_s:1});
@@ -83,6 +83,10 @@ async function dashboardSmoke(html) {
   click("range-60");flush();assert(ranges[0].attributes["aria-pressed"]==="true","Chart range");
   click("series-pre");flush();assert(series[1].attributes["aria-pressed"]==="false","Chart series toggle");
   select("activity");assert((node("jobs").innerHTML.match(/<tr/g)||[]).length===6,"Request page size");
+  assert(node("scheduler-lines").innerHTML.includes("Scheduler telemetry unavailable"),"Old worker snapshot fallback");
+  message({...sample,scheduler:{policy:"adaptive",telemetry:true,admission_limit:8,native_seats:16,blocked:"native slot or KV capacity",last_decode_slots:6,prefill_call_p95_ms:123.4}});
+  assert(node("scheduler-lines").innerHTML.includes("adaptive")&&node("scheduler-lines").innerHTML.includes("native slot or KV capacity"),"Scheduler policy and wait reason");
+  for(const id of ["jobs","recent"])assert(node(id).innerHTML.includes("123.4")&&node(id).innerHTML.includes("45.6"),id+" request scheduling timings");
   assert(!node("jobs").innerHTML.includes("<img")&&node("jobs").innerHTML.includes("&lt;img"),"Unsafe request label");
   assert(node("jobs").innerHTML.includes('class="kv-tier vram" title="1,000 live KV tokens in VRAM">VRAM')&&node("jobs").innerHTML.includes('class="kv-tier ram" title="1,100 live KV tokens in RAM">RAM'),"Request KV tier labels");
   for(const [effort,label] of Object.entries({none:"None",low:"Low",medium:"Medium",high:"High",xhigh:"Extra high",max:"Max",guard:"Guard"})){
