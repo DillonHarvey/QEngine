@@ -48,6 +48,68 @@ class ErrorRecoveryTests(unittest.TestCase):
             with self.subTest(name=name, category=category):
                 self.assertEqual(classify_result(message, name), category)
 
+    def test_policy_rejection_host_envelopes(self):
+        rejected = 'exec_command failed: CreateProcess { message: "Rejected(SECRET command rejected: blocked by policy)" }'
+        for name, message in [
+            ("exec_command", tool(rejected)),
+            ("exec_command", tool("Rejected(command): blocked by policy")),
+            ("exec_command", tool("approval required by policy")),
+            ("exec", tool(script("Script failed", "Script error:\nError: " + rejected))),
+            ("exec", tool(script("Script failed", "Script error:\n" + rejected))),
+            ("exec", tool(script("Script completed", json.dumps(
+                {"isError": True, "error": {"message": rejected}})))),
+            ("exec_command", tool(json.dumps({"status": "failed", "error": {
+                "code": "blocked_by_policy", "message": "denied"}}))),
+            ("shell", tool(shell(1, "Command rejected by execution policy"))),
+            ("exec", tool([{"type": "text", "text": script("Script failed", "")},
+                           {"type": "text", "text": "Script error:\n" + rejected}])),
+        ]:
+            with self.subTest(name=name, message=message):
+                self.assertEqual(classify_result(message, name), "policy_rejection")
+
+    def test_policy_text_is_not_a_rejection_in_successful_output(self):
+        sample = 'exec_command failed: CreateProcess { message: "Rejected(SECRET: blocked by policy)" }'
+        for name, message in [
+            ("exec_command", tool(shell(0, sample))),
+            ("exec", tool(script("Script completed", sample))),
+            ("exec_command", tool(sample, success=True)),
+            ("read_file", tool(sample)),
+            ("exec", tool(script("Script completed", json.dumps(
+                {"wall_time_seconds": 0.0, "output": sample, "exit_code": 0})))),
+            ("exec", tool(script("Script completed", json.dumps(
+                {"error": {"message": sample}})))),
+            ("shell", tool("Documentation: blocked by policy")),
+        ]:
+            with self.subTest(name=name, message=message):
+                self.assertIsNone(classify_result(message, name))
+
+    def test_policy_recovery_is_bounded_and_preserves_client_result(self):
+        registry = ToolRegistry()
+        original = 'exec_command failed: CreateProcess { message: "Rejected(SECRET: blocked by policy)" }'
+        body = {"tools": [{"type": "function", "name": "exec_command",
+                           "parameters": {"type": "object"}}],
+                "input": [{"type": "function_call", "name": "exec_command",
+                           "call_id": "c", "arguments": "{}"},
+                          {"type": "function_call_output", "call_id": "c",
+                           "output": original}]}
+        translated, _ = translate(body, registry=registry)
+        messages = translated["messages"]
+        before = copy.deepcopy(messages)
+        categories = set()
+        note = recovery_guidance(messages, registry, categories=categories)
+        self.assertEqual(categories, {"policy_rejection"})
+        self.assertIn("normal approval path", note)
+        self.assertIn("never retry by changing shell", note)
+        self.assertIn("Full filesystem access", note)
+        self.assertNotIn("SECRET", note)
+        self.assertEqual(messages, before)
+        self.assertIn(original, model_messages(messages)[-1]["content"])
+        self.assertIsNone(recovery_guidance(messages + [{"role": "user", "content": "next"}], registry))
+        with patch.dict(os.environ, {"QE_CODEX_ERROR_RECOVERY": "0"}):
+            categories.clear()
+            self.assertIsNone(recovery_guidance(messages, registry, categories=categories))
+            self.assertEqual(categories, set())
+
     def test_success_data_does_not_trigger(self):
         for name, message in [
             ("shell", tool(shell(0, "Permission denied\nSyntaxError: example"))),
