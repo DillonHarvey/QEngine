@@ -431,3 +431,7 @@ tool rewriting or inference changes. Both live requests had one first-attempt
 native patch call, no bridge/retry/transport errors and zero reported reasoning
 tokens. The revised prompt requires live retesting; short-prompt disk
 restoration and restricted Windows host access remain unresolved.
+
+## Windows command-policy rejection recovery (2026-12-10)
+
+Distinguish client execution-policy blocks from Windows permission failures. Recognize direct pre-spawn and nested Code Mode failure envelopes, preserve original results, prevent advice to switch executors after denial, and count sanitized guidance requests without logging commands or changing client settings. Added CPU regression fixtures to the existing `error-recovery` catalog and a disposable Windows acceptance procedure in `docs/codex-profile.md`. Verification gates: CPU regression/CI and real Windows client approval behavior remain to be checked. The server cannot identify an undisclosed host rule or grant permissions.
