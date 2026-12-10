@@ -67,7 +67,7 @@ preserves that choice. No global MCP configuration or permissions are changed.
 Search supports optional result limits and day/month/year freshness filters;
 it returns bounded snippets and links, not full-page browsing. Failed HTTP
 requests are returned as explicit MCP tool errors, never invented results.
-Run `python tests/custom/run.py --case searxng` (or
+Run `python tests/custom/run.py searxng` (or
 `python tests/custom/test_codex_searxng.py -v`) for offline regression tests.
 A live SearXNG and Codex model smoke test is still required.
 
