@@ -73,7 +73,7 @@ python tests/custom/test_persistent_cache.py -v TokenTests.test_budget_and_integ
 | Responses adapter, history, exact replay, streaming and compaction | adapter, completion, real-cli-fixture |
 | Model catalog, profile, model routing, reasoning effort and output budgets | models-profile, reasoning, diagnostics, guard |
 | Tool declarations, argument validation, namespace/call IDs, native JavaScript, MCP discovery, patches, wait/replay | tool-protocol, native-tool-protocol, qwen-envelope, qwen-mask, patch-acceptance-fixture |
-| Recovery, retry limits, repetition, loops and completion phases | error-recovery, repetition, guard, completion |
+| Recovery, retry limits, repetition, loops and completion phases (including pre-execution command-policy denials, nested Code Mode errors, and successful output false positives) | error-recovery, repetition, guard, completion |
 | Reasoning summaries and asynchronous summary scheduling | summaries, adapter, completion |
 | HTTP/SSE, WebSocket, replica WebSocket and cache-aware routing | http-websocket, replica-protocol, replica-websocket, cache-routing, warmup |
 | Persistent content/response/token stores and corruption, bounds, namespaces | content-store, response-store, token-cache, cache-identity, adapter |
