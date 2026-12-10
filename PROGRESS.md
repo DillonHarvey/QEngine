@@ -348,3 +348,14 @@ registered independent custom commentary tests in the runner and CPU CI.
 Upstream tests are unchanged. Verification status at implementation: CI
 execution and live RTX 3090/Qwen and Windows Codex acceptance are outstanding.
 See docs/codex-completion.md.
+
+Follow-up: the committed classifier blob 2f4ee129b2c671f8ea41f3f2f2e4e6e0b4ca33c9
+was matched byte-for-byte in a local Python environment. 146,150 focused
+phrase, stream-prefix, combination, preservation, replay and prompt-policy
+assertions passed. The whole branch could not be cloned in that environment,
+and no Actions result was reported at the time of checking. This does not
+establish full HTTP/WebSocket, native CUDA or live checkpoint acceptance.
+Added server-local suppression markers for repeated tool turns, stronger
+caption guidance at six matches, a native Code Mode regression and a dedicated
+read-only live-commentary acceptance case. New integration tests remain
+pending execution.

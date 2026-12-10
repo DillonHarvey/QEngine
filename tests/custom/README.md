@@ -151,3 +151,12 @@ regression here, register the check in `run.py`, and update this map.
 Do not weaken tests to make them pass. Native cache identity conservatively
 includes the root CMakeLists.txt, so this reorganization changes that fingerprint
 on the next engine rebuild; do not bypass the existing compatibility check.
+
+### Commentary acceptance
+
+Run python tests/custom/run.py commentary for the CPU regression suite.
+Run python tests/custom/run.py live-commentary --allow-live -- --trials 1
+against an idle, restarted server for actual checkpoint output, validated
+read-only fixture calls, and a seeded old-commentary replay. No shell or
+workspace modifications are performed. A live report is distinct from CPU
+verification.

@@ -1062,6 +1062,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     msg["content"] = ""
                 if omit_generated(msg.get("content"), calls, phase, finish):
                     msg["content"] = None if calls else ""
+                    if calls:
+                        msg["_qe_codex_generic_commentary"] = True
                 msg.pop("phase", None)
                 if isinstance(msg.get("content"), str) and msg["content"].strip():
                     output = [message(msg["content"], phase)] + items
@@ -1102,6 +1104,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     mid, finished, finish, reasoning = None, False, None, ""
                     explicit_phase = None
                     text, calls, current_usage, malformed = "", {}, {}, False
+                    omitted_caption = False
                     attempt_accounted = False
                     if not isinstance(stream, StreamingResponse):
                         if isinstance(stream, JSONResponse):
@@ -1207,6 +1210,7 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     # Never retract published output. Candidate prefixes were
                     # held until validation; valid calls still dispatch once.
                     if mid is None and omit_generated(text, calls, phase, finish):
+                        omitted_caption = bool(calls)
                         text = ""
                     if mid is None and text.strip():
                         mid = message("", phase)
@@ -1253,6 +1257,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     output.append(summary)
                 response = terminal(output, u, finish)
                 assistant = {"role": "assistant", "content": text}
+                if omitted_caption:
+                    assistant["_qe_codex_generic_commentary"] = True
                 if mid is not None and mid.get("phase"):
                     assistant["phase"] = mid["phase"]
                 if calls:

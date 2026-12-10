@@ -94,6 +94,7 @@ CASES = (
          ("--scripted", "--native-patch", "--full-access", "--transport", "http", "--effort", "none"),
          "Explicit disposable full-access diagnostic; never part of automatic suites", 300),
     Case("live-regression", "live", "codex_live_regression.py", note="Supply --dflash, --grammar, --report", timeout=1800),
+    Case("live-commentary", "live", "codex_live_commentary.py", note="Synthetic read-only live model continuation and old-caption replay", timeout=900),
     Case("live-code-mode", "live", "codex_live_acceptance.py", note="Supply --dflash, --grammar, --tokenizer, --report", timeout=3600),
     Case("live-model-probe", "live", "codex_p0_model_probe.py", note="Generation only; no tool execution", timeout=300),
     Case("live-native-patch", "live", "codex_phase1_acceptance.py",
@@ -111,7 +112,7 @@ CASES = (
 )
 INDEX = {case.name: case for case in CASES}
 REPORT_SCRIPTS = {"codex_phase1_acceptance.py", "codex_p0_model_probe.py", "codex_live_regression.py",
-                  "codex_live_acceptance.py", "codex_live_websocket.py", "codex_benchmark_workload.py",
+                  "codex_live_acceptance.py", "codex_live_commentary.py", "codex_live_websocket.py", "codex_benchmark_workload.py",
                   "codex_benchmark_cli.py", "live_gpu_telemetry.py"}
 SKIPPED = re.compile(
     r"(?im)(?:^\s*SKIP(?:PED)?\b|^\s*OK\s*\([^)]*skipped=[1-9]\d*"

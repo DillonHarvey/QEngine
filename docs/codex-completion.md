@@ -88,3 +88,14 @@ Run python tests/custom/run.py commentary completion repetition diagnostics summ
 Run the existing live native-patch and live-regression suites on the actual
 checkpoint separately. This is not proof that the model completed an arbitrary
 user task; useful task effects and real GPU behavior require live verification.
+
+Server-retained histories also record an internal boolean when a validated
+tool preamble is suppressed. It carries no raw text, is never emitted on
+the wire or rendered to the model, and lets the bounded repetition detector
+recognize repeated narration after suppression. After six matching tool turns
+guidance explicitly asks the model to emit the next necessary call directly.
+Stateless full wire replay has no such private marker; it still receives the
+stable prompt policy and first-occurrence guard. No global conversation state
+is added. Run the live-commentary case separately to measure actual checkpoint
+continuation and replay:
+python tests/custom/run.py live-commentary --allow-live -- --trials 1

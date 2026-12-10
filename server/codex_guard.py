@@ -153,7 +153,10 @@ def repeated_progress_count(messages):
             previous = recent[i-1]
             if not previous.get("tool_calls") and previous.get("phase") in (None, "commentary"):
                 content = previous.get("content")
-        signature = _progress_signature(content) if m.get("phase") not in ("final_answer", "partial_answer") else None
+        signature = None
+        if m.get("phase") not in ("final_answer", "partial_answer"):
+            signature = (("__generic_progress__",) if m.get("_qe_codex_generic_commentary") is True
+                         else _progress_signature(content))
         signatures.append(signature)
         if len(signatures) == 8:
             break

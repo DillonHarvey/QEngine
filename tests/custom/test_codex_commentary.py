@@ -254,6 +254,56 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(stats["generic_summary_suppressed"], 1)
         self.assertEqual(len(seen), 2)
 
+    def test_native_code_mode_keeps_raw_javascript_byte_for_byte(self):
+        tool = {"type": "custom", "name": "exec",
+                "description": "Run JavaScript code. Discover with ALL_TOOLS."}
+        source = 'text("fixture café\\n");'
+        call = dict(CALL, function={"name": "exec", "arguments": json.dumps({"input": source})})
+        for streaming in (False, True):
+            r, events, stats, seen = self.request(
+                [self.reply(streaming, PHRASE), self.reply(streaming, PHRASE, [call], "tool_calls")],
+                streaming, tools=[tool])
+            self.assertEqual(r["status"], "completed")
+            self.assertEqual(len(r["output"]), 1)
+            self.assertEqual(r["output"][0]["type"], "custom_tool_call")
+            self.assertEqual(r["output"][0]["call_id"], call["id"])
+            self.assertEqual(r["output"][0]["input"], source)
+            self.assertNotIn(PHRASE, json.dumps(events))
+            self.assertEqual(stats["generic_terminal_rejected"], 1)
+            self.assertEqual(stats["generic_commentary_suppressed"], 1)
+            self.assertEqual(len(seen), 2)
+
+    def test_suppressed_history_still_detects_repetition_without_replaying_text(self):
+        tool = {"type": "function", "name": "exec_command", "parameters": {
+            "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
+        calls = [dict(CALL, id="call_read_" + str(i), function={
+            "name": "exec_command", "arguments": json.dumps({"cmd": "cat file%d.txt" % i})})
+                 for i in range(3)]
+        client, seen = self.app([self.reply(False, PHRASE, [call], "tool_calls") for call in calls]
+                                + [self.reply(False, "Read and verified all three files.")])
+        body = {"input": "Inspect all three files", "tools": [tool],
+                "store": True, "reasoning": {"summary": "none"}}
+        with client:
+            for i, call in enumerate(calls):
+                r = client.post("/v1/responses", json=body)
+                self.assertEqual(r.status_code, 200, r.text)
+                output = r.json()
+                self.assertEqual([x["type"] for x in output["output"]], ["function_call"])
+                self.assertNotIn(PHRASE, json.dumps(output))
+                self.assertNotIn("_qe_codex_generic_commentary", json.dumps(output))
+                body["previous_response_id"] = output["id"]
+                body["input"] = [{"type": "function_call_output", "call_id": call["id"],
+                                  "output": "different file evidence " + str(i)}]
+            final = client.post("/v1/responses", json=body)
+            self.assertEqual(final.status_code, 200, final.text)
+            self.assertEqual(final.json()["output"][0]["phase"], "final_answer")
+            stats = client.get("/v1/codex/diagnostics").json()
+        self.assertEqual(stats["generic_commentary_suppressed"], 3)
+        self.assertEqual(stats["repetition_commentary"], 1)
+        self.assertIn("generic progress narration", seen[-1]["messages"][-1]["content"])
+        self.assertNotIn(PHRASE, json.dumps(seen[-1]["messages"]))
+        self.assertNotIn("_qe_codex_generic_commentary", json.dumps(seen[-1]["messages"]))
+
     def test_websocket_retries_and_tool_continuation(self):
         client, seen = self.app([self.reply(True, PHRASE),
                                  self.reply(True, PHRASE, [CALL], "tool_calls"),

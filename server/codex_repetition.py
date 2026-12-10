@@ -16,6 +16,7 @@ MAX_CALLS = 8
 MAX_BATCH_CHARS = 128 * 1024
 MAX_TOTAL_CHARS = 2 * 1024 * 1024
 _THRESHOLDS = (3, 6, 12, 24, 48)
+_SUPPRESSED_CAPTION = object()  # internal server-history evidence, never rendered
 KINDS = ("command", "read", "test", "failed_edit", "failed_agent",
          "resolved_investigation", "commentary", "reasoning")
 _GUIDANCE = {
@@ -45,6 +46,10 @@ class Report:
                       "uncertainty and choose a different authorized strategy or report the specific blocker."
                       if any(count >= 6 and kind not in ("commentary", "reasoning")
                              for kind, count in self.findings) else "")
+        if any(kind == "commentary" and count >= 6 for kind, count in self.findings):
+            escalation += (" Repeated low-information narration persists. When the next "
+                           "action is clear, emit the valid tool call directly without a preamble. "
+                           "Keep substantive updates and meaningful blockers.")
         return ("QEngine workflow guidance: " + " ".join(clauses) + escalation
                 + " Continue necessary polling, debugging, requested repeated tests, "
                   "or verification if justified. Do not terminate useful work or claim "
@@ -344,7 +349,7 @@ _SYNONYMS = {"checking": "check", "checked": "check", "inspect": "check", "inspe
 
 
 def _signature(value, cap=2000, *, commentary=False):
-    if commentary and is_generic(value):
+    if commentary and (value is _SUPPRESSED_CAPTION or is_generic(value)):
         return Counter({"__generic_progress__": 1})
     raw = _text(value, cap)
     if not raw or any(x in raw for x in (chr(96), "<tool_call>", "<function=", "*** Begin Patch")):
@@ -388,7 +393,8 @@ def _batches(messages):
             calls = m.get("tool_calls") or []
             if calls:
                 caption = None if m.get("phase") in ("final_answer", "partial_answer") else (
-                    m.get("content") or preceding)
+                    _SUPPRESSED_CAPTION if m.get("_qe_codex_generic_commentary") is True
+                    else (m.get("content") or preceding))
                 active = [calls, {}, caption, m.get("reasoning_content"), False]
                 preceding = None
             else:
