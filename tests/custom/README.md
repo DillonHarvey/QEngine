@@ -256,3 +256,7 @@ python tests/custom/run.py p0-evidence diagnostics repetition completion error-r
 ```
 
 Use the detailed benchmark report, not just runner output_tail, for diagnosis.
+
+### Adaptive scheduler
+
+`python tests/custom/test_adaptive_scheduler.py -v` tests the bounded pure scheduling policy, legacy fallback, age bypass, memory-pressure cap and telemetry. The test is also registered in the independent runner catalog as `adaptive-scheduler`. GPU/PCIe performance requires live tests; CPU fixtures are not live acceptance.

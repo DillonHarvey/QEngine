@@ -70,6 +70,7 @@ jobs:
       - run: python tests/test_parser_chunks.py
       - run: python tests/custom/test_integration_parser_chunks.py
       - run: python tests/custom/test_integration_sched.py
+      - run: python tests/custom/test_adaptive_scheduler.py -v
       - run: python tests/custom/test_integration_inkling_ctx.py --cpu-only
       - name: Build and run the isolated native CPU tests
         run: python tests/custom/run.py --suite native --timeout 300

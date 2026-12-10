@@ -73,6 +73,8 @@ class Metrics:
                                   "t_q": time.time(), "gen": 0, "cached": 0, "slot": -1,
                                   "reasoning_effort": getattr(job, "p", {}).get("reasoning_effort"),
                                   "ev": collections.deque()}  # (t, tokens) of its steps, last 10 s
+            if getattr(self, "scheduler_telemetry", True):
+                self.jobs[id(job)]["_q_mono"] = getattr(job, "t_enq_mono", time.monotonic())
             self.session["requests"] += 1
             self.session["images"] += images
             self.session["image_tokens"] += image_tokens
@@ -82,6 +84,16 @@ class Metrics:
             j = self.jobs.get(id(job))
             if j:
                 j["state"], j["t_p"] = "prefill", time.time()
+                if "_q_mono" in j:
+                    j["queue_wait_ms"] = max(0.0, (time.monotonic() - j["_q_mono"]) * 1000)
+
+    def requeued(self, job):
+        # Native retry is not another logical request. Preserve original age.
+        with self.lock:
+            j = self.jobs.get(id(job))
+            if j is not None:
+                j.update(state="queued", slot=-1)
+                j.pop("queue_wait_ms", None)
 
     def prefill_done(self, job):
         now = time.time()
@@ -94,6 +106,10 @@ class Metrics:
             comp = max(rows - job.reused, 0)
             j.update(state="decode", t_d=now, cached=job.reused, slot=job.slot, src=job.src or
                      ("live" if job.reused else ""), prefill_tok=comp, prefill_tps=comp / dt, prefill_s=dt)
+            if "_q_mono" in j and not getattr(job, "p", {}).get("prefill_only"):
+                ready = time.monotonic()
+                j["engine_first_ready_ms"] = max(0.0, (ready - j["_q_mono"]) * 1000)
+                j["_last_yield_mono"] = ready
             s = self.session
             s["prompt_tokens"] += rows
             s["cached_tokens"] += job.reused
@@ -114,6 +130,7 @@ class Metrics:
         """One decode step of the given jobs (counts: tokens each got)."""
         now = time.time()
         tot = sum(counts)
+        mono = time.monotonic()
         with self.lock:
             self.decode_ev.append((now, tot))
             self.cur["dec"] += tot
@@ -126,6 +143,10 @@ class Metrics:
                 j = self.jobs.get(id(job))
                 if j:
                     j["gen"] += c
+                    if c > 0 and "_last_yield_mono" in j:
+                        gap = max(0.0, (mono - j["_last_yield_mono"]) * 1000)
+                        j["max_yield_gap_ms"] = max(j.get("max_yield_gap_ms", 0.0), gap)
+                        j["_last_yield_mono"] = mono
                     ev = j["ev"]
                     ev.append((now, c))
                     while ev[0][0] < now - 10:
@@ -144,12 +165,13 @@ class Metrics:
             if error is not None:
                 self.session["errors"] += 1
             if j and j["state"] == "decode":
+                timings = {k: j[k] for k in ("queue_wait_ms", "engine_first_ready_ms", "max_yield_gap_ms") if k in j}
                 d = time.time() - j["t_d"]
                 self.last_done.append({"label": j["label"], "prompt": j["prompt"], "cached": j["cached"],
                                        "gen": j["gen"], "tps": j["gen"] / max(d, 1e-6),
                                        "prefill_tps": j.get("prefill_tps", 0), "t": time.time(),
                                        "error": str(error) if error else "",
-                                        "reasoning_effort": j.get("reasoning_effort"), **placement})
+                                        "reasoning_effort": j.get("reasoning_effort"), **placement, **timings})
 
     def reset_session(self):
         """Dashboard "reset": the session's counters move into the global totals (nothing is lost
@@ -282,6 +304,8 @@ class Metrics:
     def _job_view(j, now):
         x = dict(j)
         x.pop("_last_kv_placement", None)  # history is published only on completion
+        x.pop("_q_mono", None)
+        x.pop("_last_yield_mono", None)
         ev = x.pop("ev", ())
         x["age_s"] = now - x["t_q"]  # since the request arrived
         if x["state"] == "queued":

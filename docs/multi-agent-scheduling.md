@@ -1,6 +1,24 @@
 # Multi-agent scheduling optimisation
 
-Status: implementation plan (Phase 0 source reconnaissance completed; runtime baseline and code changes pending).
+Status: initial experimental implementation (P0 telemetry, P1 measured admission, P2 bounded automatic batching adjustments, test registration). Native per-tier restore accounting, service credits, workload extensions, and live acceptance remain pending.
+
+### Try and compare
+
+The legacy scheduler stays the default; it collects host-observed metrics unless
+`QE_SCHED_TELEMETRY=0`. Restart with `QE_SCHED_POLICY=adaptive` to exercise the
+experimental policy. On PowerShell set `$env:QE_SCHED_POLICY = "adaptive"` before
+starting the existing launcher; rollback with `$env:QE_SCHED_POLICY = "legacy"`.
+No cache directory changes are required. The `/v1/codex/performance`
+worker.scheduler exposes sampled policy data.
+Request Queue/Ready/Gap metrics are monotonic host-observed durations; Ready is
+engine first-token readiness, not a client TTFT, and Gap is a yield gap (may
+include parking). Prefill rows are observable position advances; unknown final
+or pipelined positions are not fabricated. Native start cost is bucketed by
+ready/cached rows; cache source and transfer bytes are not known from this API.
+The current active-first KV and Codex tool-turn handling remain unchanged.
+Adaptive concurrency is a conservative admission limit, not a forced preemption.
+Use the benchmark commands below with identical settings and preserve the
+legacy fallback until the physical acceptance gates pass.
 Target: integration/codex-upstream-2.1.0-e316851. Initial hardware: Windows, Qwen4-35B-A3B, dual RTX 3090 24 GiB, TP2/PP1, 128 GiB system RAM, requested 64 GiB KV RAM budget, up to 1M logical context subject to fitted capacity. Keep existing cache directory and native model state.
 
 ## Objective and constraints

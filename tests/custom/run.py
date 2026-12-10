@@ -73,6 +73,7 @@ CASES = (
     Case("parser", "cpu", "test_integration_parser_chunks.py"),
     Case("turn-key", "cpu", "test_integration_turn_key.py"),
     Case("scheduler", "cpu", "test_integration_sched.py"),
+    Case("adaptive-scheduler", "cpu", "test_adaptive_scheduler.py", ("-v",), "Bounded policy, fairness, telemetry and fallback"),
     Case("inkling-settings", "cpu", "test_integration_inkling_ctx.py", ("--cpu-only",)),
     Case("inkling-native-slots", "explicit", "test_integration_inkling_ctx.py", ("--native-only",), "Requires native libqinkling.so"),
     Case("native-cache-identity", "cpu", "native_cache_identity_test.cmake", kind="cmake"),

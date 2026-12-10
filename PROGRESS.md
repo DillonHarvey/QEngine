@@ -8,6 +8,26 @@ At the starting commit, the adapter preferred its model-only shell alias, valida
 
 Resume on the codex branch. Check the branch history and working tree before continuing. Keep the configured model, context size, client permissions, and cache directory when comparing warm requests. Measure identical cold/warm inputs separately from replay of a named response.
 
+## Multi-agent scheduler — experimental policy and observability
+
+Added bounded host-observed start/prefill/decode timing samples, engine-ready and
+request yield-gap metrics, and preserved completed-request timings.
+The adaptive policy is opt-in with QE_SCHED_POLICY=adaptive; legacy is the
+default and native fit/preemption/cut-in constraints remain authoritative.
+It ranks using measured start-cost buckets and prefill row advances when
+available, retains ageing and auxiliary ordering, limits admission after
+observed native pauses and recovers capacity gradually. Automatic shared
+TP prefill chunks and time split can adapt; explicitly set values, pass-bound
+chunks, slice mode and the existing QA window are preserved. No second queue,
+native cache modification, parent priority or protocol changes.
+
+Standalone policy tests: six passed on the exact committed source blobs
+(9c04b195). Integration, dashboard, CI, full native build and live dual-GPU
+benchmark results remain pending. Native per-tier restore timing/bytes and
+per-conversation service credits are not yet implemented; start-call duration
+is not a measurement of SSD/PCIe transfer time. See docs/multi-agent-scheduling.md
+for phase gates and rollback.
+
 ## Active-first hybrid KV and SSD cold storage
 
 Hybrid Flash/Qwen4 serving now defaults to active-first allocation: bounded

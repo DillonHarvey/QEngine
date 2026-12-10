@@ -41,6 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from agents import Tracker
+from scheduling_policy import SchedulingPolicy
 from qe_env import env_float, env_int, env_str, set_env
 import loop_guard
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
@@ -1132,6 +1133,7 @@ class Admission:
 
     def __init__(self, gen):
         self.g, self.e, a = gen, gen.engine, gen.args
+        self.policy = getattr(gen, "scheduler_policy", None)
         self.aging, self.pre_min = a.prefill_aging, a.preempt_min
         self.backfill_wait = getattr(a, "backfill_wait", 0)
         # a request pauses others only after waiting this long (a short turn does not pay two full KV transfers of a
@@ -1251,8 +1253,15 @@ class Admission:
         if not q:
             return []
         self.estimate(now)
-        order = sorted(range(len(q)), key=lambda i: (bool(q[i].p.get("codex_auxiliary")),
-                        q[i].est - (now - q[i].t_enq) * self.aging))
+        if self.policy is not None and self.policy.enabled:
+            mono = time.monotonic()
+            order = sorted(range(len(q)), key=lambda i: (
+                bool(q[i].p.get("codex_auxiliary")),
+                self.policy.cost(q[i].est, max(0, len(q[i].ids) - q[i].est),
+                                 self.wait_age(q[i], now, mono), self.aging)))
+        else:
+            order = sorted(range(len(q)), key=lambda i: (bool(q[i].p.get("codex_auxiliary")),
+                            q[i].est - (now - q[i].t_enq) * self.aging))
         if not prefills:
             return order
         join = []
@@ -1282,7 +1291,7 @@ class Admission:
             # nothing starves: once the best queued request by the aged order cannot join (too large, images) and has
             # waited backfill_wait, nothing more joins, the prompts in flight drain and it starts next (before: shorts
             # arriving every few seconds kept the batch busy and a 20K prompt or an image turn waited without bound)
-            if not elig(order[0]) and now - q[order[0]].t_enq > self.backfill_wait:
+            if not elig(order[0]) and self.wait_age(q[order[0]], now) > self.backfill_wait:
                 return []
             return [i for i in order if elig(i)]
         if self.pre_max <= 0 or (len(prefills) >= 2 and not self.multi):
@@ -1390,7 +1399,12 @@ class Admission:
         if p < 0 or p >= len(self.long_job.ids):  # (it ended in this batch: not kept referenced until the next one)
             self.long_job, self.credit = None, 0.0
 
-    def admit_next(self, now, prefills):
+    def wait_age(self, job, wall, mono=None):
+        if self.policy is not None and self.policy.enabled and hasattr(job, "t_enq_mono"):
+            return max(0.0, (time.monotonic() if mono is None else mono) - job.t_enq_mono)
+        return wall - job.t_enq
+
+    def admit_next(self, now, prefills, active_count=None):
         """Index of the queued request to start now, or None. The best candidate that fits the pool
         goes; one that does not fit lets the next ones that fit start before it (backfill) until it
         has waited backfill_wait seconds: then nothing passes it any more.
@@ -1401,9 +1415,17 @@ class Admission:
         the room the paused one waits for, again for every arrival)."""
         g, e = self.g, self.e
         blocked = None
-        for i in self.pick_next(now, prefills):
+        if self.policy is not None:
+            self.policy.blocked = None
+            if g.queue and not self.policy.allows(
+                    active_count, max(self.wait_age(j, now) for j in g.queue), self.backfill_wait):
+                return None
+        order = self.pick_next(now, prefills)
+        if not order and g.queue and self.policy is not None:
+            self.policy.blocked = "prefill cut-in or batch limit"
+        for i in order:
             j = g.queue[i]
-            if blocked is not None and now - blocked.t_enq > self.backfill_wait:
+            if blocked is not None and self.wait_age(blocked, now) > self.backfill_wait:
                 continue  # starvation guard: nothing passes it any more
             need = len(j.ids) + self.k + 2
             if e.can_admit(need):
@@ -1413,7 +1435,7 @@ class Admission:
                               f"(waiting {now - blocked.t_enq:.1f} s) do not fit")
                 return i
             ps = e.pause_state() if hasattr(e, "pause_state") else None
-            if ps is not None and ps[1] == 0 and now - j.t_enq >= self.pause_wait:
+            if ps is not None and ps[1] == 0 and self.wait_age(j, now) >= self.pause_wait:
                 if hasattr(e, "protect_ids"):  # [ink-archprot] its archived conversation stays while the copies make room
                     e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # [ink-steer] review L1: its source is keyed by it
                     e.protect_ids(j.ids, j)
@@ -1430,6 +1452,8 @@ class Admission:
             if blocked is None:
                 blocked = j
         if blocked is not None:
+            if self.policy is not None:
+                self.policy.blocked = "native slot or KV capacity"
             self.note(f"[sched] no room for {len(blocked.ids) + self.k + 2} tokens next to the running sequences")
         return None
 
@@ -1655,7 +1679,10 @@ class Generator:
                   "(QE_CODEX_TOOL_GRAMMAR=1 for live A/B testing)", flush=True)
         self.codex_metrics = CodexDiagnostics(dflash_loaded=getattr(self.engine, "dflash_loaded", None),
                                               grammar_available=grammar_available, grammar_enabled=self.code_mode_grammar)
+        self.scheduler_policy = SchedulingPolicy.from_env(len(self.engine.slots))
+        print(f"[sched] policy={self.scheduler_policy.mode}; telemetry={int(self.scheduler_policy.telemetry)}", flush=True)
         self.metrics = Metrics(stats, args.served_name)
+        self.metrics.scheduler_telemetry = self.scheduler_policy.telemetry
         # main agent thread detection (server/agents.py) and the scheduler's counters, both in /api/stats
         self.agents = Tracker(override=getattr(args, "main_agent_re", None))
         self.sched = {"pauses": 0, "backfills": 0}
@@ -1675,7 +1702,8 @@ class Generator:
                         token_cache = {'enabled': True, **disk.stats()}
                 except Exception as ex:
                     token_cache = {'enabled': True, 'error': str(ex)}
-            extra = dict(agents=self.agents.stats(), sched=dict(self.sched), loop_guard=self.guard_stats(),
+            extra = dict(agents=self.agents.stats(), sched=dict(self.sched), scheduler=self.scheduler_policy.snapshot(),
+                         loop_guard=self.guard_stats(),
                          parallel=par_info() if par_info else {"mode": "tp"},
                          host_memory=host_mem() if host_mem else {},
                          graphs=graph_info() if graph_info else {},
@@ -2075,7 +2103,7 @@ class Generator:
         return {"enabled": bool(st.get("vectors")), "default": st.get("default"), "default_active": st.get("default") is not None,
                 "vectors": [v.get("name") for v in st.get("vectors", [])], "dropped": st.get("dropped", [])}
 
-    def pf_progress(self, jobs, others=()):
+    def pf_progress(self, jobs, others=(), count_rows=False):
         """Live prefill progress for /api/stats (qetop, dashboard), after each prefill chunk / shared batch: the prompt rows
         computed so far (prefill_tok), the rows to compute (prefill_total), the rate since the prefill began (prefill_tps,
         as prefill_done counts it, which overwrites them with the final numbers). Before, the prefill row had only its
@@ -2083,6 +2111,8 @@ class Generator:
         the other prompts in flight, whose rate only decays while they wait (no engine read: Flash-Next pf_of ignores
         the slot without the batch API)."""
         m, now = self.metrics, time.time()
+        measured = 0
+        known = bool(jobs)
         for j in others:
             if any(j is k for k in jobs):
                 continue
@@ -2096,6 +2126,13 @@ class Generator:
         for j in jobs:
             try:
                 pos = self.engine.prefill_pos(j.slot)
+                if count_rows:
+                    previous = getattr(j, "_sched_pf_pos", getattr(j, "pf0", None))
+                    if pos < 0 or previous is None or pos < previous:
+                        known = False  # native does not expose the final/pipelined row advance
+                    else:
+                        measured += pos - previous
+                    j._sched_pf_pos = pos
                 if pos <= getattr(j, "pf0", 0):  # done (-1: finish_start counts it), or no rows yet (Flash-Next mode B
                     continue  # moves them only at its finish): the row keeps its elapsed time
                 p0 = getattr(j, "pf0", 0)
@@ -2107,7 +2144,8 @@ class Generator:
                     x["prefill_tok"], x["prefill_total"] = done, max(getattr(j, "prefill_rows", len(j.ids)) - p0, 0)
                     x["prefill_tps"] = done / max(now - x["t_p"], 1e-6)
             except Exception:
-                pass
+                known = False
+        return measured if count_rows and known else None
 
     def guard_stats(self):
         with self.seg_lock:
@@ -2475,8 +2513,13 @@ class Generator:
             e.resume(j.slot)
             self.cur_slot = j.slot
         ts = time.time()
+        ts_mono = time.monotonic()
         self.beat("step")
         toks = e.step()
+        policy = getattr(self, "scheduler_policy", None)
+        if policy is not None:
+            now_mono = time.monotonic()
+            policy.record_decode(1, len(toks), now_mono - ts_mono, now_mono)
         if not toks:
             self.cur_slot = -1
         tr("step", ts, 1, len(toks))
@@ -2565,6 +2608,14 @@ class Generator:
         burst_wait = max(0.0, getattr(self.args, "burst_wait", 5.0)) / 1000.0
 
         adm = Admission(self)
+        policy = getattr(self, "scheduler_policy", None)
+        if policy is None:  # old test fixtures/custom generators
+            policy = SchedulingPolicy("legacy", False)
+        auto_tp = adm.multi and (getattr(e, "par", None) or {}).get("mode", "tp") == "tp"
+        given = getattr(self.args, "given", None) or {}
+        auto_share = auto_tp and not turns and not adm.qa and not (
+            "prefill_share" in given or "prefill_share_min" in given)
+        auto_chunk = auto_tp and getattr(self.args, "prefill_chunk_auto", False)
         # (shared prefill batches: short prompts next leave the decoders the floor share after every pass too, not only over
         # the window: arrivals during that short decode window join the next shared batch; back to back passes at 16 in
         # flight: TTFT p50 0.55 s vs 0.35 s)
@@ -2609,6 +2660,12 @@ class Generator:
             if self.queue or self.retry_q:  # [srv-disconnect] a client gone while its request waits: out of the queue now
                 self.drop_cancelled_queued()
             lp.mark("retry")
+            if policy.observe:
+                if not self.queue and not self.retry_q:
+                    policy.blocked = None
+                policy.publish(time.monotonic(), len(active), len(prefills),
+                               len(self.queue) + len(self.retry_q), len(parked),
+                               force=not active and not prefills and not self.queue)
             if time.time() - last_mg > 1.0:  # host memory pressure: the archive gives memory back (engine)
                 last_mg = time.time()
                 try:
@@ -2621,7 +2678,12 @@ class Generator:
                     # Parked requests have no live slot, even if their old slot is reused.
                     live_slots = {id(j): j.slot for j in active + prefills
                                   if j.slot >= 0 and not j.finished}
-                    self.metrics.engine_snapshot(e.pool_info(), live_slots)
+                    pool = e.pool_info()
+                    self.metrics.engine_snapshot(pool, live_slots)
+                    if policy.enabled:
+                        policy.update_capacity(time.monotonic(), len(active) + len(prefills),
+                                               len(self.queue), (pool.get("events") or {}).get("pause"),
+                                               pool.get("paused"))
                 except Exception:
                     pass
                 last_snap = time.time()
@@ -2792,7 +2854,7 @@ class Generator:
                     # admit the next request (shortest remaining prefill first, aged) while a
                     # sequence slot is free and the pool has room for it
                     admit = None
-                    i = None if resume_due else adm.admit_next(time.time(), prefills)
+                    i = None if resume_due else adm.admit_next(time.time(), prefills, len(active) + len(prefills))
                     if i is not None:
                         admit = self.queue.pop(i)
                         long_ = max(prefills, key=lambda j: len(j.ids) - max(0, e.prefill_pos(j.slot))) if prefills else None
@@ -2811,9 +2873,14 @@ class Generator:
                 prof_last = 0.0  # QE_STEP_PROF: no gap across a prefill
                 try:
                     tb = time.time()
+                    tb_mono = time.monotonic()
                     self.beat("start")
                     self.starting = admit  # (the hang monitor fails it too: out of the queue, not in prefills yet)
                     admit.begin_start()
+                    if policy.observe:
+                        # pf0 is native ready position, not evidence of a particular cache tier.
+                        policy.record_start(getattr(admit, "pf0", None), time.monotonic() - tb_mono)
+                        admit._sched_pf_pos = getattr(admit, "pf0", None)
                     self.starting = None
                     # the engine is bound to the new prompt's slot now: the next single step must resume its own
                     # sequence first (without this, a step in a --prefill-share window decoded the slot of the prompt
@@ -2850,6 +2917,9 @@ class Generator:
                         # back when a sequence or prefill ends (retry_gen), else after a backoff of 0.5 .. 4 s
                         back = min(4.0, 0.5 * 2 ** (admit.n_refused - 1))
                         self.retry_q.append((time.monotonic() + back, admit, self.retry_gen))
+                        requeued = getattr(self.metrics, "requeued", None)
+                        if requeued is not None:
+                            requeued(admit)
                     else:
                         if getattr(admit, "n_refused", 0):
                             print(f"[sched] start of {len(admit.ids)} tokens failed after {admit.n_refused} refusals in "
@@ -2898,13 +2968,21 @@ class Generator:
                 # adaptive chunk: no other slot decoding or waiting -> the larger idle chunk (Flash-Next: its
                 # 4096-row batch); decided per chunk, so a request that arrives meanwhile gets 2048 again
                 budget = self.idle_budget(budget, busy, prefills, adm)
+                if policy.observe:
+                    budget = policy.prefill_budget(budget, 512, busy,
+                                                   auto_chunk and self.args.prefill_chunk > 0, adm.pass_bound)
                 share = self.args.prefill_share if busy and self.args.prefill_chunk > 0 else 0.0
+                if policy.observe:
+                    share = policy.decode_share(share, min(0.10, share),
+                                                 sum(not j.finished for j in active),
+                                                 len(prefills) + len(self.queue), auto_share)
                 try:
                     finished = []
                     if busy and (dec_left > 0 if turns else time.time() < decode_until):  # the decoders' share
                         dec_left -= 1  # (slices: one engine decode call per loop below)
                     else:
                         tc = time.time()
+                        tc_mono = time.monotonic()
                         ready = None
                         self.beat("prefill", self.call_limit("prefill"))  # (DSV4: a whole prompt is one call)
                         if adm.multi and len(prefills) >= 2:  # one batch over the prompts in flight
@@ -2930,7 +3008,12 @@ class Generator:
                             if done:
                                 finished = [cur]
                         adm.account(prefills, budget)  # (a no-op unless batch_order set a long prompt's share)
-                        self.pf_progress(order if ready is not None else [cur], prefills)  # /api/stats: rows done so far
+                        if policy.observe:
+                            elapsed = time.monotonic() - tc_mono
+                            rows = self.pf_progress(order if ready is not None else [cur], prefills, count_rows=True)
+                            policy.record_prefill(rows, elapsed)
+                        else:
+                            self.pf_progress(order if ready is not None else [cur], prefills)
                         tc = time.time() - tc
                         if adm.qa and share > 0:  # queue-aware split (busy, chunked)
                             qa.add(0, tc)
@@ -3050,12 +3133,16 @@ class Generator:
                         e.resume(j.slot)
                         self.cur_slot = j.slot
                     ts = time.time()
+                    ts_mono = time.monotonic()
                     self.beat("step", self.call_limit("step", (j.slot,)))  # (DSV4: a switch may re-prefill)
                     if STEP_PROF:
                         p0 = _pc()
                     lp.mark("pre")
                     fc = j.tc is not None and j.tc.active()  # [forced-batch] time of the calls with a forced close in flight
                     toks = e.step()
+                    if policy.observe:
+                        yield_mono = time.monotonic()
+                        policy.record_decode(1, len(toks), yield_mono - ts_mono, yield_mono)
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -3086,10 +3173,14 @@ class Generator:
                 else:
                     self.cur_slot = -1  # batch steps undo the queued-ahead single step
                     ts = time.time()
+                    ts_mono = time.monotonic()
                     self.beat("batch step", self.call_limit("step", [j.slot for j in others]))
                     lp.mark("pre")
                     fc = any(j.tc is not None and j.tc.active() for j in others)
                     res = e.step_batch([j.slot for j in others])
+                    if policy.observe:
+                        yield_mono = time.monotonic()
+                        policy.record_decode(len(others), sum(map(len, res)), yield_mono - ts_mono, yield_mono)
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -3200,6 +3291,7 @@ class Job:
         self.penalty, self.guarded = None, 0  # (presence, frequency) in force; loop guard: repeated turns before
         self.finished = False
         self.t_enq, self.est, self.t_est = time.time(), None, 0.0  # scheduler: prefill-cost estimate
+        self.t_enq_mono = time.monotonic()
         self.cut_at = None  # prefill position at the last cut-in by a short request (fairness)
         self.round_tok = 0  # prompt tokens of the cut-in round in progress on this (long) prompt
         # the main-thread label (server/agents.py): logs, /api/stats and the CACHE_PARTIAL check only. Neither the
@@ -4926,8 +5018,11 @@ def build_app(gen: Generator, args):
 
     @app.get("/v1/codex/performance")
     async def codex_performance():
-        return {"replicas_expected": 1, "replicas_reporting": 1,
-                "workers": [gen.metrics.performance_snapshot()]}
+        worker = gen.metrics.performance_snapshot()
+        policy = getattr(gen, "scheduler_policy", None)
+        if policy is not None:
+            worker["scheduler"] = policy.snapshot()
+        return {"replicas_expected": 1, "replicas_reporting": 1, "workers": [worker]}
 
     @app.get("/v1/codex/models")
     async def codex_models():
