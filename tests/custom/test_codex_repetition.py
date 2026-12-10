@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".." , "..", "server"))
-from codex_repetition import repetition_report, MAX_BATCH_CHARS
+from codex_repetition import repetition_report, host_rejection_report, MAX_BATCH_CHARS
 
 
 class RepetitionTests(unittest.TestCase):
@@ -213,6 +213,80 @@ class RepetitionTests(unittest.TestCase):
         self.assertFalse(repetition_report([{"role": "user", "content": "Another thread"}]).findings)
         with patch.dict(os.environ, {"QE_CODEX_REPETITION_GUIDANCE": "0"}):
             self.assertFalse(repetition_report(self.history).findings)
+
+    def test_host_rejections_exact_and_varied_mcp_arguments(self):
+        def rejected(i, step):
+            source = "text(await tools.mcp__qe_bench__read_step(" + json.dumps(
+                {"step": step, "receipt": "private-value"}) + "));"
+            output = "Script completed\nWall time 0.1 seconds\nOutput:\n" + json.dumps(
+                {"isError": True, "content": [{"type": "text", "text": "Rejected: wrong step or receipt."}]})
+            self.turn("exec", {"input": source}, output)
+            return self.history[-2]["tool_calls"][0]
+        for i in range(6):
+            call = rejected(i, 2)
+        report = host_rejection_report(self.history)
+        self.assertEqual(report.count, 6)
+        self.assertEqual(report.category, "host_rejection")
+        self.assertTrue(report.blocks([call], {}))
+        self.assertNotIn("private-value", report.note)
+        other = copy.deepcopy(call)
+        other["function"]["arguments"] = json.dumps({"input": "text(await tools.mcp__other__read({}));"})
+        self.assertFalse(report.blocks([other], {}))
+        changed = copy.deepcopy(call)
+        changed["function"]["arguments"] = changed["function"]["arguments"].replace('private-value', 'corrected')
+        self.assertFalse(report.blocks([changed], {}))
+        for i in range(6):
+            rejected(i, i + 3)
+        report = host_rejection_report(self.history)
+        self.assertEqual(report.count, 12)
+        self.assertTrue(report.block_family)
+        self.assertTrue(report.blocks([changed], {}))
+        self.assertFalse(report.blocks([other], {}))
+        before = copy.deepcopy(self.history)
+        host_rejection_report(self.history)
+        self.assertEqual(self.history, before)
+        with patch.dict(os.environ, QE_CODEX_HOST_REJECTION_GUARD="0"):
+            self.assertFalse(host_rejection_report(self.history).note)
+
+    def test_changed_rejection_and_opaque_success_data_are_not_a_stall(self):
+        source = 'text(await tools.mcp__fixture__read({}));'
+        for i in range(12):
+            self.turn("exec", {"input": source}, "Script completed\nWall time 0.1 seconds\nOutput:\n" +
+                json.dumps({"isError": True, "content": [{"type": "text", "text": "Rejected: distinct cause " + str(i)}]}))
+        report = host_rejection_report(self.history)
+        self.assertEqual(report.count, 1)
+        self.assertFalse(report.block_family)
+        for _ in range(6):
+            self.turn("exec", {"input": "text(await readSomething());"},
+                      "Script completed\nWall time 0.1 seconds\nOutput:\n" +
+                      json.dumps({"isError": True, "content": [{"type": "text", "text": "Rejected: example data"}]}))
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+        for _ in range(6):
+            self.shell("pytest", "Rejected: environment unavailable", state={"exit_code": 1})
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+
+    def test_host_rejection_resets_and_does_not_treat_success_as_failure(self):
+        args = {"input": 'text(await tools.mcp__fixture__read({}));'}
+        failure = "Script completed\nWall time 0.1 seconds\nOutput:\n" + json.dumps(
+            {"isError": True, "content": [{"type": "text", "text": "Rejected: invalid receipt"}]})
+        for _ in range(6):
+            self.turn("exec", args, failure)
+        self.assertEqual(host_rejection_report(self.history).count, 6)
+        self.turn("exec", args, "Script completed\nWall time 0.1 seconds\nOutput:\n" +
+                  json.dumps({"content": [{"type": "text", "text": "Rejected: example from a file"}]}))
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+        for _ in range(6):
+            self.turn("exec", args, "Script failed\nWall time 0.1 seconds\nOutput:\nHTTP 503 service unavailable")
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+        for _ in range(6):
+            self.turn("exec", args, "Script running with cell ID xyz\nWall time 0.1 seconds\nOutput:\n")
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+        for _ in range(6):
+            self.turn("exec", args, failure)
+        self.history.extend(copy.deepcopy(self.history[-2:]))
+        self.assertEqual(host_rejection_report(self.history).count, 0)
+        self.history.append({"role": "user", "content": "New task"})
+        self.assertEqual(host_rejection_report(self.history).count, 0)
 
     def test_adapter_guidance_and_metrics_without_wire_mutation(self):
         from fastapi import FastAPI

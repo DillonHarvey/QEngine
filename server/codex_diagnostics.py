@@ -63,6 +63,8 @@ COUNTERS = (
     "repetition_guidance_requests", "repetition_polling_exempt_requests",
     "repetition_command", "repetition_read", "repetition_test", "repetition_failed_edit",
     "repetition_failed_agent", "repetition_resolved_investigation", "repetition_commentary", "repetition_reasoning",
+    "host_rejection_guidance_requests", "host_rejection_guard_attempts",
+    "host_rejection_guard_retries", "host_rejection_guard_stops",
 )
 
 

@@ -201,3 +201,28 @@ The exact target remains mandatory: a patch for `config.toml` is not accepted,
 even if the old and new setting values are correct. A canonical mismatch is
 still a FAIL even if the generated patch might be semantically equivalent.
 Do not treat a diagnostic as an acceptance pass.
+
+### P0 host rejection guard
+
+The existing repetition and completion groups now cover correlated host
+rejection streaks. An API-valid tool call is not necessarily a successful
+host operation. The server recognises explicit MCP rejection envelopes and
+deterministic host failures, advises after three consecutive matching failures,
+and rejects a batch before publication if it repeats an action already rejected
+six times. After twelve consecutive application rejections of an identifiable
+literal MCP tool, varying its arguments is no longer considered recovery in
+that response. A different authorised strategy remains possible. The existing
+bounded response retry budget and atomic publication checks still apply.
+This guard applies to automatic tool selection only; it does not change
+forced tool choices, host permissions, normal output limits, or adaptive
+reasoning. Success, pending or transient results, a different cause/tool,
+ambiguous correlation, changed application rejection evidence, explicit
+test commands and new tasks do not extend a rejection streak. Opaque JS
+requires a failed cell or explicit failure metadata, and never causes a
+whole-host ban. Disable with QE_CODEX_HOST_REJECTION_GUARD=0
+if comparing a baseline. Diagnostic counts are content-free. CPU acceptance
+does not establish live task completion.
+
+```powershell
+python tests/custom/run.py repetition completion error-recovery diagnostics
+```

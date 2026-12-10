@@ -435,3 +435,34 @@ restoration and restricted Windows host access remain unresolved.
 ## Windows command-policy rejection recovery (2026-12-10)
 
 Distinguish client execution-policy blocks from Windows permission failures. Recognize direct pre-spawn and nested Code Mode failure envelopes, preserve original results, prevent advice to switch executors after denial, and count sanitized guidance requests without logging commands or changing client settings. Added CPU regression fixtures to the existing `error-recovery` catalog and a disposable Windows acceptance procedure in `docs/codex-profile.md`. Verification: copied the exact committed classifier blob `5dadc49479020e3750407ce3060969baf8ee71cc` into the isolated Python environment and verified its Git blob hash. Passed 25 focused checks: nine policy-rejection cases, seven false-positive controls, six existing error classes, and three recovery-guidance checks. Full repository CPU/CI (including translated Responses and diagnostics integration) and real Windows client approval behavior remain to be checked; the environment cannot clone the repository. The server cannot identify an undisclosed host rule or grant permissions.
+
+## 2026-12-10 — P0 autonomous workload reliability, phase 1
+
+User benchmark evidence: all 9 forced direct API matrix phases passed (390
+fixture calls). Real Codex CLI 0.175.0 matrix passed 3/6 phases, 23/26 independent
+sessions, with 230/260 verified fixture results. One 8-session HTTP agent
+accepted only two of ten fixture records and ran for 271 seconds while seven
+peers completed in 30–35 seconds; the phase generated 64,051 tokens without
+API/schema/stream failures. Failure cause is not proved by aggregate counters.
+The sustained 50-call WS fixture passed, and 8-session WS passed 80/80 with
+sampled hybrid KV usage of 1,248,149 tokens (722,602 RAM). These are separate
+sessions, not spawned child agents, and configurations are historical.
+Latest short-prompt restoration passed all four cases but no restart ID or
+native read trace was included. Both corrected live patch probes passed.
+
+Implement default-on task-local host rejection detection and bounded
+predispatch recovery in addition to existing advisory repetition logic.
+Explicit application rejection and transient failure are separate classes.
+Use only complete single-call correlated outcomes; don't count replays,
+polls, explicit test commands, successful data, changed application error
+evidence, or uncertain/transient results as confirmed rejections. Opaque
+scripts need explicit cell/client failure evidence. Six identical rejections block that same action in the next
+auto-tool response; twelve consecutive literal MCP application rejections
+also block further guesses to that tool for that response. Never block the
+whole JS host, rewrite commands, change permissions or fabricate results.
+Reuse existing finite retry budget; if no alternative/final response is
+generated, report stalled_tool_workflow explicitly. Native output and
+adaptive reasoning limits are unchanged. Add CPU fixture cases for recovery,
+atomic dispatch, exhaustion and negative controls. Remaining: run the new
+CPU and real-client/live matrix gates, retain failed-agent evidence and
+aggregate turn-level usage, then address prefill/tool-choice and scheduling.

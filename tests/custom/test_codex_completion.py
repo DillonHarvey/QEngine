@@ -145,6 +145,34 @@ class CompletionTests(unittest.TestCase):
                     self.assertEqual(response.json()["status"], "completed")
                     self.assertEqual(response.json()["output"][0]["content"][0]["text"], "Blocked by permissions.")
 
+    def test_repeated_host_rejection_is_atomic_and_recovery_is_bounded(self):
+        items = [{"role": "user", "content": "Read the record"}]
+        for i in range(6):
+            items += [{"type": "function_call", "name": "shell", "call_id": "old_" + str(i),
+                       "arguments": "{}"},
+                      {"type": "function_call_output", "call_id": "old_" + str(i),
+                       "output": "Rejected: invalid record receipt.", "success": False}]
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming), patch.dict(os.environ, QE_CODEX_HOST_REJECTION_GUARD="1"):
+                bad = (lambda: chunks([{"tool_calls": [CALL]}], "tool_calls")) if streaming else (
+                    lambda: result(calls=[CALL], finish="tool_calls"))
+                good = (lambda: chunks([{"content": "The record was rejected."}])) if streaming else (
+                    lambda: result("The record was rejected."))
+                requests, response = self.run_case([bad, good], streaming=streaming, extra={"input": items})
+                self.assertEqual(len(requests), 2)
+                self.assertIn("host-rejection recovery", json.dumps(requests[0]["messages"]))
+                self.assertIn("No new call", json.dumps(requests[1]["messages"]))
+                output = response[-1]["response"]["output"] if streaming else response.json()["output"]
+                self.assertFalse(any(item.get("call_id") for item in output))
+                requests, response = self.run_case([bad, bad], streaming=streaming, extra={"input": items})
+                self.assertEqual(len(requests), 2)
+                error = response[-1]["response"]["error"] if streaming else response.json()["error"]
+                self.assertEqual(error["code"], "stalled_tool_workflow")
+                if streaming:
+                    self.assertFalse(any(e["type"] == "response.function_call_arguments.delta" for e in response))
+                else:
+                    self.assertEqual(response.status_code, 502)
+
     def test_length_is_incomplete_no_partial_tool(self):
         _, ev = self.run_case([lambda: chunks([{"tool_calls": [dict(CALL, function={"name": "shell", "arguments": "{"})]}], "length")])
         self.assertEqual(ev[-1]["type"], "response.incomplete")

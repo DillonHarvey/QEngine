@@ -8,7 +8,7 @@ import re
 
 from codex_guard import repeated_progress_count
 from codex_commentary import is_generic
-from codex_error_recovery import CODE_HEADER, TRUNCATED
+from codex_error_recovery import ACTIONS, CODE_HEADER, TRUNCATED, classify_result
 
 MAX_MESSAGES = 256
 MAX_BATCHES = 48
@@ -116,7 +116,7 @@ def _unwrap(source):
         if not match:
             return None
         _, name, literal = match.groups()
-    if name not in _SIMPLE_TOOLS:
+    if name not in _SIMPLE_TOOLS and not (name.startswith("mcp__") and len(name) <= 128):
         return None
     # Quote bare keys outside double-quoted strings. Expressions and multiple
     # calls remain opaque. Do not interpret arbitrary JS or rewrite input.
@@ -558,3 +558,145 @@ def repetition_report(messages, identities=None):
         if count:
             findings["commentary"] = count
     return Report(tuple((kind, findings[kind]) for kind in KINDS if kind in findings), polling)
+
+# Host rejections are independent of wire/schema validity: an MCP tool can
+# reject a perfectly valid custom JS call. Inspect only complete correlated
+# history, never run JS, and never persist raw argument/result text.
+HOST_FAILURES = frozenset(("host_rejection", "invalid_arguments", "invalid_javascript",
+                           "patch_failure", "tool_unavailable", "permission_denied",
+                           "policy_rejection"))
+HOST_ADVISE_AT = 3
+HOST_EXACT_BLOCK_AT = 6
+HOST_MCP_BLOCK_AT = 12
+
+
+def _host_action(call, identities):
+    op = _operation(call, identities)
+    if op is None or op.kind in ("poll", "test") or op.name in _WAIT:
+        return None
+    outer = call["function"]["name"]
+    identity = identities.get(outer)
+    outer = identity[-1] if isinstance(identity, (list, tuple)) and len(identity) == 3 else outer
+    if outer in _WAIT:
+        return None
+    if outer == "exec":
+        args = _arguments(call["function"].get("arguments"))
+        nested = _unwrap(args.get("input")) if args else None
+        if nested is None:
+            # Opaque code can contain multiple operations. Only an exact repeat
+            # is identifiable; never block the entire JavaScript host.
+            return op.key, op.key, outer, False
+        name = nested[0]
+        family = _digest("literal-host:" + name)
+        return op.key, family, outer, name.startswith("mcp__")
+    # Include namespace/identity so distinct tools with similar names don't
+    # share a rejection streak.
+    family = _digest(_json(identity if identity else outer))
+    return op.key, family, outer, outer.startswith("mcp__")
+
+
+@dataclass(frozen=True)
+class HostRejectionReport:
+    count: int = 0
+    category: str = ""
+    family: str = ""
+    blocked_keys: frozenset = frozenset()
+    block_family: bool = False
+
+    @property
+    def note(self):
+        if self.count < HOST_ADVISE_AT:
+            return None
+        note = ("QEngine host-rejection recovery: several consecutive attempts at the same "
+                "tool failed with " + self.category + ". " + ACTIONS[self.category]
+                + " Preserve confirmed progress. Use a materially different authorized "
+                  "recovery or report the specific blocker; never claim the task is complete.")
+        if self.blocked_keys:
+            note += " Repeated unchanged rejected actions will not be dispatched again in this response."
+        if self.block_family:
+            note += (" This literal MCP tool has repeatedly rejected changed attempts too. "
+                     "Use a different authorized recovery or report the blocker instead of guessing more arguments.")
+        return note
+
+    def blocks(self, calls, identities):
+        if not self.blocked_keys and not self.block_family:
+            return False
+        for call in calls:
+            action = _host_action(call, identities)
+            if action is not None and (action[0] in self.blocked_keys
+                    or (self.block_family and action[1] == self.family)):
+                return True
+        return False
+
+
+def host_rejection_report(messages, identities=None):
+    """Bound one stalled strategy without inventing progress or host failures.
+
+    Only consecutive, complete single-call batches in the current task count.
+    Any success, pending result, transient/unknown failure, different tool/cause,
+    ambiguous result, or new task breaks the evidence. Hard escalation across
+    changing arguments is restricted to literal MCP application rejections.
+    """
+    if (os.environ.get("QE_CODEX_HOST_REJECTION_GUARD", "1") == "0"
+            or not messages or messages[-1].get("role") != "tool"):
+        return HostRejectionReport()
+    identities = identities or {}
+    keys = Counter()
+    seen_ids = set()
+    category = family = rejection_signature = ""
+    mcp = False
+    count = 0
+    budget = MAX_TOTAL_CHARS
+    for batch in reversed(_batches(messages)):
+        if not batch:
+            break
+        calls, results, _, _, ambiguous = batch
+        if ambiguous or len(calls) != 1 or len(results) != 1:
+            break
+        call = calls[0]
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid or cid not in results:
+            break
+        if cid in seen_ids:
+            # A replayed ID is not a new execution.
+            return HostRejectionReport()
+        seen_ids.add(cid)
+        msg = results[cid]
+        raw = _text(msg.get("content"))
+        args = (call.get("function") or {}).get("arguments")
+        if raw is None or not isinstance(args, str) or len(raw) + len(args) > MAX_BATCH_CHARS:
+            break
+        budget -= len(raw) + len(args)
+        if budget < 0:
+            break
+        action = _host_action(call, identities)
+        if action is None:
+            break
+        key, group, outer, literal_mcp = action
+        cause = classify_result(msg, outer)
+        if cause not in HOST_FAILURES:
+            break
+        header = CODE_HEADER.match(raw) if outer == "exec" else None
+        if outer == "exec" and group == key:
+            # An opaque script may print arbitrary JSON from a file. Require
+            # a definite failed cell or explicit client failure before gating.
+            state = msg.get("_qe_codex_result_state") or {}
+            explicit = (state.get("success") is False or state.get("status") == "failed"
+                        or (type(state.get("exit_code")) is int and state["exit_code"] != 0))
+            if not explicit and not (header and header[1] == "Script failed"):
+                break
+        signature = ""
+        if cause == "host_rejection":
+            # A changed rejection can be useful new evidence. Strip only the
+            # recognized host timing envelope; don't group different errors.
+            detail = raw[header.end():] if header else raw
+            signature = _digest(detail.strip())
+        if count and (group != family or cause != category or signature != rejection_signature):
+            break
+        category, family, mcp = cause, group, literal_mcp
+        rejection_signature = signature
+        count += 1
+        keys[key] += 1
+    return HostRejectionReport(count, category, family,
+        frozenset(key for key, n in keys.items() if n >= HOST_EXACT_BLOCK_AT),
+        mcp and category == "host_rejection" and count >= HOST_MCP_BLOCK_AT)

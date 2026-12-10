@@ -20,6 +20,8 @@ ACTIONS = {
     "policy_rejection": "The client rejected the command under its execution policy. A CreateProcess rejection means that command did not start; earlier JavaScript statements or other parallel calls may already have run. This is not a PowerShell syntax or Windows ACL error. Full filesystem access does not disable command policy. Use only the client\'s normal approval path when offered. If approvals are unavailable, report the blocked action and ask the user to review the effective client approval policy and applicable rules; never retry by changing shell, flags, aliases, wrapper, or execution tool to evade the rejection. Do not claim success.",
     "permission_denied": "Respect the permission and sandbox boundary. Use only the normal client approval mechanism if appropriate and available; otherwise report the blocker. Do not switch tools or paths to bypass the denial.",
     "subagent_failed": "Use the returned agent identity and status to diagnose the cause. Inspect confirmed work and resume or follow up with the same agent if supported; do not duplicate work or repeatedly spawn replacements.",
+    "host_rejection": "The host tool rejected the operation. Read the actual rejection and the latest confirmed result; correct the inputs or prerequisite rather than guessing, repeating the same call or fabricating success.",
+    "transient_failure": "The tool reported a transient failure. Respect its retry or backoff instructions and check the actual pending operation before a bounded retry; do not duplicate side effects.",
     "unknown_failure": "Inspect the actual failure and confirmed effects before choosing the next action. Never assume success or retry the same failed operation unchanged.",
 }
 
@@ -37,6 +39,8 @@ PATTERNS = tuple((kind, re.compile(pattern, re.I)) for kind, pattern in (
     ("invalid_javascript", r"\b(?:syntaxerror|referenceerror|typeerror|invalid javascript|unexpected token|unterminated (?:string|template)|javascript syntax error)\b"),
     ("output_limit", r"\b(?:max_output_tokens|output limit (?:reached|exceeded)|output (?:was )?truncated|truncated output|token limit (?:reached|exceeded))\b"),
     ("subagent_failed", r"\b(?:subagent|sub-agent|agent|worker)\b[^\n]{0,100}\b(?:failed|errored|not found|crashed|terminated)\b"),
+    ("transient_failure", r"\b(?:temporarily unavailable|rate limit(?:ed| exceeded)?|timed out|timeout|connection reset|service unavailable|HTTP (?:429|502|503|504))\b"),
+    ("host_rejection", r"\b(?:rejected:\s*|(?:operation|request|call|tool) (?:was )?rejected\b|wrong step or receipt\b)"),
 ))
 CODES = {key: key for key in ACTIONS}
 CODES.update(invalid_params="invalid_arguments", invalid_tool_arguments="invalid_arguments",

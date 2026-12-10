@@ -23,7 +23,7 @@ from codex_guard import response_limit, retry_remaining, simple_greeting, repeat
 from codex_commentary import (active as commentary_active_for, enabled as commentary_enabled,
                               is_generic, candidate as commentary_candidate,
                               suppress as suppress_commentary, prune_replay, plain_text as commentary_text)
-from codex_repetition import enabled as repetition_enabled, repetition_report
+from codex_repetition import enabled as repetition_enabled, repetition_report, host_rejection_report
 from codex_budget import native_stop, remaining_thinking, RETRYABLE_STOPS
 from codex_error_recovery import recovery_guidance
 from codex_code_mode import configure_code_mode, normalize_code_mode_calls, retry_guidance, is_raw_patch
@@ -734,6 +734,12 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         recovery = recovery_guidance(translated["messages"], registry, categories=recovery_categories)
         if "policy_rejection" in recovery_categories and not (native_events and body.get("generate") is False):
             metrics.add(policy_rejection_guidance_requests=1)
+        host_guard = None
+        if (translated.get("tools") and translated.get("tool_choice") in (None, "auto")
+                and not (native_events and body.get("generate") is False)):
+            host_guard = host_rejection_report(translated["messages"], registry.identities)
+            if host_guard.note:
+                metrics.add(host_rejection_guidance_requests=1)
         # Analyze the original correlated history; only the model-facing copy
         # omits low-information preambles. Preserve wire/store fingerprints.
         rendered_history = translated["messages"]
@@ -768,6 +774,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     payload["loop_guard"] = False
                 if recovery:
                     payload["messages"].append({"role": "developer", "content": recovery})
+                if host_guard is not None and host_guard.note:
+                    payload["messages"].append({"role": "developer", "content": host_guard.note})
                 if correction:
                     # Qwen's template renders in-place developer messages as system
                     # messages. Keep the original prefix and persisted history intact.
@@ -913,7 +921,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
         def failed(ex, u, output=()):
             metrics.budget.terminal(rid, "failed", getattr(ex, "code", "server_error"),
                                     sum(bool(item.get("call_id")) and item.get("status") == "completed" for item in output))
-            metrics.add(failed_responses=1, stream_failures=int(bool(body.get("stream"))))
+            metrics.add(failed_responses=1, stream_failures=int(bool(body.get("stream"))),
+                        host_rejection_guard_stops=int(getattr(ex, "code", "") == "stalled_tool_workflow"))
             log.warning("Codex response failed (%s)", getattr(ex, "code", "server_error"))
             return dict(base, status="failed", output=list(output), usage=usage(u),
                         error={"code": getattr(ex, "code", "server_error"), "message": str(ex)})
@@ -954,6 +963,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     if call["id"] in prior_call_ids:
                         raise ValueError("Generated call ID was already used in this conversation.")
                     registry.validate_call(call)
+                if host_guard is not None and host_guard.blocks(normalized, registry.identities):
+                    # Reject before publishing any item in this batch. Earlier
+                    # client operations are untouched; no new host effect occurs.
+                    raise TurnError("stalled_tool_workflow",
+                        "Repeated confirmed host rejection. Use a different authorized recovery or report the specific blocker.", True)
                 items = [call_item(c) for c in normalized]
                 patches = sum(a is not b and (
                               a["function"]["name"] == registry.code_mode_patch_alias or
@@ -977,6 +991,8 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                 reason = str(ex) if type(ex) is ValueError else "Malformed tool envelope."
                 raise TurnError("invalid_model_tool_call", reason, True) from ex
         def invalid_attempt(ex, text=None):
+            if ex.code == "stalled_tool_workflow":
+                metrics.add(host_rejection_guard_attempts=1)
             if ex.code == "nonterminal_model_response" and commentary_active and is_generic(text):
                 metrics.add(generic_terminal_rejected=1)
             if ex.code in ("nonterminal_model_response", "conflicting_model_phase"):
@@ -1011,6 +1027,11 @@ def install_responses(app, chat, model_name, cache_dir=None, models=None, diagno
                     correction += (" Previous correction did not resolve the problem. Do not repeat "
                                    "the same narration. Take a concrete authorized action or identify the "
                                    "specific blocker with the evidence already available.")
+            elif ex.code == "stalled_tool_workflow":
+                metrics.add(host_rejection_guard_retries=1)
+                correction = ("The proposed call repeated a confirmed rejected strategy. No new call "
+                              "was dispatched. Do not replay that strategy. Use a different available, "
+                              "authorized recovery or provide the actual blocker without claiming completion.")
             elif ex.code == "generation_interrupted":
                 correction = ("The previous generation was interrupted before a valid continuation. "
                               "Use confirmed tool results and existing files. Make the next necessary "
