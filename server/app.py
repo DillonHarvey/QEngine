@@ -2966,6 +2966,7 @@ class Generator:
                                         e.protect_ids(q0.ids, q0)
                                     except Exception:
                                         pass
+                                cur.capture_kv_placement()
                                 h = e.park(cur.slot)
                                 if h is not None:
                                     cur.park_h, cur.t_park = h, time.time()
@@ -3422,6 +3423,7 @@ class Job:
                           "cache_src": self.src, "prefill_s": self.t1 - self.t0, "decode_s": 0.0,
                           "queue_s": max(0.0, self.t0 - self.t_enq)}
             g.metrics.prefill_done(self)
+            self.capture_kv_placement()
             g.metrics.finished(self)
             e.release(self.slot)
             self.retain_idle()
@@ -3999,6 +4001,12 @@ class Job:
         else:
             engine.park_drop(self.park_h)
 
+    def capture_kv_placement(self):
+        # Best-effort scheduler-thread telemetry before this owned slot is released.
+        capture = getattr(self.gen.metrics, "capture_kv_placement", None)
+        if capture is not None and self.slot >= 0:
+            capture(self, self.gen.engine)
+
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
         if not self.finished and (self.cancelled() or self.gen.stopping):
@@ -4078,6 +4086,7 @@ class Job:
                 self.stats["grammar_s"] = self.grammar_s
                 self.stats["grammar_steps"] = self.gsteps
                 self.stats["grammar_forced"] = self.grammar.n_forced
+            self.capture_kv_placement()
             self.gen.metrics.finished(self)
             if STEP_PROF and self.prof:
                 prof_write(self)

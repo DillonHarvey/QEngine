@@ -1,7 +1,10 @@
 """CPU fixtures for request-to-slot KV placement; no GPU is required."""
+import collections
 import sys
 import threading
+import time
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -52,6 +55,43 @@ class RequestKVPlacement(unittest.TestCase):
         self.assertEqual(self.placement(0), (500, 0))
         self.metrics.engine_snapshot({"slots": self.info["slots"]}, {0: 0})
         self.assertEqual(self.placement(0), (None, None))
+
+    def test_completed_placement_survives_park_and_slot_reuse(self):
+        job = SimpleNamespace(slot=1)
+        now = time.time()
+        self.metrics.jobs[id(job)] = {"state": "decode", "slot": 1, "t_q": now,
+                                     "t_d": now, "label": "Agent", "prompt": 500,
+                                     "cached": 0, "gen": 1}
+        self.metrics.ended = collections.deque()
+        self.metrics.last_done = collections.deque(maxlen=12)
+        self.metrics.engine_snapshot(self.info, {id(job): 1})
+        self.metrics.engine_snapshot(self.info, {0: 1})  # slot now belongs to another request
+        view = self.metrics._job_view(self.metrics.jobs[id(job)], now)
+        self.assertNotIn("kv_ram_tokens", view)
+        self.assertNotIn("_last_kv_placement", view)
+        self.metrics.finished(job)
+        ended = self.metrics.ended[-1][1]
+        recent = self.metrics.last_done[-1]
+        for record in (ended, recent):
+            self.assertEqual((record["kv_vram_tokens"], record["kv_ram_tokens"]), (200, 300))
+            self.assertNotIn("_last_kv_placement", record)
+        self.metrics.engine_snapshot(self.info, {0: 0})
+        self.assertEqual(recent["kv_ram_tokens"], 300)
+        self.assertEqual(ended["kv_vram_tokens"], 200)
+
+    def test_short_request_captures_final_placement_without_periodic_sample(self):
+        job = SimpleNamespace(slot=2)
+        now = time.time()
+        self.metrics.jobs[id(job)] = {"state": "decode", "slot": 2, "t_q": now,
+                                     "t_d": now, "label": "Short", "prompt": 200,
+                                     "cached": 0, "gen": 1}
+        self.metrics.ended = collections.deque()
+        self.metrics.last_done = collections.deque(maxlen=12)
+        engine = SimpleNamespace(pool_info=lambda convs: self.info)
+        self.metrics.capture_kv_placement(job, engine)
+        self.metrics.finished(job)
+        for record in (self.metrics.ended[-1][1], self.metrics.last_done[-1]):
+            self.assertEqual((record["kv_vram_tokens"], record["kv_ram_tokens"]), (0, 200))
 
     def test_empty_or_inactive_slot(self):
         for change in ({"pos": 0}, {"active": False}, {"pos": 601}):

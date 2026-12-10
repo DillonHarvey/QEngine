@@ -16,8 +16,12 @@ position from the same scheduler snapshot as request ownership, not total prompt
 length, reserved space, or configured mode. Parked, paused, queued, ended and
 unreported placements do not claim a live tier. The labels refresh with
 telemetry and expose exact token counts on hover. Added CPU ownership and
-dashboard regressions; dashboard smoke: 77 assertions passed. Python fixture and live
-GPU/dashboard verification remain pending.
+dashboard regressions. Finished rows and Recently completed now freeze the last
+observed placement rather than referencing a reused slot; a final scheduler
+sample before release (or park) covers short requests between telemetry ticks.
+Historical hover text distinguishes that snapshot from live occupancy.
+Dashboard smoke: 83 assertions passed. Python fixture and live GPU/dashboard
+verification remain pending.
 
 ## Adaptive behavioral reasoning profiles
 

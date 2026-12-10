@@ -227,7 +227,7 @@ dialog p{color:var(--muted);font-size:13px;line-height:1.55}
         <article class="card table-card"><div class="card-head"><div><h2>Requests &amp; queue</h2><p class="small">Live scheduling and recently ended requests</p></div><div class="tools"><input type="search" id="job-search" placeholder="Find a request" aria-label="Search requests"><select id="job-filter" aria-label="Filter request state"><option value="all">All states</option><option value="decode">Decoding</option><option value="prefill">Prefill</option><option value="queued">Queued</option><option value="ended">Finished</option></select></div></div>
           <div class="table-wrap" tabindex="0" aria-label="Live request table"><table><thead><tr><th>Request</th><th>State</th><th class="num">Slot</th><th>KV pool</th><th class="num">Context</th><th class="num">Cached</th><th class="num">Computed</th><th class="num">Prefill tok/s</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Avg</th><th class="num">Age</th></tr></thead><tbody id="jobs"></tbody></table></div><div class="pager" data-pager="jobs"><span id="jobs-count"></span><button data-page="-1" aria-label="Previous requests">Previous</button><button data-page="1" aria-label="Next requests">Next</button></div>
         </article>
-        <article class="card table-card"><div class="card-head"><h2>Recently completed</h2><span class="small">Server's latest completed requests</span></div><div class="table-wrap" tabindex="0" aria-label="Completed request table"><table><thead><tr><th>Request</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Prefill tok/s</th></tr></thead><tbody id="recent"></tbody></table></div><div class="pager" data-pager="recent"><span id="recent-count"></span><button data-page="-1" aria-label="Previous completed requests">Previous</button><button data-page="1" aria-label="Next completed requests">Next</button></div></article>
+        <article class="card table-card"><div class="card-head"><h2>Recently completed</h2><span class="small">Server's latest completed requests · last observed KV placement</span></div><div class="table-wrap" tabindex="0" aria-label="Completed request table"><table><thead><tr><th>Request</th><th>KV pool</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Prefill tok/s</th></tr></thead><tbody id="recent"></tbody></table></div><div class="pager" data-pager="recent"><span id="recent-count"></span><button data-page="-1" aria-label="Previous completed requests">Previous</button><button data-page="1" aria-label="Next completed requests">Next</button></div></article>
       </section>
       <section class="view" id="memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
         <div class="grid four" id="memory-kpis"></div>
@@ -414,13 +414,15 @@ $("chart").addEventListener("pointermove",e=>{if(!chartBounds||!chartPoints.leng
 ["pointerleave","blur"].forEach(event=>$("chart").addEventListener(event,()=>{hoverIndex=null;scheduleChart()}));
 $("chart").addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","Escape"].includes(e.key)||!chartPoints.length)return;e.preventDefault();hoverIndex=e.key==="Escape"?null:Math.max(0,Math.min(chartPoints.length-1,(hoverIndex??chartPoints.length-1)+(e.key==="ArrowLeft"?-1:1)));scheduleChart()});
 function kvPoolCell(j,state){
-  if(state==="prefill"||state==="decode"){
+  const historical=state==="ended";
+  if(historical||state==="prefill"||state==="decode"){
     const v=j.kv_vram_tokens,r=j.kv_ram_tokens;
+    const detail=tier=>historical?" KV tokens in "+tier+" (last observed before completion)":" live KV tokens in "+tier;
     if(number(v)&&v>=0&&number(r)&&r>=0&&(v>0||r>0)){
-      return '<td>'+(v>0?'<span class="kv-tier vram" title="'+esc(f(v))+' live KV tokens in VRAM">VRAM</span>':"")+(r>0?'<span class="kv-tier ram" title="'+esc(f(r))+' live KV tokens in RAM">RAM</span>':"")+'</td>';
+      return '<td>'+(v>0?'<span class="kv-tier vram" title="'+esc(f(v)+detail("VRAM"))+'">VRAM</span>':"")+(r>0?'<span class="kv-tier ram" title="'+esc(f(r)+detail("RAM"))+'">RAM</span>':"")+'</td>';
     }
   }
-  return '<td class="muted" title="No live KV placement reported">—</td>';
+  return '<td class="muted" title="'+(historical?"No recorded KV placement":"No live KV placement reported")+'">—</td>';
 }
 function activity(s){
   const jobs=arr(s.jobs),ended=arr(s.ended),recent=arr(s.recent),count=state=>jobs.filter(j=>j.state===state).length;
@@ -432,7 +434,7 @@ function activity(s){
     const age=kind==="queued"?j.wait_s:kind==="prefill"?j.elapsed_s:null,context=number(j.prompt)&&number(j.gen)?j.prompt+j.gen:null;
     return '<tr'+(kind==="ended"?' class="ended-row"':"")+'><td title="'+esc(j.label)+'">'+esc(j.label)+'</td><td><span class="state '+kind+'">'+label+(number(age)?" "+f(age,1)+"s":"")+'</span></td>'+cells([number(j.slot)&&j.slot>=0?f(j.slot):"—"])+kvPoolCell(j,kind)+cells([big(context),kind==="decode"||kind==="ended"||kind==="prefill"?pct(j.cached,j.prompt,0):"—",big(j.prefill_tok),f(j.prefill_tps),f(j.gen),f(j.tps_now),f(j.tps),dur(j.age_s)])+'</tr>';
   }).join("")||'<tr><td colspan="12" class="empty">No matching requests</td></tr>');
-  setHTML("recent",paged("recent",recent,4).map(j=>'<tr><td title="'+esc(j.label)+'">'+esc(j.label)+(j.error?' <span class="danger" title="Request error">!</span>':"")+'</td>'+cells([big(j.prompt),pct(j.cached,j.prompt,0),f(j.gen),f(j.tps),f(j.prefill_tps)])+'</tr>').join("")||'<tr><td colspan="6" class="empty">No completed requests yet</td></tr>');
+  setHTML("recent",paged("recent",recent,4).map(j=>'<tr><td title="'+esc(j.label)+'">'+esc(j.label)+(j.error?' <span class="danger" title="Request error">!</span>':"")+'</td>'+kvPoolCell(j,"ended")+cells([big(j.prompt),pct(j.cached,j.prompt,0),f(j.gen),f(j.tps),f(j.prefill_tps)])+'</tr>').join("")||'<tr><td colspan="7" class="empty">No completed requests yet</td></tr>');
 }
 function cells(values){return values.map(v=>'<td class="num">'+esc(v)+'</td>').join("")}
 function memory(s){

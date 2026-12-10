@@ -135,8 +135,11 @@ class Metrics:
     def finished(self, job, error=None):
         with self.lock:
             j = self.jobs.pop(id(job), None)
+            placement = dict(j.get("_last_kv_placement", {})) if j else {}
             if j:  # dashboards keep showing it (greyed, stats frozen) for 10 s
-                self.ended.append((time.time(), self._job_view(j, time.time())))
+                ended = self._job_view(j, time.time())
+                ended.update(placement)
+                self.ended.append((time.time(), ended))
             if error is not None:
                 self.session["errors"] += 1
             if j and j["state"] == "decode":
@@ -144,7 +147,7 @@ class Metrics:
                 self.last_done.append({"label": j["label"], "prompt": j["prompt"], "cached": j["cached"],
                                        "gen": j["gen"], "tps": j["gen"] / max(d, 1e-6),
                                        "prefill_tps": j.get("prefill_tps", 0), "t": time.time(),
-                                       "error": str(error) if error else ""})
+                                       "error": str(error) if error else "", **placement})
 
     def reset_session(self):
         """Dashboard "reset": the session's counters move into the global totals (nothing is lost
@@ -170,31 +173,49 @@ class Metrics:
                 j["t_d"] = now if j["state"] == "decode" else j.get("t_d")
         self.save()
 
+    @staticmethod
+    def _kv_placement(info, index):
+        """Occupied live KV rows of an owned slot, not its reservation or archive."""
+        slots = info.get("slots") or []
+        boundary = (info.get("kv_tiers") or {}).get("vram_tokens")
+        if not (isinstance(boundary, int) and boundary >= 0 and 0 <= index < len(slots)):
+            return {}
+        slot = slots[index]
+        off, pos, cap = (slot.get(k) for k in ("off", "pos", "cap"))
+        if (not slot.get("active") or slot.get("paused") or
+                not all(isinstance(v, int) for v in (off, pos, cap)) or
+                off < 0 or not 0 < pos <= cap):
+            return {}
+        vram = max(0, min(pos, boundary - off))
+        return {"kv_vram_tokens": vram, "kv_ram_tokens": pos - vram}
+
+    def capture_kv_placement(self, job, engine):
+        """Scheduler only: sample the owned slot before release/park, even for sub-second jobs."""
+        try:
+            placement = self._kv_placement(engine.pool_info(convs=False), job.slot)
+        except Exception:
+            return  # monitoring must not interfere with inference or release
+        if placement:
+            with self.lock:
+                j = self.jobs.get(id(job))
+                if j is not None and j["state"] in ("prefill", "decode"):
+                    j["_last_kv_placement"] = placement
+
     def engine_snapshot(self, info, live_slots=None):
         """Publish slot ownership and occupied KV tiers together, never infer from prompt size."""
         with self.lock:
             self.engine = info
             if live_slots is None:
                 return
-            slots = info.get("slots") or []
-            tiers = info.get("kv_tiers") or {}
-            boundary = tiers.get("vram_tokens")
             for key, job in self.jobs.items():
                 job.pop("kv_vram_tokens", None)
                 job.pop("kv_ram_tokens", None)
                 index = live_slots.get(key, -1) if job["state"] in ("prefill", "decode") else -1
                 job["slot"] = index
-                if not (isinstance(boundary, int) and boundary >= 0 and 0 <= index < len(slots)):
-                    continue
-                slot = slots[index]
-                off, pos, cap = (slot.get(k) for k in ("off", "pos", "cap"))
-                if (not slot.get("active") or slot.get("paused") or
-                        not all(isinstance(v, int) for v in (off, pos, cap)) or
-                        off < 0 or not 0 < pos <= cap):
-                    continue
-                vram = max(0, min(pos, boundary - off))
-                job["kv_vram_tokens"] = vram
-                job["kv_ram_tokens"] = pos - vram
+                placement = self._kv_placement(info, index)
+                if placement:
+                    job.update(placement)
+                    job["_last_kv_placement"] = placement
 
     # ------------------------------------------------------------ background: NVML + buckets
     def _loop(self):
@@ -258,6 +279,7 @@ class Metrics:
     @staticmethod
     def _job_view(j, now):
         x = dict(j)
+        x.pop("_last_kv_placement", None)  # history is published only on completion
         ev = x.pop("ev", ())
         x["age_s"] = now - x["t_q"]  # since the request arrived
         if x["state"] == "queued":
