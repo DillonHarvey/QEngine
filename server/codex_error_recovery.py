@@ -17,6 +17,7 @@ ACTIONS = {
     "operation_running": "Use the supported client status or wait operation and returned identity if available; otherwise report the pending state. Do not duplicate the operation.",
     "port_occupied": "Identify the existing listener and its ownership using authorized read-only operations. Do not kill it, change ports, or restart services without authorization.",
     "tool_unavailable": "Consult the current declared tool catalog or advertised discovery operation for a supported alternative. Never infer availability from examples or fabricate names.",
+    "policy_rejection": "The client rejected the command under its execution policy. A CreateProcess rejection means that command did not start; earlier JavaScript statements or other parallel calls may already have run. This is not a PowerShell syntax or Windows ACL error. Full filesystem access does not disable command policy. Use only the client\'s normal approval path when offered. If approvals are unavailable, report the blocked action and ask the user to review the effective client approval policy and applicable rules; never retry by changing shell, flags, aliases, wrapper, or execution tool to evade the rejection. Do not claim success.",
     "permission_denied": "Respect the permission and sandbox boundary. Use only the normal client approval mechanism if appropriate and available; otherwise report the blocker. Do not switch tools or paths to bypass the denial.",
     "subagent_failed": "Use the returned agent identity and status to diagnose the cause. Inspect confirmed work and resume or follow up with the same agent if supported; do not duplicate work or repeatedly spawn replacements.",
     "unknown_failure": "Inspect the actual failure and confirmed effects before choosing the next action. Never assume success or retry the same failed operation unchanged.",
@@ -24,7 +25,10 @@ ACTIONS = {
 
 # Only examine these patterns in failure evidence or recognized host envelopes,
 # not arbitrary successful stdout, user input, or historical file contents.
+POLICY_MARKER = r"\b(?:blocked by policy|approval required by policy|(?:command|execution) (?:was )?(?:blocked|rejected|forbidden) by (?:the )?(?:execution |command )?policy)\b"
+POLICY_HOST_ERROR = re.compile(r"\A(?:(?:Error|Script error):\s*)*(?:exec_command failed:\s*|CreateProcess\b|Rejected\(|rejected:\s*|blocked by policy\b|approval required by policy\b|(?:command|execution) (?:was )?(?:blocked|rejected|forbidden) by )", re.I)
 PATTERNS = tuple((kind, re.compile(pattern, re.I)) for kind, pattern in (
+    ("policy_rejection", POLICY_MARKER),
     ("permission_denied", r"\b(?:permission denied|access (?:is )?denied|permissionerror|eacces|eperm|sandbox(?:ed)? (?:denied|violation)|(?:approval|permission) (?:was )?(?:denied|rejected)|not authorized|unauthorized|forbidden|user rejected)\b"),
     ("port_occupied", r"\b(?:eaddrinuse|address already in use|port (?:\d+ )?(?:is )?already (?:in use|occupied)|only one usage of each socket address)\b"),
     ("patch_failure", r"\b(?:apply_patch|apply patch|patch)\b[^\n]{0,180}\b(?:failed|failure|invalid|escaping|escape|truncated|expected|requires|does not apply)\b|\b(?:failed to (?:apply|parse) (?:the )?patch|invalid patch|patch does not apply|expected \*\*\* (?:begin|end) patch)\b|--codex-run-as-apply-patch"),
@@ -40,6 +44,8 @@ CODES.update(invalid_params="invalid_arguments", invalid_tool_arguments="invalid
              max_output_tokens="output_limit", output_limit_reached="output_limit",
              output_truncated="output_limit", eaddrinuse="port_occupied", address_in_use="port_occupied",
              unknown_tool="tool_unavailable", tool_not_found="tool_unavailable",
+             policy_denied="policy_rejection", blocked_by_policy="policy_rejection",
+             command_policy_denied="policy_rejection", command_policy_rejected="policy_rejection",
              access_denied="permission_denied", sandbox_denied="permission_denied",
              eacces="permission_denied", eperm="permission_denied", agent_failed="subagent_failed")
 
@@ -198,13 +204,16 @@ def classify_result(message, name):
     if explicit_success:
         return None
     # Client RespondToModel errors may have no explicit failure metadata.
+    # Match the actual host envelope, not a successful shell/JS stdout excerpt.
+    if name in SHELL | CODE and POLICY_HOST_ERROR.match(text) and re.search(POLICY_MARKER, text, re.I):
+        return "policy_rejection"
     if name in KNOWN and HOST_ERROR.match(text):
         return failure(text, name)
     return None
 
 
-def recovery_guidance(messages, registry):
-    """Append ephemeral, bounded advice only for the latest matched tool turn."""
+def recovery_guidance(messages, registry, *, categories=None):
+    """Append ephemeral advice; optionally collect sanitized categories for telemetry."""
     if os.getenv("QE_CODEX_ERROR_RECOVERY", "1") == "0":
         return None
     recent = messages[-MAX_HISTORY:]
@@ -235,6 +244,8 @@ def recovery_guidance(messages, registry):
         category = classify_result(message, name)
         if category is None:
             continue
+        if categories is not None:
+            categories.add(category)
         position = message.get("_qe_codex_result_position")
         label = ("Parallel result " + str(position) + ": "
                  if type(position) is int and 1 <= position <= 1000 else "")
