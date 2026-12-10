@@ -39,6 +39,7 @@ COUNTERS = (
     "native_patch_available_requests", "native_patch_alias_requests",
     "native_patch_calls", "first_attempt_patch_calls", "bridge_calls", "invalid_tool_attempts", "unknown_tool_attempts", "tool_retries",
     "retried_tool_turns", "recovered_tool_turns", "stream_failures", "failed_responses",
+    "policy_rejection_guidance_requests",
     "nonterminal_response_attempts", "nonterminal_response_retries",
     "generic_terminal_rejected", "generic_commentary_suppressed", "generic_commentary_chars",
     "generic_replay_omitted", "generic_replay_chars", "generic_summary_suppressed",
