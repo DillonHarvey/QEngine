@@ -32,6 +32,7 @@ jobs:
       - run: python tests/custom/codex_benchmark_workload.py --help
       - run: python tests/custom/codex_benchmark_cli.py --help
       - run: python tests/custom/test_codex_models.py -v
+      - run: python tests/custom/test_codex_searxng.py -v
       - run: python tests/custom/test_codex_tool_protocol.py -v
       - run: python tests/custom/test_codex_completion.py -v
       - run: python tests/custom/test_codex_commentary.py -v

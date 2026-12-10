@@ -43,6 +43,7 @@ CASES = (
     Case("guard", "cpu", "test_codex_guard.py", ("-v",)),
     Case("repetition", "cpu", "test_codex_repetition.py", ("-v",)),
     Case("reasoning", "cpu", "test_codex_reasoning.py", ("-v",)),
+    Case("searxng", "cpu", "test_codex_searxng.py", ("-v",), "Local JSON search and MCP profile/stdio"),
     Case("models-profile", "cpu", "test_codex_models.py", ("-v",), "Catalog, routing, profiles and effort"),
     Case("native-tool-protocol", "cpu", "test_codex_native_protocol.py", ("-v",), "Code Mode, patches, discovery and wait"),
     Case("tool-protocol", "cpu", "test_codex_tool_protocol.py", ("-v",)),

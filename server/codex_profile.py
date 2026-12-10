@@ -91,6 +91,33 @@ def atomic_text(path, text, backup=False):
             os.unlink(tmp)
 
 
+
+def configure_web_search(profile, base):
+    """Register a host-owned, local search tool without changing global MCP settings."""
+    from codex_searxng import DEFAULT_URL, local_base as searxng_base
+
+    name = "qengine_searxng"
+    servers = profile.get("mcp_servers", {})
+    configured = os.environ.get("QE_SEARXNG_URL")
+    # Keep disposable/ephemeral test profiles isolated unless explicitly requested.
+    if urllib.parse.urlsplit(base).port != 8080 and not configured and name not in servers:
+        return
+    endpoint = searxng_base(configured or DEFAULT_URL)
+    if "mcp_servers" not in profile:
+        profile["mcp_servers"] = tomlkit.table()
+    servers = profile["mcp_servers"]
+    if name not in servers:
+        servers[name] = tomlkit.table()
+    entry = servers[name]
+    script = Path(__file__).resolve().with_name("codex_searxng.py")
+    entry["command"] = sys.executable
+    entry["args"] = [str(script), "--base-url", endpoint]
+    if "enabled" not in entry:
+        entry["enabled"] = True
+    if "tool_timeout_sec" not in entry:
+        entry["tool_timeout_sec"] = 30
+
+
 def install_profile(catalog, home, base=DEFAULT_BASE):
     base = local_base(base)
     models = checked_models(catalog)
@@ -183,6 +210,7 @@ def install_profile(catalog, home, base=DEFAULT_BASE):
     if "stream_idle_timeout_ms" not in provider:
         provider["stream_idle_timeout_ms"] = 900000
 
+    configure_web_search(profile, base)
     profile_text = tomlkit.dumps(profile)
     tomlkit.parse(profile_text)
     atomic_text(catalog_path, json.dumps({"models": models}, ensure_ascii=False, indent=2) + "\n", backup=True)

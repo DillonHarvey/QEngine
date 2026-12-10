@@ -72,6 +72,7 @@ python tests/custom/test_persistent_cache.py -v TokenTests.test_budget_and_integ
 | --- | --- |
 | Responses adapter, history, exact replay, streaming and compaction | adapter, completion, real-cli-fixture |
 | Model catalog, profile, model routing, reasoning effort and output budgets | models-profile, reasoning, diagnostics, guard |
+| Local SearXNG JSON search, bounded results, tool errors, MCP stdio and named profile | searxng |
 | Tool declarations, argument validation, namespace/call IDs, native JavaScript, MCP discovery, patches, wait/replay | tool-protocol, native-tool-protocol, qwen-envelope, qwen-mask, patch-acceptance-fixture |
 | Recovery, retry limits, repetition, loops and completion phases (including pre-execution command-policy denials, nested Code Mode errors, and successful output false positives) | error-recovery, repetition, guard, completion |
 | Reasoning summaries and asynchronous summary scheduling | summaries, adapter, completion |

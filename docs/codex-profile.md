@@ -24,7 +24,52 @@ python server/codex_profile.py
 codex --profile qwen
 ```
 
-Use `/model` in Codex to choose the base model and then its reasoning level. Refreshing an old profile with a selected fixed alias migrates it to the base slug while preserving its effective reasoning level in normal and plan mode. Restart Codex after a checkpoint or context change. The helper reads the live catalog, writes `qwen.models.json` and `qwen.config.toml` in CODEX_HOME (default ~/.codex), and sets reasoning xhigh when available, automatic summaries, actual context, and a conservative auto-compaction threshold (80 percent of the context). It leaves unrelated settings intact, backs up changed configuration files, and migrates only the obsolete inline qwen profile. It does not change credentials, sandbox, or approval policy. Hosted web search remains disabled. Native Responses WebSockets are preferred when the live server advertises support; HTTP/SSE remains available. Set `QE_CODEX_WEBSOCKETS=0` before starting the server and refreshing the profile to force HTTP. Independent replica routers advertise WebSockets when all responding worker catalogs support them. A connection remains on its selected worker; HTTP/SSE stays available. A fresh Codex installation must support named profile files (0.134 or newer).
+Use `/model` in Codex to choose the base model and then its reasoning level. Refreshing an old profile with a selected fixed alias migrates it to the base slug while preserving its effective reasoning level in normal and plan mode. Restart Codex after a checkpoint or context change. The helper reads the live catalog, writes `qwen.models.json` and `qwen.config.toml` in CODEX_HOME (default ~/.codex), and sets reasoning xhigh when available, automatic summaries, actual context, and a conservative auto-compaction threshold (80 percent of the context). It leaves unrelated settings intact, backs up changed configuration files, and migrates only the obsolete inline qwen profile. It does not change credentials, sandbox, or approval policy. OpenAI-hosted web search remains disabled; local live search is provided by the QEngine SearXNG MCP server (see below). Native Responses WebSockets are preferred when the live server advertises support; HTTP/SSE remains available. Set `QE_CODEX_WEBSOCKETS=0` before starting the server and refreshing the profile to force HTTP. Independent replica routers advertise WebSockets when all responding worker catalogs support them. A connection remains on its selected worker; HTTP/SSE stays available. A fresh Codex installation must support named profile files (0.134 or newer).
+
+### Local web search (SearXNG)
+
+The standard local QEngine profile (port 8080) registers the read-only
+`qengine_searxng` MCP server automatically, using the same Python interpreter
+and a bundled stdio adapter. Codex discovers the `web_search` tool through its
+normal tool discovery and Code Mode execution; it is not an OpenAI-hosted
+Responses tool. Direct mode can use the same MCP function. Search requests go
+to `http://127.0.0.1:8888/search` by default. No API key or extra Python package
+is required. The adapter runs on the Codex client machine, which must be able
+to reach the local SearXNG instance (a LAN client needs its own local instance
+or an explicitly configured local tunnel). SearXNG forwards queries to its
+configured search engines; never send secrets in search queries.
+
+Enable JSON responses in the existing SearXNG `settings.yml` search section:
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+Restart SearXNG after editing its configuration. On Windows, check it and refresh
+the Qwen profile after starting QEngine:
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:8888/search?q=QEngine&format=json' | Select-Object -ExpandProperty results | Select-Object -First 3 title,url
+python server/codex_profile.py
+codex --profile qwen
+```
+
+Ask Codex to use the SearXNG web search tool and cite its result URLs. In the
+profile, `web_search = "disabled"` intentionally disables only the incompatible
+OpenAI-hosted search, not this MCP tool. `codex --profile qwen mcp list` lists the
+configured MCP servers. Set `QE_SEARXNG_URL` before profile refresh to use a
+different local HTTP origin, e.g. port 9999. Set `enabled = false` under
+`[mcp_servers.qengine_searxng]` in the named profile to disable it; refresh
+preserves that choice. No global MCP configuration or permissions are changed.
+Search supports optional result limits and day/month/year freshness filters;
+it returns bounded snippets and links, not full-page browsing. Failed HTTP
+requests are returned as explicit MCP tool errors, never invented results.
+Run `python tests/custom/run.py --case searxng` (or
+`python tests/custom/test_codex_searxng.py -v`) for offline regression tests.
+A live SearXNG and Codex model smoke test is still required.
 
 ### Configuration warning migration
 

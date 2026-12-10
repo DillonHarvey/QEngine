@@ -8,6 +8,10 @@ At the starting commit, the adapter preferred its model-only shell alias, valida
 
 Resume on the codex branch. Check the branch history and working tree before continuing. Keep the configured model, context size, client permissions, and cache directory when comparing warm requests. Measure identical cold/warm inputs separately from replay of a named response.
 
+## Local SearXNG search
+
+The standard Qwen profile now registers a local read-only MCP web-search tool at `http://127.0.0.1:8888`, with an operator-configurable loopback origin. Codex owns tool discovery, execution and permissions, and hosted Responses search remains disabled. The stdio adapter requests JSON, returns bounded ranked links and snippets, rejects redirects and invalid arguments, and reports service failures explicitly. Added offline HTTP/stdio/profile regression coverage and registered it in the custom runner and CPU workflow. Live SearXNG, installed Codex and Qwen inference have not been verified on the user's machine. See [profile instructions](docs/codex-profile.md#local-web-search-searxng).
+
 ## Delivered behavior
 
 The Qwen4 checkpoint template receives Code Mode guidance in the declared execution tool description. The Qwen Responses path accepts the familiar function envelope and preserves raw freeform input. The request registry maps model aliases back to declared tools, namespaces and wire identities. The adapter validates the complete batch before exposing tool items. Invalid generation receives a bounded, request-local correction. A declared nested shell signature, valid arguments and an allowed destination are required for compatibility translation. Codex continues to run JavaScript, discover tools, schedule cells and agents, and enforce its own permissions.
