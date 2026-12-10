@@ -8,6 +8,17 @@ At the starting commit, the adapter preferred its model-only shell alias, valida
 
 Resume on the codex branch. Check the branch history and working tree before continuing. Keep the configured model, context size, client permissions, and cache directory when comparing warm requests. Measure identical cold/warm inputs separately from replay of a named response.
 
+## Per-request live KV placement
+
+Requests & queue now shows green VRAM and orange RAM labels, both when occupied
+rows straddle the tier boundary. Counts use the native slot offset and occupied
+position from the same scheduler snapshot as request ownership, not total prompt
+length, reserved space, or configured mode. Parked, paused, queued, ended and
+unreported placements do not claim a live tier. The labels refresh with
+telemetry and expose exact token counts on hover. Added CPU ownership and
+dashboard regressions; dashboard smoke: 77 assertions passed. Python fixture and live
+GPU/dashboard verification remain pending.
+
 ## Adaptive behavioral reasoning profiles
 
 Added distinct default-on none/low/medium/high/xhigh/max render-only guidance

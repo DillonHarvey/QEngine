@@ -170,9 +170,31 @@ class Metrics:
                 j["t_d"] = now if j["state"] == "decode" else j.get("t_d")
         self.save()
 
-    def engine_snapshot(self, info):
+    def engine_snapshot(self, info, live_slots=None):
+        """Publish slot ownership and occupied KV tiers together, never infer from prompt size."""
         with self.lock:
             self.engine = info
+            if live_slots is None:
+                return
+            slots = info.get("slots") or []
+            tiers = info.get("kv_tiers") or {}
+            boundary = tiers.get("vram_tokens")
+            for key, job in self.jobs.items():
+                job.pop("kv_vram_tokens", None)
+                job.pop("kv_ram_tokens", None)
+                index = live_slots.get(key, -1) if job["state"] in ("prefill", "decode") else -1
+                job["slot"] = index
+                if not (isinstance(boundary, int) and boundary >= 0 and 0 <= index < len(slots)):
+                    continue
+                slot = slots[index]
+                off, pos, cap = (slot.get(k) for k in ("off", "pos", "cap"))
+                if (not slot.get("active") or slot.get("paused") or
+                        not all(isinstance(v, int) for v in (off, pos, cap)) or
+                        off < 0 or not 0 < pos <= cap):
+                    continue
+                vram = max(0, min(pos, boundary - off))
+                job["kv_vram_tokens"] = vram
+                job["kv_ram_tokens"] = pos - vram
 
     # ------------------------------------------------------------ background: NVML + buckets
     def _loop(self):

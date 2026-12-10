@@ -62,6 +62,7 @@ jobs:
         with:
           node-version: '22'
       - run: node tests/custom/test_dashboard.js
+      - run: python tests/custom/test_request_kv_placement.py -v
       - run: python tests/custom/test_gpu_identity.py -v
       - run: python tests/custom/test_gpu_telemetry.py -v
       - run: python tests/custom/test_cache_routing.py -v

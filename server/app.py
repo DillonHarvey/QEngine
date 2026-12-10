@@ -2617,7 +2617,11 @@ class Generator:
                     pass
             if not active or time.time() - last_snap > 0.5:  # monitoring: KV pool / archives
                 try:
-                    self.metrics.engine_snapshot(e.pool_info())
+                    # Pair request ownership and KV placement in the same scheduler snapshot.
+                    # Parked requests have no live slot, even if their old slot is reused.
+                    live_slots = {id(j): j.slot for j in active + prefills
+                                  if j.slot >= 0 and not j.finished}
+                    self.metrics.engine_snapshot(e.pool_info(), live_slots)
                 except Exception:
                     pass
                 last_snap = time.time()

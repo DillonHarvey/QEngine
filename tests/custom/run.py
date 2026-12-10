@@ -68,6 +68,7 @@ CASES = (
     Case("gpu-telemetry", "cpu", "test_gpu_telemetry.py", ("-v",), "Mocked PCIe and memory temperature"),
     Case("gpu-comparison-fixture", "cpu", "test_live_gpu_telemetry.py", ("-v",), "Independent physical telemetry comparator fixtures"),
     Case("dashboard", "cpu", "test_dashboard.js", kind="node"),
+    Case("request-kv-placement", "cpu", "test_request_kv_placement.py", ("-v",), "Live request ownership and KV tiers"),
     Case("parser", "cpu", "test_integration_parser_chunks.py"),
     Case("turn-key", "cpu", "test_integration_turn_key.py"),
     Case("scheduler", "cpu", "test_integration_sched.py"),

@@ -24,6 +24,7 @@ python tests/custom/run.py reasoning
 python tests/custom/run.py warmup
 python tests/custom/run.py gpu-telemetry
 python tests/custom/run.py hybrid-kv
+python tests/custom/run.py request-kv-placement dashboard
 ```
 
 To install the CPU test dependencies in a dedicated Python environment, use
