@@ -80,6 +80,40 @@ class PolicyTests(unittest.TestCase):
         p.publish(13, 0, 0, 0, 0)
         self.assertIsNone(p.last_yield)
 
+    def test_service_debt_is_bounded_decays_and_never_invents_identity(self):
+        p = SchedulingPolicy("adaptive")
+        p.record_prefill(1000, 0.2)
+        p.charge_batch([1, None], 1.0, 10.0)
+        self.assertAlmostEqual(p.debt(1, 10), 0.5)
+        self.assertEqual(p.debt(None, 10), 0)
+        self.assertGreater(p.cost(10, 0, 0, 100, 1, 10), p.cost(10, 0, 0, 100, 2, 10))
+        self.assertLess(p.debt(1, 100), 0.001)
+        p.charge(1, 60, 11)
+        self.assertEqual(p.debt(1, 11), 2)
+        for owner in range(2, 1100):
+            p.charge(owner, 1, 12)
+        self.assertEqual(len(p.service), 1024)
+        self.assertEqual(p.debt(1, 12), 0)
+        p.publish(13, 0, 0, 0, 0)
+        self.assertNotIn("service", p.snapshot())
+
+    def test_disk_retry_metrics_and_chunk_hysteresis(self):
+        p = SchedulingPolicy("adaptive")
+        p.record_refusal(True)
+        p.record_refusal(False)
+        p.record_disk_wait(0.75)
+        p.publish(1, 0, 0, 0, 0)
+        self.assertEqual(p.snapshot()["disk_refusals"], 1)
+        self.assertEqual(p.snapshot()["native_refusals"], 2)
+        self.assertEqual(p.snapshot()["disk_retry_wait_p95_ms"], 750)
+        for _ in range(8):
+            p.record_prefill(4096, 0.4)
+        self.assertEqual(p.prefill_budget(4096, 512, True, True, False, 2), 2048)
+        for _ in range(8):
+            p.record_prefill(2048, 0.05)
+        self.assertEqual(p.prefill_budget(4096, 512, True, True, False, 2.5), 2048)
+        self.assertEqual(p.prefill_budget(4096, 512, True, True, False, 3.1), 4096)
+
     def test_disabled_telemetry_and_invalid_mode(self):
         p = SchedulingPolicy("legacy", False)
         p.record_prefill(10, 0.1)

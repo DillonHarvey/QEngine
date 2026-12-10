@@ -3,7 +3,7 @@
 The engine remains the authority on fit, ownership, cache identity and resumption.
 Timing samples are host-visible call durations, not GPU kernel or PCIe timings.
 """
-from collections import deque
+from collections import OrderedDict, deque
 import math
 import os
 import threading
@@ -46,6 +46,8 @@ class SchedulingPolicy:
         self.decode = deque(maxlen=256)
         self.start = deque(maxlen=256)
         self.gaps = deque(maxlen=256)
+        self.disk_wait = deque(maxlen=256)
+        self.service = OrderedDict()
         self.last_yield = None
         self.last_adjust = None
         self.last_pause = None
@@ -53,11 +55,14 @@ class SchedulingPolicy:
         self.last_batch = None
         self.last_budget = None
         self.last_share = None
+        self.chunk_reduced = False
+        self.chunk_changed = None
         self.blocked = None
         self.total = dict(prefill_calls=0, prefill_rows=0, prefill_s=0.0,
                           decode_calls=0, decode_slots=0, decode_tokens=0, decode_s=0.0,
                           start_calls=0, start_s=0.0, zero_yield_calls=0,
-                          cap_reductions=0, cap_increases=0, aged_bypasses=0)
+                          cap_reductions=0, cap_increases=0, aged_bypasses=0,
+                          native_refusals=0, disk_refusals=0, disk_retry_wait_s=0.0)
         self._lock = threading.Lock()
         self._published = {"policy": mode, "telemetry": telemetry}
 
@@ -107,7 +112,41 @@ class SchedulingPolicy:
         else:
             self.total["zero_yield_calls"] += 1
 
-    def cost(self, remaining, cached, age, aging):
+    def debt(self, owner, now):
+        if owner is None or now is None or owner not in self.service:
+            return 0.0
+        seconds, previous = self.service[owner]
+        return seconds * math.exp(-max(0.0, now - previous) / 10.0)
+
+    def charge(self, owner, seconds, now):
+        if not self.enabled or owner is None or not _positive(seconds):
+            return
+        self.service[owner] = (min(2.0, self.debt(owner, now) + seconds), now)
+        self.service.move_to_end(owner)
+        while len(self.service) > 1024:
+            self.service.popitem(last=False)
+
+    def charge_batch(self, owners, seconds, now):
+        # Each participating request receives an equal share of host call time.
+        # Unknown owners still consume a share, but cannot accumulate debt.
+        if self.enabled and owners and _positive(seconds):
+            share = seconds / len(owners)
+            for owner in owners:
+                self.charge(owner, share, now)
+
+    def record_refusal(self, disk=False):
+        if self.observe:
+            self.total["native_refusals"] += 1
+            self.total["disk_refusals"] += int(disk)
+
+    def record_disk_wait(self, seconds):
+        # Time from first native DISK refusal until admission, including queue
+        # delay/backoff. This is not a measured disk transfer duration.
+        if self.observe and _positive(seconds):
+            self.disk_wait.append(seconds)
+            self.total["disk_retry_wait_s"] += seconds
+
+    def cost(self, remaining, cached, age, aging, owner=None, now=None):
         """Estimated work in row-equivalents, compatible with legacy ageing.
 
         Start time includes setup/possible restore; tier is unknown before native
@@ -115,8 +154,10 @@ class SchedulingPolicy:
         If no comparable observation exists, preserve legacy ranking.
         """
         extra = self.start_cost.get(self.bucket(cached)) if cached is not None else None
-        if self.enabled and extra is not None and _positive(self.rate):
-            remaining += extra * self.rate
+        if self.enabled and _positive(self.rate):
+            if extra is not None:
+                remaining += extra * self.rate
+            remaining += self.debt(owner, now) * self.rate
         return remaining - max(0.0, age) * aging
 
     def update_capacity(self, now, active, queued, pause_count=None, paused=None):
@@ -151,7 +192,7 @@ class SchedulingPolicy:
         self.blocked = "adaptive capacity"
         return False
 
-    def prefill_budget(self, budget, alignment, busy, auto, pass_bound):
+    def prefill_budget(self, budget, alignment, busy, auto, pass_bound, now=None):
         """Shrink only automatic compute-bound chunks, to an aligned safe size.
 
         A pass-bound engine gains nothing from shorter PCIe expert-copy passes.
@@ -161,7 +202,13 @@ class SchedulingPolicy:
         if (self.enabled and busy and auto and not pass_bound and alignment > 0
                 and budget >= 2 * alignment and len(self.prefill) >= 8):
             recent = list(self.prefill)[-8:]
-            if sum(recent) / len(recent) > 0.25:
+            avg = sum(recent) / len(recent)
+            if now is None or self.chunk_changed is None or now - self.chunk_changed >= 1.0:
+                reduced = avg > (0.125 if self.chunk_reduced else 0.25)
+                if reduced != self.chunk_reduced:
+                    self.chunk_reduced = reduced
+                    self.chunk_changed = now
+            if self.chunk_reduced:
                 selected = max(alignment, (budget // 2 // alignment) * alignment)
         self.last_budget = selected
         return selected
@@ -196,6 +243,7 @@ class SchedulingPolicy:
                           prefill_rows_s=round(self.rate, 2) if self.rate is not None else None,
                           prefill_call_p95_ms=_p95(self.prefill), decode_call_p95_ms=_p95(self.decode),
                           start_call_p95_ms=_p95(self.start), decode_yield_gap_p95_ms=_p95(self.gaps),
+                          disk_retry_wait_p95_ms=_p95(self.disk_wait),
                           last_decode_slots=self.last_batch, last_prefill_budget=self.last_budget,
                           last_decode_share=self.last_share)
         with self._lock:
