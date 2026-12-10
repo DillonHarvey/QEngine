@@ -29,7 +29,11 @@ class RunnerTests(unittest.TestCase):
     def test_skip_and_failure_never_pass(self):
         for code, out, expected in ((0, "OK", "PASS"), (1, "OK", "FAIL"),
                                      (77, "", "SKIP"), (0, "OK (skipped=1)", "PARTIAL"),
-                                     (0, "SKIP native test", "PARTIAL"), (0, "***Skipped", "PARTIAL")):
+                                     (0, "SKIP native test", "PARTIAL"), (0, "***Skipped", "PARTIAL"),
+                                     (0, "part 2 skipped: no tokenizer", "PARTIAL"),
+                                     (0, "ok, parts 2 and 4 SKIPPED (no tokenizer)", "PARTIAL"),
+                                     (1, "part 2 skipped: no tokenizer", "FAIL"),
+                                     (0, "OK (skipped=0)", "PASS")):
             self.assertEqual(run.classify(code, out), expected)
 
     def test_native_exact_selection(self):

@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 from codex_cache_identity import prompt_cache_signature
@@ -103,6 +105,41 @@ class ResponseTests(unittest.TestCase):
                 self.assertIsNone(store.get("new"))
             finally:
                 store.close()
+
+    def test_same_tick_replacement_and_backward_clock_after_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            with closing(ResponseStore(d, "model", limit=2)) as store:
+                with patch("codex_response_store.time.time_ns", return_value=100):
+                    for rid in ("old", "middle", "new"):
+                        store.put(rid, [], {"id": rid})
+                    self.assertIsNone(store.get("old"))
+                    self.assertIsNotNone(store.get("middle"))
+                    self.assertIsNotNone(store.get("new"))
+                    store.put("middle", [], {"id": "middle", "updated": True})
+                    store.put("latest", [], {"id": "latest"})
+                self.assertIsNone(store.get("new"))
+                self.assertTrue(store.get("middle")[1]["updated"])
+                self.assertIsNotNone(store.get("latest"))
+            with closing(ResponseStore(d, "model", limit=2)) as store:
+                with patch("codex_response_store.time.time_ns", return_value=50):
+                    store.put("after_restart", [], {"id": "after_restart"})
+                self.assertIsNone(store.get("middle"))
+                self.assertIsNotNone(store.get("latest"))
+                self.assertIsNotNone(store.get("after_restart"))
+
+    def test_existing_tied_rows_are_evicted_in_write_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            with closing(ResponseStore(d, "model", limit=2)) as store:
+                # Simulate a database written by an earlier release.
+                with store.db:
+                    for rid in ("old", "middle"):
+                        store.db.execute("INSERT INTO responses VALUES (?,?,?,?)",
+                                         (rid, store.namespace, b'[[],{},{}]', 100))
+                with patch("codex_response_store.time.time_ns", return_value=100):
+                    store.put("new", [], {"id": "new"})
+                self.assertIsNone(store.get("old"))
+                self.assertIsNotNone(store.get("middle"))
+                self.assertIsNotNone(store.get("new"))
 
 
 class TokenTests(unittest.TestCase):

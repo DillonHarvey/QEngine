@@ -309,3 +309,27 @@ The GPU cards now use NVML names plus exact PCI subsystem identities, optional m
 ## Custom test suite isolation
 
 Baseline: upstream QEngine 2.1.0 `7793da12c335501fa09e994e13cc9b9363d68810`; integration input `51f441d2b3c7f2d9a46342fc4a456cbd5af789bc`. Restore all 118 original test files byte-for-byte, move 46 custom-only files and seven modified original-test variants into `tests/custom/`. Keep prior regression assertions and fixtures. New independent persistent-store and cache-identity cases, physical GPU telemetry comparator and comparator fixtures, self-tested sequential runner and standalone C++20 test build are registered in `tests/custom/run.py`. Earlier historical commands in this log refer to their former locations; current commands are in `tests/custom/README.md`. Native identity changes on rebuild because root CMakeLists.txt is part of the existing compatibility fingerprint. No production inference logic changed. Real-client, native-build and GPU acceptance remain unverified for this revision until actually run; do not infer them from the structural Git-tree audit.
+
+## 2026-12-10 — Local Windows CPU suite follow-up
+
+The supplied `cpu.json` from the custom suite at `7d203c1` reported 35 PASS
+and two FAIL across 37 groups in 24.735 seconds of summed group time.
+The parser reported PASS despite skipping its two checkpoint-tokenizer
+sections, so the corrected interpretation is 34 PASS, one PARTIAL and two
+FAIL. Both failures assert that a previous response must have been evicted.
+The adapter also raised WinError 32 while cleaning up its still-open temporary
+SQLite database after the failed assertion. No missing dependency errors
+remain in this report.
+
+The production response store now assigns a strictly increasing logical write
+timestamp inside the insert transaction (including across restart and wall
+clock rollback) and uses rowid as a secondary sort key for legacy tied rows.
+The schema, budget, entry limit, payload format and model namespace are
+unchanged. The adapter eviction fixture closes its database on assertion
+failure. Add deterministic tests for equal clock ticks, replacement, restart
+with a backwards clock and old tied rows, and runner fixtures for parser
+partial-result classification. Isolated SQLite reproductions confirmed the
+old ordering bug and passed the revised SQL in four scenarios; the revised
+parser skip pattern matched the supplied output. Full repository and Windows
+test execution after this patch remains pending. Keep native, host and
+live GPU validation separate.

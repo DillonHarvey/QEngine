@@ -112,7 +112,11 @@ INDEX = {case.name: case for case in CASES}
 REPORT_SCRIPTS = {"codex_phase1_acceptance.py", "codex_p0_model_probe.py", "codex_live_regression.py",
                   "codex_live_acceptance.py", "codex_live_websocket.py", "codex_benchmark_workload.py",
                   "codex_benchmark_cli.py", "live_gpu_telemetry.py"}
-SKIPPED = re.compile(r"(?im)(?:^\s*SKIP(?:PED)?\b|^\s*OK\s*\([^)]*skipped=[1-9]\d*|^\s*\d+% tests passed.*\b[1-9]\d* tests? skipped|\*\*\*Skipped)")
+SKIPPED = re.compile(
+    r"(?im)(?:^\s*SKIP(?:PED)?\b|^\s*OK\s*\([^)]*skipped=[1-9]\d*"
+    r"|^\s*\d+% tests passed.*\b[1-9]\d* tests? skipped|\*\*\*Skipped"
+    r"|^\s*part\s+\d+\s+skipped\b|^\s*ok,\s*parts?\s+[^\r\n]*\bskipped\b)"
+)
 
 
 def commands(case, build_dir, config, extra=()):

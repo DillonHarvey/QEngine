@@ -33,8 +33,18 @@ class ResponseStore:
             if len(payload) > self.budget:
                 return
             with self.db:
-                self.db.execute("INSERT OR REPLACE INTO responses VALUES (?,?,?,?)", (rid, self.namespace, payload, time.time_ns()))
-                rows = self.db.execute("SELECT id,length(payload) FROM responses ORDER BY touched DESC").fetchall()
+                # Use a logical write timestamp within the insert transaction.
+                # Windows clocks can return identical values for adjacent writes;
+                # wall clocks can also move backwards. Existing tied rows retain
+                # their insertion order via the rowid tiebreaker.
+                self.db.execute(
+                    "INSERT OR REPLACE INTO responses "
+                    "SELECT ?,?,?,MAX(?,COALESCE(MAX(touched),0)+1) FROM responses",
+                    (rid, self.namespace, payload, time.time_ns()),
+                )
+                rows = self.db.execute(
+                    "SELECT id,length(payload) FROM responses ORDER BY touched DESC,rowid DESC"
+                ).fetchall()
                 used = 0
                 for i, (key, size) in enumerate(rows):
                     used += size

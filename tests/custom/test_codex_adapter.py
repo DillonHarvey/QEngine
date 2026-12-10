@@ -1,4 +1,5 @@
 """CPU-only Codex adapter regression tests."""
+from contextlib import closing
 import json
 import os
 import sys
@@ -58,12 +59,11 @@ class CodexTests(unittest.TestCase):
 
     def test_response_eviction(self):
         with tempfile.TemporaryDirectory() as d:
-            s = ResponseStore(d, "model", limit=1)
-            s.put("resp_1", [], {"id": "resp_1"})
-            s.put("resp_2", [], {"id": "resp_2"})
-            self.assertIsNone(s.get("resp_1"))
-            self.assertIsNotNone(s.get("resp_2"))
-            s.close()
+            with closing(ResponseStore(d, "model", limit=1)) as s:
+                s.put("resp_1", [], {"id": "resp_1"})
+                s.put("resp_2", [], {"id": "resp_2"})
+                self.assertIsNone(s.get("resp_1"))
+                self.assertIsNotNone(s.get("resp_2"))
 
     def test_custom_multiline(self):
         patch = "*** Begin Patch\n*** End Patch"

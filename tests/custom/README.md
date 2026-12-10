@@ -132,7 +132,12 @@ python tests/custom/run.py host-full-access-patch --allow-full-access -- --host-
 ```
 
 For actual checkpoint grammar/token counts, set `QE_CODEX_TEST_TOKENIZER` and
-`QE_MODEL` as documented in the tokenizer workflow. The token audit uses
+`QE_MODEL` as documented in the tokenizer workflow. The CPU parser case also
+runs two tokenizer-dependent sections when `QE_MODEL/tokenizer.json` exists.
+Use the pinned RedHatAI/Qwen3.8-27B-INT4 tokenizer from
+`.github/workflows/codex-tokenizer-regressions.yml` for parity with CI; a
+missing tokenizer now makes the parser group PARTIAL, not PASS. Only the
+tokenizer is needed for those parser sections. The token audit uses
 `prompt-token-audit -- compare <baseline checkout> <model directory> <requests JSON>`.
 See [release validation](../../docs/codex-upstream-2.1.0-validation.md),
 [Code Mode acceptance](../../docs/codex-code-mode-acceptance.md) and
