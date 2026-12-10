@@ -380,3 +380,31 @@ All native patch byte-verification, permission restrictions and explicit
 full-access opt-in remain intact. The new test infrastructure changes
 require a local rerun; do not mark patch acceptance complete until actual
 host file edits and receipts pass. No production server code changed.
+
+## 2026-12-10 — Local live regression follow-up
+
+User-supplied reports: independent-session KV reuse passed (5,706 of 5,707
+identical prompt tokens reused; 21,944 of 21,961 reused with shared leading
+instructions and unchanged new-session context size). Warm phase passed;
+reported restart restore returned 322/323 and 21,944/21,961 cached tokens,
+but the short prompt returned 0/306 and the fourth case did not execute.
+No independently recorded restart instance IDs or storage-tier provenance
+are available. Short-prompt persistence remains open.
+
+Windows Codex 0.175.0 restricted HTTP and WS native patches failed preflight
+filesystem access; the explicit scripted full-access HTTP fixture passed
+exact target/payload/unrelated file verification, including 38,420-byte
+wire payload and replay. No permission policy changed.
+
+After earlier idle preflight blocks, supplied diagnostics showed zero active
+requests/compactions/warmups. The live commentary test passed tool continuation,
+final answer and legacy replay; live DFlash on, grammar off, concurrency 1,
+one trial passed all 9 cases. The generation-only native patch simple probe
+(effort none) emitted one first-attempt native patch, 64 output tokens,
+zero bridges/retries/transport failures, but failed exact canonical content.
+The actual patch was not captured, so semantic correctness and failure cause
+are unknown. Add opt-in bounded raw patch comparison and default structural
+diagnostics to the test report, preserve the strict gate, and classify readiness
+prerequisites as BLOCKED. No production inference changes. New fixture checks
+and live probe reruns remain required. Historical reports do not establish
+acceptance of every change in the current head.

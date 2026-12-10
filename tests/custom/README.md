@@ -180,3 +180,21 @@ against an idle, restarted server for actual checkpoint output, validated
 read-only fixture calls, and a seeded old-commentary replay. No shell or
 workspace modifications are performed. A live report is distinct from CPU
 verification.
+
+### Live patch generation diagnosis
+
+`live-model-probe` is generation-only and checks the exact canonical fixture
+patch (with the original optional trailing LF). It is not a host editing test.
+Reports include the server instance, preflight values, patch lengths, SHA-256
+and first difference location, without exposing raw patch text by default.
+Use `--show-patch` after the runner's `--` separator to include the bounded
+synthetic expected/actual patch in the child report. Inspect the child report
+named in the runner JSON. No model-produced patch or shell command is executed.
+
+```powershell
+python tests/custom/run.py live-model-probe --allow-live --report tests/custom/reports/live-model-debug.json -- --case simple --effort none --show-patch
+```
+
+Repeat with `--effort medium` to compare generation behavior separately.
+A canonical mismatch is still a FAIL even if the generated patch might be
+semantically equivalent. Do not treat a diagnostic as an acceptance pass.

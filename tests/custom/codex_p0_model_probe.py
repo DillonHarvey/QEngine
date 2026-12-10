@@ -1,5 +1,6 @@
 """Live Qwen patch generation only. Never execute a returned tool call."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -41,7 +42,11 @@ def challenge(case):
     return prompt, expected
 
 
-def assess(result, expected):
+def assess(result, expected, details=None, *, show_patch=False):
+    # A report can distinguish a correct native envelope from the exact
+    # patch-content gate without executing model-generated code.
+    if details is not None:
+        details["canonical_patch"] = patch_description(expected, show_patch)
     if result.get("status") != "completed":
         return False, "response_not_completed"
     calls = [i for i in result.get("output", []) if i.get("type") in
@@ -59,9 +64,42 @@ def assess(result, expected):
         raw = json.loads(source[len(prefix):-3])
     except ValueError:
         return False, "patch_wrapper_invalid"
-    if not isinstance(raw, str) or raw.removesuffix("\n") != expected.removesuffix("\n"):
+    if not isinstance(raw, str):
+        if details is not None:
+            details["actual_patch_type"] = type(raw).__name__
+        return False, "patch_differs_from_canonical_fixture"
+    actual = raw.removesuffix("\n")
+    canonical = expected.removesuffix("\n")
+    if details is not None:
+        details["actual_patch"] = patch_description(raw, show_patch)
+        details["canonical_match"] = actual == canonical
+        if actual != canonical:
+            # Character index is stable for Unicode, independent of byte encoding.
+            at = next((i for i, (a, b) in enumerate(zip(actual, canonical)) if a != b),
+                      min(len(actual), len(canonical)))
+            details["first_difference"] = {
+                "character_index": at,
+                "expected_line": canonical.count("\n", 0, at) + 1,
+                "actual_line": actual.count("\n", 0, at) + 1,
+                "expected_ends_here": at == len(canonical),
+                "actual_ends_here": at == len(actual),
+            }
+    if actual != canonical:
         return False, "patch_differs_from_canonical_fixture"
     return True, None
+
+
+def patch_description(patch, show_patch=False):
+    encoded = patch.encode("utf-8", errors="surrogatepass")
+    record = {"utf8_bytes": len(encoded), "characters": len(patch),
+              "sha256": hashlib.sha256(encoded).hexdigest(),
+              "lines": len(patch.splitlines())}
+    if show_patch:
+        # Bound report size; this is a synthetic, generation-only fixture.
+        # No model-generated file paths, source or patch commands are executed.
+        record["text"] = patch[:65536]
+        record["truncated"] = len(patch) > 65536
+    return record
 
 
 def main():
@@ -71,6 +109,8 @@ def main():
     p.add_argument("--effort", choices=("none", "low", "medium", "high", "xhigh"), default="none")
     p.add_argument("--timeout", type=int, default=60)
     p.add_argument("--report", type=Path, required=True)
+    p.add_argument("--show-patch", action="store_true",
+                   help="Include bounded expected and generated patch text in the synthetic report; never execute it")
     args = p.parse_args()
     if args.report.exists() or not 10 <= args.timeout <= 120:
         p.error("choose a fresh report and a timeout of 10–120 seconds")
@@ -82,9 +122,16 @@ def main():
         model = checked_models(fetch_catalog(args.base))[0]["slug"]
         record["model"] = model
         before = fetch(args.base, "/codex/diagnostics", timeout=5)
-        if before.get("active_requests") or before.get("active_compactions"):
-            raise RuntimeError("Run on an idle server")
+        record["server_instance"] = before.get("instance_id")
+        record["preflight"] = {key: before.get(key) for key in (
+            "active_requests", "active_compactions", "replicas_reporting", "replicas_expected",
+            "dflash_loaded", "tool_grammar_enabled")}
+        if (before.get("active_requests") or before.get("active_compactions")
+                or before.get("replicas_reporting") != before.get("replicas_expected")):
+            record["blocked"] = True
+            raise RuntimeError("Run on an idle, fully ready server")
         if not all(k in before for k in COUNTERS):
+            record["blocked"] = True
             raise RuntimeError("Update and restart QEngine before testing")
         prompt, expected = challenge(args.case)
         result = fetch(args.base, "/responses", {
@@ -92,7 +139,9 @@ def main():
             "parallel_tool_calls": False, "store": False, "temperature": 0,
             "reasoning": {"effort": args.effort, "summary": "none"},
             "max_output_tokens": record["max_output_tokens"]}, timeout=args.timeout)
-        record["passed"], record["failure_stage"] = assess(result, expected)
+        record["patch_comparison"] = {}
+        record["passed"], record["failure_stage"] = assess(
+            result, expected, record["patch_comparison"], show_patch=args.show_patch)
         record["usage"] = result.get("usage", {})
         after = fetch(args.base, "/codex/diagnostics", timeout=5)
         delta = {k: after[k] - before[k] for k in COUNTERS}
@@ -111,8 +160,18 @@ def main():
         record.update(passed=False, error=str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__)
     record["elapsed_s"] = round(time.monotonic() - started, 3)
     args.report.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(record, indent=2), flush=True)
-    return 0 if record["passed"] else 1
+    # Preserve the opt-in patch report in the child JSON. Print a compact
+    # copy without raw text so runner output tails remain useful.
+    if record.get("blocked"):
+        print("BLOCKED: " + record["error"], flush=True)
+    console = dict(record)
+    if "patch_comparison" in console:
+        console["patch_comparison"] = {
+            key: {k: v for k, v in value.items() if k != "text"} if isinstance(value, dict) else value
+            for key, value in record["patch_comparison"].items()
+        }
+    print(json.dumps(console, indent=2), flush=True)
+    return 0 if record["passed"] else 2 if record.get("blocked") else 1
 
 
 if __name__ == "__main__":
