@@ -15,7 +15,7 @@ import uvicorn
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server"))
 from codex_responses import install_responses
-from codex_benchmark_workload import run_phase, verify_call, ProtocolError, TOOL, TRANSPORTS
+from codex_benchmark_workload import run_phase, verify_call, ProtocolError, TOOL, TRANSPORTS, workload_context, scheduler_matches
 
 
 class WorkloadTests(unittest.TestCase):
@@ -82,6 +82,21 @@ class WorkloadTests(unittest.TestCase):
             server.should_exit=True
             thread.join(5)
             sock.close()
+
+    def test_mixed_context_and_scheduler_guard(self):
+        args = SimpleNamespace(context_words=8, context_pattern=[1, 3])
+        one, two = workload_context(1, "tag", args), workload_context(2, "tag", args)
+        self.assertEqual(one.count("Workspace source cache reference."), 1)
+        self.assertEqual(two.count("Workspace source cache reference."), 3)
+        self.assertEqual(one, workload_context(3, "tag", args))
+        args.unique_prefix = True
+        self.assertNotEqual(workload_context(1, "tag", args), workload_context(3, "tag", args))
+        snapshot = {"workers": [{"scheduler": {"policy": "adaptive", "telemetry": True}}]}
+        self.assertTrue(scheduler_matches(snapshot, "adaptive"))
+        self.assertFalse(scheduler_matches(snapshot, "legacy"))
+        self.assertFalse(scheduler_matches({"workers": []}, "adaptive"))
+        self.assertFalse(scheduler_matches({"workers": [{}]}, "adaptive"))
+        self.assertTrue(scheduler_matches({"workers": [{}]}, None))
 
     def test_wrong_receipt_rejected(self):
         response={"output":[{"type":"function_call","name":TOOL["name"],"call_id":"c",

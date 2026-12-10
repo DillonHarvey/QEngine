@@ -190,6 +190,24 @@ def setup_context(tag, words):
               "After the last result, return its exact final string without tools.")
 
 
+def workload_context(agent, tag, args):
+    pattern = getattr(args, "context_pattern", None) or [args.context_words]
+    words = pattern[(agent - 1) % len(pattern)]
+    prefix = f"{tag}-agent-{agent}" if getattr(args, "unique_prefix", False) else tag
+    return setup_context(prefix, words)
+
+
+def scheduler_matches(snapshot, required):
+    if required is None:
+        return True
+    workers = snapshot.get("workers", [])
+    return bool(workers) and all(
+        isinstance(w.get("scheduler"), dict)
+        and w["scheduler"].get("policy") == required
+        and w["scheduler"].get("telemetry") is True
+        for w in workers)
+
+
 def initial_input(turns, receipt):
     return [{"type": "message", "role": "user",
              "content": f"Read {turns} records in order. Start with step 1 and receipt {receipt}. "
@@ -243,7 +261,7 @@ def run_agent(base, model, transport, agent, turns, tag, args, barrier=None):
     previous = None
     used = set()
     rows = []
-    base_body = {"model": model, "instructions": setup_context(tag, args.context_words),
+    base_body = {"model": model, "instructions": workload_context(agent, tag, args),
                  "tools": [TOOL], "parallel_tool_calls": False, "stream": True, "store": False,
                  "temperature": args.temperature,
                  "reasoning": {"effort": args.effort, "summary": args.summary},
@@ -252,6 +270,9 @@ def run_agent(base, model, transport, agent, turns, tag, args, barrier=None):
     try:
         if barrier is not None:
             barrier.wait(timeout=60)
+        stagger = getattr(args, "arrival_stagger_ms", 0)
+        if stagger:
+            time.sleep((agent - 1) * stagger / 1000)
         with Session(base, transport, ident, args.timeout) as client:
             for step in range(1, turns+2):
                 body = dict(base_body, input=next_input if transport == "ws-delta" else history,
@@ -348,7 +369,11 @@ class Sampler:
 def run_phase(base, model, transport, concurrency, turns, args, name):
     before = get_json(base+"/codex/diagnostics")
     perf_before = get_json(base+"/codex/performance")
-    if before.get("active_requests") or sum_workers(perf_before).get("decoding", 0) or sum_workers(perf_before).get("queued", 0):
+    required_policy = getattr(args, "require_scheduler_policy", None)
+    if not scheduler_matches(perf_before, required_policy):
+        raise RuntimeError(f"All workers must report scheduler policy {required_policy} with telemetry enabled")
+    totals = sum_workers(perf_before)
+    if before.get("active_requests") or any(totals.get(k, 0) for k in ("decoding", "prefilling", "queued")):
         raise RuntimeError("Run the benchmark on an idle QEngine server")
     barrier = threading.Barrier(concurrency)
     tag = uuid.uuid4().hex
@@ -381,7 +406,8 @@ def run_phase(base, model, transport, concurrency, turns, args, name):
     passed = (all(result["passed"] for result in results) and observed == concurrency*turns and stable
               and len(rows) == expected_responses and d.get("completed_responses") == expected_responses
               and not any(d.get(k,0) for k in ("failed_responses","incomplete_responses","stream_failures","websocket_errors"))
-              and sampler.errors == 0 and sampler.count > 0)
+              and sampler.errors == 0 and sampler.count > 0
+              and scheduler_matches(perf_after, required_policy))
     if transport == "ws-delta":
         passed = passed and d.get("websocket_continuations", 0) == concurrency*turns
     elif transport == "ws-full":
@@ -409,6 +435,12 @@ def run_phase(base, model, transport, concurrency, turns, args, name):
             "continuation_sent_json_bytes": sum(row["sent_json_bytes"] for row in cont),
             "summary_items": sum(row["summary_items"] for row in rows),
             "diagnostics_delta": d, "scheduler_delta": sessions, "pool_event_delta": events,
+            "scheduler_observations": {
+                "before": [w.get("scheduler") for w in perf_before["workers"]],
+                "after": [w.get("scheduler") for w in perf_after["workers"]],
+                "required_policy": required_policy,
+                "note": "Sampled per-worker telemetry; percentiles are not combined across workers or phases."
+            },
             "sample_count": sampler.count, "sample_errors": sampler.errors,
             "sampled_peaks": sampler.peaks, "sampled_worker_peaks": sampler.worker_peaks,
             "agents_detail": sorted(results,key=lambda r:r["agent"])}
@@ -428,6 +460,10 @@ def main(argv=None):
     p.add_argument("--turns", type=int, default=10, help="tool calls per agent in the concurrency matrix")
     p.add_argument("--transports", default="http-full,ws-full,ws-delta")
     p.add_argument("--context-words", type=int, default=3072, help="repeat four-word synthetic context phrase")
+    p.add_argument("--context-pattern", help="comma-separated counts of the repeated context phrase; cycled across agents")
+    p.add_argument("--unique-prefix", action="store_true", help="give each agent a distinct synthetic context identity")
+    p.add_argument("--arrival-stagger-ms", type=float, default=0, help="delay successive agents after the phase barrier")
+    p.add_argument("--require-scheduler-policy", choices=("legacy", "adaptive"), help="verify policy and telemetry on every worker")
     p.add_argument("--result-bytes", type=int, default=1024)
     p.add_argument("--tool-delay-ms", type=float, default=0)
     p.add_argument("--tool-choice", choices=("forced","auto"), default="forced")
@@ -443,11 +479,14 @@ def main(argv=None):
     try:
         agents=list(dict.fromkeys(int(v) for v in args.agents.split(",")))
         transports=list(dict.fromkeys(args.transports.split(",")))
+        args.context_pattern = [int(v) for v in args.context_pattern.split(",")] if args.context_pattern is not None else None
     except ValueError:
-        p.error("agents must be comma-separated integers")
+        p.error("agents and context-pattern must be comma-separated integers")
     if (not agents or min(agents)<1 or max(agents)>64 or not transports or set(transports)-set(TRANSPORTS)
             or min(args.single_turns,args.turns,args.max_output_tokens)<1 or args.context_words<0
-            or args.result_bytes<0 or args.tool_delay_ms<0 or args.timeout<=0 or args.sample_interval<.1):
+            or args.result_bytes<0 or args.tool_delay_ms<0 or args.timeout<=0 or args.sample_interval<.1
+            or (args.context_pattern is not None and min(args.context_pattern)<0)
+            or not 0 <= args.arrival_stagger_ms <= 10000):
         p.error("invalid workload size, transport or timing")
     base=args.base.rstrip("/")
     u=urlsplit(base)

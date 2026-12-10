@@ -443,6 +443,8 @@ function activity(s){
     ["Prefill call p95 (ms)",f(sc.prefill_call_p95_ms,1)],["Decode call p95 (ms)",f(sc.decode_call_p95_ms,1)],
     ["Decode yield gap p95 (ms)",f(sc.decode_yield_gap_p95_ms,1)],["Zero-yield calls",f(sc.zero_yield_calls)],
     ["Capacity decreases / increases",f(sc.cap_reductions)+" / "+f(sc.cap_increases)],
+    ["Native refusals / disk refusals",f(sc.native_refusals)+" / "+f(sc.disk_refusals)],
+    ["Disk retry-to-admission p95 (ms)",f(sc.disk_retry_wait_p95_ms,1)],
     ["Native pauses / backfills",f((s.sched||{}).pauses)+" / "+f((s.sched||{}).backfills)]
   ]):empty(sc?"Scheduler telemetry disabled ("+String(sc.policy??"unknown")+")":"Scheduler telemetry unavailable"));
   setHTML("activity-kpis",metric("Decoding",f(count("decode")),"","Generating tokens","activity")+metric("Prefilling",f(count("prefill")),"","Processing context","bolt")+metric("Queued",f(count("queued")),"","Waiting for capacity","agents")+metric("Session requests",f((s.session||{}).requests),"","All requests since reset","statistics"));

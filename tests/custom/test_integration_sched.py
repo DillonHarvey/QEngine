@@ -597,6 +597,28 @@ long_.cut_at = 5000
 check("no second cut-in before the long prompt had a pass", adm.pick_next(1000.0, [long_]), [])
 g.queue[:] = []
 
+print("adaptive policy: measured service debt, equal role rights, native capacity")
+e = FakeEngine(10 ** 6)
+q = [job(1000, prio=1), job(1000, prio=2)]
+q[0].sched_owner, q[1].sched_owner = 1, 2
+g, _ = gen(e, q)
+g.scheduler_policy = app.SchedulingPolicy("adaptive", seats=4)
+adm = app.Admission(g)
+g.scheduler_policy.record_prefill(1000, 0.2)
+g.scheduler_policy.charge(1, 1.0, app.time.monotonic())
+check("recent service gives the other conversation a turn", adm.admit_next(NOW, []), 1)
+q[0].prio, q[1].prio = 2, 1
+check("parent label does not influence service debt", adm.admit_next(NOW, []), 1)
+q[1].p["codex_auxiliary"] = True
+check("auxiliary stays below ordinary conversation", adm.admit_next(NOW, []), 0)
+q[1].p.clear()
+g.scheduler_policy.limit = 1
+check("adaptive limit defers fresh requests", adm.admit_next(NOW, [], active_count=1), None)
+q[0].t_enq = NOW - 40
+check("aged request bypasses advisory limit", adm.admit_next(NOW, [], active_count=1), 0)
+e.active = {0: (10 ** 6, 1, True)}
+check("advisory bypass cannot bypass native feasibility", adm.admit_next(NOW, [], active_count=1), None)
+
 print("FAIL: " + ", ".join(FAILS) if FAILS else "all passed")
 
 
