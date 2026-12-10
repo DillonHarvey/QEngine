@@ -28,7 +28,8 @@ def challenge(case):
     original = fixture(secrets.token_hex(8)).decode("utf-8")
     expected = "\n".join(["*** Begin Patch", "*** Update File: qwen.config.toml", "@@",
                           "-" + OLD.decode(), "+" + NEW.decode(), "*** End Patch"]) + "\n"
-    prompt = ("Synthetic patch-generation test. The complete file contents are supplied below. "
+    prompt = ("Synthetic patch-generation test. The complete contents of qwen.config.toml are supplied below. "
+              "Update the exact relative path qwen.config.toml. "
               "Change only max_concurrent_threads_per_session from 5 to 15. "
               "Use the dedicated apply_patch tool exactly once. No shell, JavaScript or file inspection. "
               "Use a minimal @@ hunk with only the removed and added lines, no context lines.\n"

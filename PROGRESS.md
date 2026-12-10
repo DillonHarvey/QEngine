@@ -408,3 +408,26 @@ diagnostics to the test report, preserve the strict gate, and classify readiness
 prerequisites as BLOCKED. No production inference changes. New fixture checks
 and live probe reruns remain required. Historical reports do not establish
 acceptance of every change in the current head.
+
+## 2026-12-10 — Concurrent DFlash regression and patch fixture correction
+
+User-supplied live regression passed 27/27 cases across three trials, concurrency
+4, DFlash enabled and tool grammar disabled (38.594 s runner time). This gate
+checks short/long sentinel replies, greeting behavior, chat and Responses
+endpoints, and aggregate diagnostics. It does not certify every speculative
+decoding configuration, generation task or sustained workload.
+
+Both generation-only simple patch reports (effort none and medium) had the
+same 142-byte, six-line patch hash, with a first difference at character 33,
+line 2. The exact candidate using `*** Update File: config.toml`, the correct
+5-to-15 edit, and no final LF matches the observed SHA-256
+`85f5170dd85c5ea744d5854fb13e0c77a2109188838af90583d30f09c6d39e83`.
+The expected patch is 148 bytes including LF. The original synthetic
+prompt supplied file contents but never specified the filename. Correct the
+fixture instructions for both simple and stress cases to explicitly request
+`qwen.config.toml`. Preserve the canonical patch and strict comparison;
+include a regression reproducing the wrong-filename output. No production
+tool rewriting or inference changes. Both live requests had one first-attempt
+native patch call, no bridge/retry/transport errors and zero reported reasoning
+tokens. The revised prompt requires live retesting; short-prompt disk
+restoration and restricted Windows host access remain unresolved.

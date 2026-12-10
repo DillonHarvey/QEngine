@@ -196,5 +196,8 @@ python tests/custom/run.py live-model-probe --allow-live --report tests/custom/r
 ```
 
 Repeat with `--effort medium` to compare generation behavior separately.
-A canonical mismatch is still a FAIL even if the generated patch might be
-semantically equivalent. Do not treat a diagnostic as an acceptance pass.
+The prompt explicitly identifies the relative target path `qwen.config.toml`.
+The exact target remains mandatory: a patch for `config.toml` is not accepted,
+even if the old and new setting values are correct. A canonical mismatch is
+still a FAIL even if the generated patch might be semantically equivalent.
+Do not treat a diagnostic as an acceptance pass.
