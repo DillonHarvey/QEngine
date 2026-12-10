@@ -51,7 +51,7 @@ async function dashboardSmoke(html) {
   const setInterval=cb=>{timers.push(cb);return 1};
   const fetch=async(url,options)=>{assert(url==="api/reset"&&options.method==="POST","Reset endpoint changed");resetCalls++;return {ok:resetOk,json:async()=>({ok:resetOk})}};
   const clock=class extends Date{static now(){return now}};
-  const api=new Function("document","window","EventSource","localStorage","requestAnimationFrame","getComputedStyle","setInterval","fetch","Date",script+"\nreturn {historyPoints,f,pct,ratio,esc,validSnapshot,syncChildren,kvPoolCell};")(document,window,EventSource,localStorage,requestAnimationFrame,getComputedStyle,setInterval,fetch,clock);
+  const api=new Function("document","window","EventSource","localStorage","requestAnimationFrame","getComputedStyle","setInterval","fetch","Date",script+"\nreturn {historyPoints,f,pct,ratio,esc,validSnapshot,syncChildren,kvPoolCell,reasoningCell};")(document,window,EventSource,localStorage,requestAnimationFrame,getComputedStyle,setInterval,fetch,clock);
   const flush=()=>{while(frames.length)frames.shift()()};
   const click=id=>events.get(id+":click")();
   const message=s=>{stream.onmessage({data:JSON.stringify(s)});flush()};
@@ -64,11 +64,11 @@ async function dashboardSmoke(html) {
   assert(!node("codex-empty").hidden,"Missing Codex telemetry should show empty state");
   const counters={uptime_s:65,requests:20,errors:1,prompt_tokens:10000,cached_tokens:9000,prefill_tokens:1000,prefill_s:2,gen_tokens:500,decode_s:5,images:0,image_tokens:0,energy_j:100};
   const jobs=Array.from({length:8},(_,i)=>({label:i?"Agent "+i:'<img src=x onerror="bad">',state:"decode",slot:i,prompt:1000,cached:900,gen:100-i,tps:80,tps_now:90,prefill_tps:500,prefill_tok:100,age_s:15}));
-  Object.assign(jobs[0],{kv_vram_tokens:1000,kv_ram_tokens:0});
-  Object.assign(jobs[1],{kv_vram_tokens:0,kv_ram_tokens:1100});
-  Object.assign(jobs[2],{kv_vram_tokens:600,kv_ram_tokens:400});
-  jobs.push({label:"Prefill test",state:"prefill",prompt:1000,cached:200,gen:0,prefill_tps:1200,prefill_tok:200,elapsed_s:1});
-  jobs.push({label:"Queued test",state:"queued",prompt:100,gen:0,wait_s:1});
+  Object.assign(jobs[0],{reasoning_effort:"xhigh",kv_vram_tokens:1000,kv_ram_tokens:0});
+  Object.assign(jobs[1],{reasoning_effort:"none",kv_vram_tokens:0,kv_ram_tokens:1100});
+  Object.assign(jobs[2],{reasoning_effort:"max",kv_vram_tokens:600,kv_ram_tokens:400});
+  jobs.push({label:"Prefill test",state:"prefill",reasoning_effort:"medium",prompt:1000,cached:200,gen:0,prefill_tps:1200,prefill_tok:200,elapsed_s:1});
+  jobs.push({label:"Queued test",state:"queued",reasoning_effort:"low",prompt:100,gen:0,wait_s:1});
   const sample={name:"Qwen",version:"1.2",build:"abc",time:100,runs:2,rate:{tok_s_10:250,tok_s_1:260,tokens_per_step:2.3,step_ms:4.5},session:counters,global:counters,records:{peak_tok_s:300,max_agents:10,longest_context:1000},session_records:{peak_tok_s:280,max_agents:9,longest_context:1000},jobs,ended:[],recent:jobs.slice(0,5),gpus:[{i:0,gpu_name:"NVIDIA GeForce RTX 5070",gpu_display_name:"Gigabyte AORUS GeForce RTX 5070 MASTER 12G",gpu_name_source:"Board part number",gpu_pci_id:"10de:2f04:1458:1234",gpu_part_number:"GV-N5070AORUS M-12GD",util:87,mem:12*2**30,mem_total:24*2**30,power:225,limit:350,temp:65,clock:1500,mem_temp:92,mem_temp_source:"NVML",pcie_gen:4,pcie_width:4,pcie_gen_max:4,pcie_width_max:16,pcie_bus_id:"00000000:05:00.0"}],history:[{t:99,dec:250,pre:1000,active:9}],engine:{pool_tokens:10000,max_context:8000,slots:[{cap:2000,off:0,pos:1500,active:true}],archives:{ram:1,disk:2,ram_bytes:1024,disk_bytes:2048},events:{grow:1,move:2,evict:0,pause:0,resume:0},kv_tiers:{mode:"hybrid",vram_used_tokens:1500,vram_tokens:2000,ram_used_tokens:1000,ram_tokens:8000,max_tokens:10000}},token_cache:{enabled:true,hits:9,misses:1,payload_bytes:50,budget_bytes:100,tokens_reused:900,entries:3,writes:3},codex:{requests:10,native_js_calls:6,bridge_calls:1,first_attempt_valid_native_tool_calls:4,first_attempt_tool_call_slots:5,logical_input_tokens:1000,cached_input_tokens:900,active_requests:2,delivery_mode:"code_mode",validated_calls:6,tool_recovery_rate:.5}};
   select("overview");message(sample);
   assert(node("k-tps").textContent==="250","Decode rate");
@@ -85,6 +85,14 @@ async function dashboardSmoke(html) {
   select("activity");assert((node("jobs").innerHTML.match(/<tr/g)||[]).length===6,"Request page size");
   assert(!node("jobs").innerHTML.includes("<img")&&node("jobs").innerHTML.includes("&lt;img"),"Unsafe request label");
   assert(node("jobs").innerHTML.includes('class="kv-tier vram" title="1,000 live KV tokens in VRAM">VRAM')&&node("jobs").innerHTML.includes('class="kv-tier ram" title="1,100 live KV tokens in RAM">RAM'),"Request KV tier labels");
+  for(const [effort,label] of Object.entries({none:"None",low:"Low",medium:"Medium",high:"High",xhigh:"Extra high",max:"Max",guard:"Guard"})){
+    assert(api.reasoningCell({reasoning_effort:effort}).includes(">"+label+"</td>"),"Reasoning label "+effort);
+  }
+  assert(api.reasoningCell({}).includes(">—</td>"),"Missing reasoning is unknown, not None");
+  assert(!api.reasoningCell({reasoning_effort:"<img src=x>"}).includes("<img"),"Unsafe reasoning label");
+  for(const id of ["jobs","recent"]){
+    assert(node(id).innerHTML.includes(">Extra high</td>")&&node(id).innerHTML.includes(">None</td>")&&node(id).innerHTML.includes(">Max</td>"),id+" reasoning levels");
+  }
   const both=api.kvPoolCell({kv_vram_tokens:600,kv_ram_tokens:400},"decode");
   assert(both.includes(">VRAM<")&&both.includes(">RAM<"),"Mixed placement labels");
   assert(api.kvPoolCell({kv_vram_tokens:0,kv_ram_tokens:4},"prefill").includes(">RAM<"),"Prefill RAM");
@@ -97,14 +105,17 @@ async function dashboardSmoke(html) {
   assert(node("recent").innerHTML.includes("1,000 KV tokens in VRAM (last observed before completion)")&&node("recent").innerHTML.includes("1,100 KV tokens in RAM (last observed before completion)"),"Recently completed renders historical labels");
   message({...sample,jobs:[],ended:jobs.slice(0,3),recent:jobs.slice(0,3)});
   assert(node("jobs").innerHTML.includes('class="ended-row"')&&node("jobs").innerHTML.includes("1,000 KV tokens in VRAM (last observed before completion)")&&node("jobs").innerHTML.includes("1,100 KV tokens in RAM (last observed before completion)"),"Finished rows retain labels");
+  assert(node("jobs").innerHTML.includes(">Extra high</td>")&&node("jobs").innerHTML.includes(">None</td>"),"Finished rows retain reasoning");
   message({...sample,jobs:[],ended:[],recent:jobs.slice(0,3),engine:{...sample.engine,slots:[]}});
   assert(node("recent").innerHTML.includes("1,000 KV tokens in VRAM (last observed before completion)"),"Historical labels survive slot removal");
+  assert(node("recent").innerHTML.includes(">Extra high</td>")&&node("recent").innerHTML.includes(">Max</td>"),"Historical reasoning survives removal of live/finished rows");
   message(sample);
   assert(!api.kvPoolCell({},"decode").includes("kv-tier")&&!api.kvPoolCell({kv_vram_tokens:0,kv_ram_tokens:0},"decode").includes("kv-tier"),"Unknown and empty placement");
   message({...sample,jobs:jobs.map((j,i)=>i===0?{...j,kv_vram_tokens:0,kv_ram_tokens:1234}:j)});
   assert(node("jobs").innerHTML.includes("1,234 live KV tokens in RAM")&&!node("jobs").innerHTML.includes("1,000 live KV tokens in VRAM"),"Live tier change");
   message(sample);
   click("jobs-1");flush();assert(node("jobs-count").textContent==="7–10 of 10","Pagination");
+  assert(node("jobs").innerHTML.includes(">Medium</td>")&&node("jobs").innerHTML.includes(">Low</td>"),"Prefill and queued reasoning");
   node("job-search").value="prefill";events.get("job-search:input")();flush();
   assert(node("jobs-count").textContent==="1–1 of 1"&&node("jobs").innerHTML.includes("Prefill test"),"Request search");
   node("job-filter").value="queued";events.get("job-filter:change")();flush();assert(node("jobs").innerHTML.includes("No matching requests"),"State filter");

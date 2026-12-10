@@ -93,6 +93,33 @@ class RequestKVPlacement(unittest.TestCase):
         for record in (self.metrics.ended[-1][1], self.metrics.last_done[-1]):
             self.assertEqual((record["kv_vram_tokens"], record["kv_ram_tokens"]), (0, 200))
 
+    def test_reasoning_effort_survives_request_lifecycle(self):
+        m = self.metrics
+        m.jobs.clear()
+        m.session = dict(requests=0, images=0, image_tokens=0, errors=0,
+                         prompt_tokens=0, cached_tokens=0, prefill_tokens=0,
+                         prefill_s=0, cache_src={})
+        m.records = dict(longest_context=0)
+        m.srec = dict(longest_context=0)
+        m.hist = []
+        m.cur = m._bucket(int(time.time()))
+        m.ended = collections.deque()
+        m.last_done = collections.deque(maxlen=12)
+        for effort in ("none", "low", "medium", "high", "xhigh", "max", "guard", None):
+            with self.subTest(effort=effort):
+                job = SimpleNamespace(ids=[1, 2], p={"reasoning_effort": effort}, reused=0, slot=0, src="")
+                m.queued(job, "Agent")
+                j = m.jobs[id(job)]
+                self.assertEqual(m._job_view(j, time.time())["reasoning_effort"], effort)
+                m.prefill_start(job)
+                self.assertEqual(m._job_view(j, time.time())["reasoning_effort"], effort)
+                m.prefill_done(job)
+                self.assertEqual(m._job_view(j, time.time())["reasoning_effort"], effort)
+                job.p["reasoning_effort"] = "changed"
+                m.finished(job)
+                self.assertEqual(m.ended[-1][1]["reasoning_effort"], effort)
+                self.assertEqual(m.last_done[-1]["reasoning_effort"], effort)
+
     def test_empty_or_inactive_slot(self):
         for change in ({"pos": 0}, {"active": False}, {"pos": 601}):
             with self.subTest(change=change):

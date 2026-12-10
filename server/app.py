@@ -5093,6 +5093,10 @@ def build_app(gen: Generator, args):
                   "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty"),
                   "thinking": reply_thinking(gen, ids, kw),
                   "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(tools)}
+        # Preserve the resolved request effort before native aliases or adaptive caps.
+        params["reasoning_effort"] = ("none" if not params["thinking"] else
+                                      "guard" if budget_src == "loop_guard" and kw.get("enable_thinking") is False
+                                      else codex_effort)
         if getattr(req, "qe_codex_retain_kv", False) and params["cache_prompt"]:
             params["retain_kv_ms"] = max(0, min(60000, env_int("QE_CODEX_SLOT_TTL_MS", 10000)))
         if warm_only:
@@ -5310,8 +5314,9 @@ def build_app(gen: Generator, args):
             with open(os.path.join(env_str("QE_DUMP_PROMPTS"), f"{time.time():.3f}.json"), "w") as f:
                 json.dump(body, f, ensure_ascii=False, indent=1)
         tools = anthropic_tools(body.get("tools"))
-        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort, anthropic=True,
-                                                                     off=gen.effort_rules.off))
+        kw = template_kwargs(body, args.think, args.reasoning_effort, anthropic=True, off=gen.effort_rules.off)
+        request_effort = kw.get("reasoning_effort") or gen.effort_rules.unset
+        kw = gen.effort_rules.client_effort(kw)
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:
@@ -5358,6 +5363,9 @@ def build_app(gen: Generator, args):
                   "thinking": reply_thinking(gen, ids, kw),
                   # [kb-server] as /v1/chat/completions (shared_server review L9; has_tools: DSV4's stop trim with tools)
                   "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(body.get("tools"))}
+        params["reasoning_effort"] = ("none" if not params["thinking"] else
+                                      "guard" if budget_src == "loop_guard" and kw.get("enable_thinking") is False
+                                      else request_effort)
         mid = "msg_" + uuid.uuid4().hex[:24]
         parser = PARSER(reply_thinking(gen, ids, kw))
         stop_map = {"stop": "end_turn", "length": "max_tokens"}

@@ -225,9 +225,9 @@ dialog p{color:var(--muted);font-size:13px;line-height:1.55}
       <section class="view" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
         <div class="grid four" id="activity-kpis"></div>
         <article class="card table-card"><div class="card-head"><div><h2>Requests &amp; queue</h2><p class="small">Live scheduling and recently ended requests</p></div><div class="tools"><input type="search" id="job-search" placeholder="Find a request" aria-label="Search requests"><select id="job-filter" aria-label="Filter request state"><option value="all">All states</option><option value="decode">Decoding</option><option value="prefill">Prefill</option><option value="queued">Queued</option><option value="ended">Finished</option></select></div></div>
-          <div class="table-wrap" tabindex="0" aria-label="Live request table"><table><thead><tr><th>Request</th><th>State</th><th class="num">Slot</th><th>KV pool</th><th class="num">Context</th><th class="num">Cached</th><th class="num">Computed</th><th class="num">Prefill tok/s</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Avg</th><th class="num">Age</th></tr></thead><tbody id="jobs"></tbody></table></div><div class="pager" data-pager="jobs"><span id="jobs-count"></span><button data-page="-1" aria-label="Previous requests">Previous</button><button data-page="1" aria-label="Next requests">Next</button></div>
+          <div class="table-wrap" tabindex="0" aria-label="Live request table"><table><thead><tr><th>Request</th><th>State</th><th title="Resolved request reasoning effort">Reasoning</th><th class="num">Slot</th><th>KV pool</th><th class="num">Context</th><th class="num">Cached</th><th class="num">Computed</th><th class="num">Prefill tok/s</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Avg</th><th class="num">Age</th></tr></thead><tbody id="jobs"></tbody></table></div><div class="pager" data-pager="jobs"><span id="jobs-count"></span><button data-page="-1" aria-label="Previous requests">Previous</button><button data-page="1" aria-label="Next requests">Next</button></div>
         </article>
-        <article class="card table-card"><div class="card-head"><h2>Recently completed</h2><span class="small">Server's latest completed requests · last observed KV placement</span></div><div class="table-wrap" tabindex="0" aria-label="Completed request table"><table><thead><tr><th>Request</th><th>KV pool</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Prefill tok/s</th></tr></thead><tbody id="recent"></tbody></table></div><div class="pager" data-pager="recent"><span id="recent-count"></span><button data-page="-1" aria-label="Previous completed requests">Previous</button><button data-page="1" aria-label="Next completed requests">Next</button></div></article>
+        <article class="card table-card"><div class="card-head"><h2>Recently completed</h2><span class="small">Server's latest completed requests · last observed KV placement</span></div><div class="table-wrap" tabindex="0" aria-label="Completed request table"><table><thead><tr><th>Request</th><th title="Resolved request reasoning effort">Reasoning</th><th>KV pool</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Generated</th><th class="num">Tok/s</th><th class="num">Prefill tok/s</th></tr></thead><tbody id="recent"></tbody></table></div><div class="pager" data-pager="recent"><span id="recent-count"></span><button data-page="-1" aria-label="Previous completed requests">Previous</button><button data-page="1" aria-label="Next completed requests">Next</button></div></article>
       </section>
       <section class="view" id="memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
         <div class="grid four" id="memory-kpis"></div>
@@ -424,6 +424,13 @@ function kvPoolCell(j,state){
   }
   return '<td class="muted" title="'+(historical?"No recorded KV placement":"No live KV placement reported")+'">—</td>';
 }
+function reasoningCell(j){
+  const effort=typeof j.reasoning_effort==="string"?j.reasoning_effort.trim().toLowerCase():"";
+  const labels={none:"None",off:"None",minimal:"Minimal",low:"Low",medium:"Medium",high:"High",xhigh:"Extra high",max:"Max",guard:"Guard"};
+  if(!effort)return '<td class="muted" title="No recorded reasoning effort">—</td>';
+  const label=Object.hasOwn(labels,effort)?labels[effort]:effort;
+  return '<td title="'+esc(effort==="guard"?"Reasoning enabled by the loop guard":"Resolved request effort (before native model aliases)")+'">'+esc(label)+'</td>';
+}
 function activity(s){
   const jobs=arr(s.jobs),ended=arr(s.ended),recent=arr(s.recent),count=state=>jobs.filter(j=>j.state===state).length;
   setHTML("activity-kpis",metric("Decoding",f(count("decode")),"","Generating tokens","activity")+metric("Prefilling",f(count("prefill")),"","Processing context","bolt")+metric("Queued",f(count("queued")),"","Waiting for capacity","agents")+metric("Session requests",f((s.session||{}).requests),"","All requests since reset","statistics"));
@@ -432,9 +439,9 @@ function activity(s){
   setHTML("jobs",paged("jobs",list,6).map(({j,state})=>{
     const kind=Object.hasOwn(order,state)?state:"queued",label={decode:"Decoding",prefill:"Prefill",queued:"Queued",ended:"Finished"}[kind];
     const age=kind==="queued"?j.wait_s:kind==="prefill"?j.elapsed_s:null,context=number(j.prompt)&&number(j.gen)?j.prompt+j.gen:null;
-    return '<tr'+(kind==="ended"?' class="ended-row"':"")+'><td title="'+esc(j.label)+'">'+esc(j.label)+'</td><td><span class="state '+kind+'">'+label+(number(age)?" "+f(age,1)+"s":"")+'</span></td>'+cells([number(j.slot)&&j.slot>=0?f(j.slot):"—"])+kvPoolCell(j,kind)+cells([big(context),kind==="decode"||kind==="ended"||kind==="prefill"?pct(j.cached,j.prompt,0):"—",big(j.prefill_tok),f(j.prefill_tps),f(j.gen),f(j.tps_now),f(j.tps),dur(j.age_s)])+'</tr>';
-  }).join("")||'<tr><td colspan="12" class="empty">No matching requests</td></tr>');
-  setHTML("recent",paged("recent",recent,4).map(j=>'<tr><td title="'+esc(j.label)+'">'+esc(j.label)+(j.error?' <span class="danger" title="Request error">!</span>':"")+'</td>'+kvPoolCell(j,"ended")+cells([big(j.prompt),pct(j.cached,j.prompt,0),f(j.gen),f(j.tps),f(j.prefill_tps)])+'</tr>').join("")||'<tr><td colspan="7" class="empty">No completed requests yet</td></tr>');
+    return '<tr'+(kind==="ended"?' class="ended-row"':"")+'><td title="'+esc(j.label)+'">'+esc(j.label)+'</td><td><span class="state '+kind+'">'+label+(number(age)?" "+f(age,1)+"s":"")+'</span></td>'+reasoningCell(j)+cells([number(j.slot)&&j.slot>=0?f(j.slot):"—"])+kvPoolCell(j,kind)+cells([big(context),kind==="decode"||kind==="ended"||kind==="prefill"?pct(j.cached,j.prompt,0):"—",big(j.prefill_tok),f(j.prefill_tps),f(j.gen),f(j.tps_now),f(j.tps),dur(j.age_s)])+'</tr>';
+  }).join("")||'<tr><td colspan="13" class="empty">No matching requests</td></tr>');
+  setHTML("recent",paged("recent",recent,4).map(j=>'<tr><td title="'+esc(j.label)+'">'+esc(j.label)+(j.error?' <span class="danger" title="Request error">!</span>':"")+'</td>'+reasoningCell(j)+kvPoolCell(j,"ended")+cells([big(j.prompt),pct(j.cached,j.prompt,0),f(j.gen),f(j.tps),f(j.prefill_tps)])+'</tr>').join("")||'<tr><td colspan="8" class="empty">No completed requests yet</td></tr>');
 }
 function cells(values){return values.map(v=>'<td class="num">'+esc(v)+'</td>').join("")}
 function memory(s){

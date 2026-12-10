@@ -71,6 +71,7 @@ class Metrics:
         with self.lock:
             self.jobs[id(job)] = {"label": label, "state": "queued", "prompt": len(job.ids),
                                   "t_q": time.time(), "gen": 0, "cached": 0, "slot": -1,
+                                  "reasoning_effort": getattr(job, "p", {}).get("reasoning_effort"),
                                   "ev": collections.deque()}  # (t, tokens) of its steps, last 10 s
             self.session["requests"] += 1
             self.session["images"] += images
@@ -147,7 +148,8 @@ class Metrics:
                 self.last_done.append({"label": j["label"], "prompt": j["prompt"], "cached": j["cached"],
                                        "gen": j["gen"], "tps": j["gen"] / max(d, 1e-6),
                                        "prefill_tps": j.get("prefill_tps", 0), "t": time.time(),
-                                       "error": str(error) if error else "", **placement})
+                                       "error": str(error) if error else "",
+                                        "reasoning_effort": j.get("reasoning_effort"), **placement})
 
     def reset_session(self):
         """Dashboard "reset": the session's counters move into the global totals (nothing is lost
